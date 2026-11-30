@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install prerequisites (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev
+
+      - name: Install prerequisites (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          choco install -y cmake llvm --installargs 'ADD_CMAKE_TO_PATH=System' || true
+          echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build default and all-languages binaries
+        shell: bash
+        run: |
+          cargo build --release --target ${{ matrix.target }}
+          mkdir -p stage/default stage/full
+          EXE=""; [ "${{ runner.os }}" = "Windows" ] && EXE=".exe"
+          cp "target/${{ matrix.target }}/release/lattice$EXE" "stage/default/lattice$EXE"
+          cargo build --release --target ${{ matrix.target }} --features all-languages
+          cp "target/${{ matrix.target }}/release/lattice$EXE" "stage/full/lattice$EXE"
+
+      - name: Package archives and checksums
+        shell: bash
+        run: |
+          mkdir -p dist
+          EXE=""; [ "${{ runner.os }}" = "Windows" ] && EXE=".exe"
+          for variant in default full; do
+            name="lattice"; [ "$variant" = "full" ] && name="lattice-full"
+            base="$name-${{ matrix.target }}"
+            cp "stage/$variant/lattice$EXE" "stage/$variant/lat$EXE"
+            if [ "${{ runner.os }}" = "Windows" ]; then
+              (cd "stage/$variant" && 7z a -tzip "../../dist/$base.zip" "lattice$EXE" "lat$EXE")
+              archive="$base.zip"
+            else
+              tar -C "stage/$variant" -czf "dist/$base.tar.gz" lattice lat
+              archive="$base.tar.gz"
+            fi
+            (cd dist && { sha256sum "$archive" 2>/dev/null || shasum -a 256 "$archive"; } > "$archive.sha256")
+          done
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Combine checksums
+        run: |
+          cd dist
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS.txt
