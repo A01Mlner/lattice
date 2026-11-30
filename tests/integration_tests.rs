@@ -5,11 +5,11 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use lattice::drift::{DriftStatus, QueryOptions, run_drift, run_index, run_query};
+use lattice::drift::{run_drift, run_index, run_query, DriftStatus, QueryOptions};
 use lattice::embed::{DeterministicFeatureHasherEmbedder, OpenAICompatibleEmbedder};
 use lattice::git::GitRepo;
 use lattice::store::Store;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -107,7 +107,10 @@ pub fn format_label(
         .find(|e| e.symbol_name == "verify_token")
         .expect("verify_token entry");
     assert_eq!(verify.status, DriftStatus::Modified);
-    assert!(verify.semantic_drift > 0.0, "logic inversion must have > 0 drift");
+    assert!(
+        verify.semantic_drift > 0.0,
+        "logic inversion must have > 0 drift"
+    );
 
     let fmt = report
         .entries
@@ -153,7 +156,11 @@ pub fn migrate_me(x: i32, y: i32) -> i32 {
 "#,
     )
     .unwrap();
-    fs::write(dir.path().join("src/beta.rs"), "pub fn existing_beta() -> i32 { 42 }\n").unwrap();
+    fs::write(
+        dir.path().join("src/beta.rs"),
+        "pub fn existing_beta() -> i32 { 42 }\n",
+    )
+    .unwrap();
     fs::write(
         dir.path().join("pkg/one.py"),
         r#"
@@ -168,7 +175,11 @@ def move_py_fn(items):
 "#,
     )
     .unwrap();
-    fs::write(dir.path().join("pkg/two.py"), "def other_py():\n    return 2\n").unwrap();
+    fs::write(
+        dir.path().join("pkg/two.py"),
+        "def other_py():\n    return 2\n",
+    )
+    .unwrap();
     git(dir.path(), &["add", "."]);
     git(dir.path(), &["commit", "-m", "before moves"]);
 
@@ -194,7 +205,11 @@ pub fn migrate_me(
 "#,
     )
     .unwrap();
-    fs::write(dir.path().join("pkg/one.py"), "def keep_py():\n    return 1\n").unwrap();
+    fs::write(
+        dir.path().join("pkg/one.py"),
+        "def keep_py():\n    return 1\n",
+    )
+    .unwrap();
     fs::write(
         dir.path().join("pkg/two.py"),
         r#"
@@ -219,7 +234,11 @@ def move_py_fn(items):
     let embedder = DeterministicFeatureHasherEmbedder::new(256);
 
     let report = run_drift(&repo, &mut store, &embedder, "HEAD~1..HEAD").unwrap();
-    assert_eq!(report.moved_symbols, 2, "expected 2 moved symbols: {:?}", report.entries);
+    assert_eq!(
+        report.moved_symbols, 2,
+        "expected 2 moved symbols: {:?}",
+        report.entries
+    );
 
     let moved_rs = report
         .entries
@@ -273,7 +292,13 @@ pub fn parse_ast_tokens(src: &str) -> usize {
     let wt_dir = wt_parent.path().join("wt1");
     git(
         dir.path(),
-        &["worktree", "add", wt_dir.to_str().unwrap(), "-b", "wt-branch"],
+        &[
+            "worktree",
+            "add",
+            wt_dir.to_str().unwrap(),
+            "-b",
+            "wt-branch",
+        ],
     );
 
     let repo = GitRepo::open(&wt_dir).unwrap();
@@ -285,7 +310,10 @@ pub fn parse_ast_tokens(src: &str) -> usize {
     let exclude_path = repo.common_git_dir().join("info/exclude");
     let exclude_txt = fs::read_to_string(&exclude_path).unwrap();
     assert_eq!(
-        exclude_txt.lines().filter(|l| l.trim() == ".lattice/").count(),
+        exclude_txt
+            .lines()
+            .filter(|l| l.trim() == ".lattice/")
+            .count(),
         1
     );
 
@@ -304,17 +332,13 @@ pub fn parse_ast_tokens(src: &str) -> usize {
     .unwrap();
     assert!(!q.results.is_empty());
     assert_eq!(q.results[0].symbol_name, "parse_ast_tokens");
-    assert!(
-        q.results[0]
-            .imports
-            .iter()
-            .any(|i| i.contains("tokenize_expression"))
-    );
-    assert!(
-        q.results[0]
-            .neighbor_files
-            .contains(&"src/tokenizer.rs".to_string())
-    );
+    assert!(q.results[0]
+        .imports
+        .iter()
+        .any(|i| i.contains("tokenize_expression")));
+    assert!(q.results[0]
+        .neighbor_files
+        .contains(&"src/tokenizer.rs".to_string()));
 }
 
 #[test]
@@ -442,11 +466,15 @@ fn mcp_stdio_json_rpc_roundtrip() {
         );
     }
 
-    let q_text = responses[2]["result"]["content"][0]["text"].as_str().unwrap();
+    let q_text = responses[2]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
     let q_json: Value = serde_json::from_str(q_text).unwrap();
     assert_eq!(q_json["results"][0]["symbol_name"], "encrypt_payload");
 
-    let d_text = responses[3]["result"]["content"][0]["text"].as_str().unwrap();
+    let d_text = responses[3]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
     let d_json: Value = serde_json::from_str(d_text).unwrap();
     assert_eq!(d_json["entries"][0]["symbol_name"], "encrypt_payload");
     assert_eq!(d_json["entries"][0]["status"], "modified");
@@ -519,7 +547,11 @@ pub fn build() -> i32 { 999 }
     // Move decorated `main` into `dst_mod.py` (which ALREADY has `main`!)
     // Move attributed `build` into `b.rs` (REPLACING `b.rs`'s old `build`!)
     // Move & slightly edit `refactor_and_tweak` into `b.rs`
-    fs::write(dir.path().join("pkg/src_mod.py"), "def keep_src():\n    return 1\n").unwrap();
+    fs::write(
+        dir.path().join("pkg/src_mod.py"),
+        "def keep_src():\n    return 1\n",
+    )
+    .unwrap();
     fs::write(
         dir.path().join("pkg/dst_mod.py"),
         r#"
@@ -540,7 +572,11 @@ def main(
     )
     .unwrap();
 
-    fs::write(dir.path().join("src/a.rs"), "pub fn stay_in_a() -> i32 { 7 }\n").unwrap();
+    fs::write(
+        dir.path().join("src/a.rs"),
+        "pub fn stay_in_a() -> i32 { 7 }\n",
+    )
+    .unwrap();
     fs::write(
         dir.path().join("src/b.rs"),
         r#"
@@ -649,7 +685,11 @@ fn batched_http_neural_embedder_matryoshka_and_model_isolation() {
                                 if k.eq_ignore_ascii_case("content-length") {
                                     content_len = v.trim().parse().unwrap_or(0);
                                 } else if k.eq_ignore_ascii_case("authorization") {
-                                    log_srv.lock().unwrap().auth_headers.push(v.trim().to_string());
+                                    log_srv
+                                        .lock()
+                                        .unwrap()
+                                        .auth_headers
+                                        .push(v.trim().to_string());
                                 }
                             }
                         }
@@ -746,15 +786,28 @@ fn batched_http_neural_embedder_matryoshka_and_model_isolation() {
     let recorded = log.lock().unwrap();
     // Each run makes 1 query call (len 1) + 3 batched document calls (64, 64, 2)
     assert_eq!(recorded.batch_sizes, vec![1, 64, 64, 2, 1, 64, 64, 2]);
-    assert!(recorded.auth_headers.iter().all(|h| h == "Bearer secret-token"));
-    assert!(recorded.inputs.iter().any(|s| s.starts_with("search_query: compute metric 42")));
-    assert!(recorded.inputs.iter().any(|s| s.starts_with("search_document: ")));
+    assert!(recorded
+        .auth_headers
+        .iter()
+        .all(|h| h == "Bearer secret-token"));
+    assert!(recorded
+        .inputs
+        .iter()
+        .any(|s| s.starts_with("search_query: compute metric 42")));
+    assert!(recorded
+        .inputs
+        .iter()
+        .any(|s| s.starts_with("search_document: ")));
 }
 
 fn spawn_mock_embed_server(
     max_requests: usize,
     fail_on_request_index: Option<usize>,
-) -> (String, Arc<Mutex<MockEmbedLog>>, std::thread::JoinHandle<()>) {
+) -> (
+    String,
+    Arc<Mutex<MockEmbedLog>>,
+    std::thread::JoinHandle<()>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let log = Arc::new(Mutex::new(MockEmbedLog::default()));
@@ -1009,7 +1062,10 @@ fn test_ignore_hidden_files_and_gitignore_rules_during_directory_walk() {
         },
     )
     .unwrap();
-    assert!(q_raw.results[0].is_test, "with --include-tests, verbose test ranks first");
+    assert!(
+        q_raw.results[0].is_test,
+        "with --include-tests, verbose test ranks first"
+    );
 
     // Default ranking applies 0.85x multiplier to test symbols -> production ranks #1!
     let q_default = run_query(
@@ -1023,7 +1079,10 @@ fn test_ignore_hidden_files_and_gitignore_rules_during_directory_walk() {
         },
     )
     .unwrap();
-    assert!(!q_default.results[0].is_test, "production symbol must rank #1 by default");
+    assert!(
+        !q_default.results[0].is_test,
+        "production symbol must rank #1 by default"
+    );
     assert_eq!(q_default.results[0].symbol_name, "ignore_hidden_files_walk");
 
     // --no-tests excludes test symbols completely
@@ -1089,7 +1148,11 @@ fn lazy_llama_embedder_skips_gguf_load_on_warm_drift_and_cached_query() {
     let qv_b = quantize_f32_to_i8(&[0.0_f32, 1.0, 0.0, 0.0]);
     let mut sym_vecs = Vec::new();
     for sym in p1.symbols.iter().chain(p2.symbols.iter()) {
-        let vec = if sym.symbol_name == "auth_token" { qv_a.clone() } else { qv_b.clone() };
+        let vec = if sym.symbol_name == "auth_token" {
+            qv_a.clone()
+        } else {
+            qv_b.clone()
+        };
         sym_vecs.push((sym.norm_hash.clone(), vec));
     }
     store
@@ -1116,12 +1179,18 @@ fn lazy_llama_embedder_skips_gguf_load_on_warm_drift_and_cached_query() {
         },
     )
     .unwrap();
-    assert!(!lazy.is_loaded(), "cached query_vectors + exact_neural must NOT load GGUF");
+    assert!(
+        !lazy.is_loaded(),
+        "cached query_vectors + exact_neural must NOT load GGUF"
+    );
     assert_eq!(q_rep.model_id, "dummy-lazy-4");
     assert_eq!(q_rep.results[0].symbol_name, "auth_token");
 
     let d_rep = run_drift(&repo, &mut store, &lazy, "HEAD~1..HEAD").unwrap();
-    assert!(!lazy.is_loaded(), "warm drift with 0 missing symbols must NOT load GGUF");
+    assert!(
+        !lazy.is_loaded(),
+        "warm drift with 0 missing symbols must NOT load GGUF"
+    );
     assert_eq!(d_rep.model_id, "dummy-lazy-4");
     assert_eq!(d_rep.entries[0].symbol_name, "auth_token");
 
@@ -1130,8 +1199,24 @@ fn lazy_llama_embedder_skips_gguf_load_on_warm_drift_and_cached_query() {
     // Also verify CLI process succeeds without loading the corrupt GGUF!
     let bin = env!("CARGO_BIN_EXE_lattice");
     for args in [
-        vec!["--repo", repo_dir.path().to_str().unwrap(), "query", query_str, "--rev", "HEAD", "--top-k", "2", "--json"],
-        vec!["--repo", repo_dir.path().to_str().unwrap(), "drift", "HEAD~1..HEAD", "--json"],
+        vec![
+            "--repo",
+            repo_dir.path().to_str().unwrap(),
+            "query",
+            query_str,
+            "--rev",
+            "HEAD",
+            "--top-k",
+            "2",
+            "--json",
+        ],
+        vec![
+            "--repo",
+            repo_dir.path().to_str().unwrap(),
+            "drift",
+            "HEAD~1..HEAD",
+            "--json",
+        ],
     ] {
         let out = Command::new(bin)
             .args(&args)
@@ -1206,7 +1291,11 @@ fn llama_gguf_model_registry_import_use_remove_and_cpu_metal() {
         "--symlink",
         "--json",
     ]);
-    assert!(imp.status.success(), "import failed: {}", String::from_utf8_lossy(&imp.stderr));
+    assert!(
+        imp.status.success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&imp.stderr)
+    );
     let imp_json: Value = serde_json::from_slice(&imp.stdout).unwrap();
     assert_eq!(imp_json["name"], "test-bge-q8");
     assert_eq!(imp_json["matryoshka_dims"], 256);
@@ -1233,7 +1322,11 @@ fn llama_gguf_model_registry_import_use_remove_and_cpu_metal() {
         "2",
         "--json",
     ]);
-    assert!(q_cpu.status.success(), "cpu query failed: {}", String::from_utf8_lossy(&q_cpu.stderr));
+    assert!(
+        q_cpu.status.success(),
+        "cpu query failed: {}",
+        String::from_utf8_lossy(&q_cpu.stderr)
+    );
     let qc_json: Value = serde_json::from_slice(&q_cpu.stdout).unwrap();
     assert_eq!(qc_json["model_id"], "test-bge-q8");
     assert_eq!(qc_json["retrieval_mode"], "exact_neural");
@@ -1253,7 +1346,11 @@ fn llama_gguf_model_registry_import_use_remove_and_cpu_metal() {
             "2",
             "--json",
         ]);
-        assert!(q_metal.status.success(), "metal query failed: {}", String::from_utf8_lossy(&q_metal.stderr));
+        assert!(
+            q_metal.status.success(),
+            "metal query failed: {}",
+            String::from_utf8_lossy(&q_metal.stderr)
+        );
     }
 
     let d_out = run_lat(&[
@@ -1263,13 +1360,19 @@ fn llama_gguf_model_registry_import_use_remove_and_cpu_metal() {
         "HEAD~1..HEAD",
         "--json",
     ]);
-    assert!(d_out.status.success(), "drift failed: {}", String::from_utf8_lossy(&d_out.stderr));
+    assert!(
+        d_out.status.success(),
+        "drift failed: {}",
+        String::from_utf8_lossy(&d_out.stderr)
+    );
     let d_json: Value = serde_json::from_slice(&d_out.stdout).unwrap();
     assert_eq!(d_json["model_id"], "test-bge-q8");
     assert_eq!(d_json["entries"][0]["symbol_name"], "auth_token");
 
     // 4. `remove` falls back cleanly to lexical hashing
-    assert!(run_lat(&["model", "remove", "test-bge-q8"]).status.success());
+    assert!(run_lat(&["model", "remove", "test-bge-q8"])
+        .status
+        .success());
     let q_fb = run_lat(&[
         "--repo",
         repo_dir.path().to_str().unwrap(),
@@ -1293,18 +1396,46 @@ fn llama_gguf_model_registry_import_use_remove_and_cpu_metal() {
 #[test]
 fn default_build_lists_only_rust_and_python_and_ignores_other_extensions() {
     let bin = env!("CARGO_BIN_EXE_lattice");
-    let out = Command::new(bin).args(["languages", "--json"]).output().unwrap();
+    let out = Command::new(bin)
+        .args(["languages", "--json"])
+        .output()
+        .unwrap();
     assert!(out.status.success());
     let json_val: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json_val["mode"], "default");
     assert_eq!(json_val["language_ids"], json!(["python", "rust"]));
 
     let dir = init_repo();
-    commit_file(dir.path(), "src/lib.rs", b"pub fn alpha() -> i32 { 1 }\n", "rs");
-    commit_file(dir.path(), "pkg/app.py", b"def beta():\n    return 2\n", "py");
-    commit_file(dir.path(), "web/index.ts", b"export function gamma() { return 3; }\n", "ts");
-    commit_file(dir.path(), "cmd/main.go", b"package main\nfunc delta() int { return 4 }\n", "go");
-    commit_file(dir.path(), "infra/main.tf", b"resource \"null_resource\" \"x\" {}\n", "tf");
+    commit_file(
+        dir.path(),
+        "src/lib.rs",
+        b"pub fn alpha() -> i32 { 1 }\n",
+        "rs",
+    );
+    commit_file(
+        dir.path(),
+        "pkg/app.py",
+        b"def beta():\n    return 2\n",
+        "py",
+    );
+    commit_file(
+        dir.path(),
+        "web/index.ts",
+        b"export function gamma() { return 3; }\n",
+        "ts",
+    );
+    commit_file(
+        dir.path(),
+        "cmd/main.go",
+        b"package main\nfunc delta() int { return 4 }\n",
+        "go",
+    );
+    commit_file(
+        dir.path(),
+        "infra/main.tf",
+        b"resource \"null_resource\" \"x\" {}\n",
+        "tf",
+    );
 
     let repo = GitRepo::open(dir.path()).unwrap();
     let db_path = repo.ensure_lattice_dir().unwrap();
@@ -1332,10 +1463,7 @@ mod all_languages_tests {
         let embedder = DeterministicFeatureHasherEmbedder::new(256);
 
         let report = run_drift(&repo, &mut store, &embedder, "HEAD~1..HEAD").unwrap();
-        assert_eq!(
-            report.parse_errors, 0,
-            "unexpected parse error for {path}"
-        );
+        assert_eq!(report.parse_errors, 0, "unexpected parse error for {path}");
         let entry = report
             .entries
             .iter()
@@ -1363,7 +1491,10 @@ mod all_languages_tests {
     #[test]
     fn cli_languages_reports_all_25_extractors() {
         let bin = env!("CARGO_BIN_EXE_lattice");
-        let out = Command::new(bin).args(["languages", "--json"]).output().unwrap();
+        let out = Command::new(bin)
+            .args(["languages", "--json"])
+            .output()
+            .unwrap();
         assert!(out.status.success());
         let val: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(val["mode"], "all-languages");
@@ -1374,9 +1505,31 @@ mod all_languages_tests {
             .map(|v| v.as_str().unwrap().to_string())
             .collect();
         for expected in [
-            "rust", "python", "typescript", "tsx", "go", "c", "cpp", "swift", "kotlin", "dart",
-            "java", "csharp", "php", "ruby", "scala", "sql", "proto", "graphql", "bash",
-            "terraform", "yaml", "json", "toml", "dockerfile", "markdown",
+            "rust",
+            "python",
+            "typescript",
+            "tsx",
+            "go",
+            "c",
+            "cpp",
+            "swift",
+            "kotlin",
+            "dart",
+            "java",
+            "csharp",
+            "php",
+            "ruby",
+            "scala",
+            "sql",
+            "proto",
+            "graphql",
+            "bash",
+            "terraform",
+            "yaml",
+            "json",
+            "toml",
+            "dockerfile",
+            "markdown",
         ] {
             assert!(ids.contains(expected), "missing extractor '{expected}'");
         }
@@ -1415,7 +1568,11 @@ export class AuthService {
 "#;
         let parsed = parse_blob_for_path("src/auth.ts", ts_v1).unwrap();
         assert!(!parsed.had_errors);
-        let names: HashSet<&str> = parsed.symbols.iter().map(|s| s.symbol_name.as_str()).collect();
+        let names: HashSet<&str> = parsed
+            .symbols
+            .iter()
+            .map(|s| s.symbol_name.as_str())
+            .collect();
         for n in [
             "AuthConfig",
             "UserId",
@@ -1438,7 +1595,10 @@ export function UserCard({ name }: { name: string }) {
 "#;
         let tsx_parsed = parse_blob_for_path("src/UserCard.test.tsx", tsx).unwrap();
         assert!(!tsx_parsed.had_errors);
-        assert!(tsx_parsed.symbols.iter().any(|s| s.symbol_name == "UserCard" && s.is_test));
+        assert!(tsx_parsed
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "UserCard" && s.is_test));
 
         let go_v1 = br#"
 package server
@@ -1484,13 +1644,28 @@ func (s *Server) Start(ctx context.Context) error {
 "#;
         let go_parsed = parse_blob_for_path("pkg/server.go", go_v1).unwrap();
         assert!(!go_parsed.had_errors);
-        assert!(go_parsed.imports.contains(&"myapp/internal/auth".to_string()));
-        assert!(go_parsed.symbols.iter().any(|s| s.symbol_name == "Server" && s.kind == "struct"));
-        assert!(go_parsed.symbols.iter().any(|s| s.symbol_name == "Handler" && s.kind == "interface"));
-        assert!(go_parsed.symbols.iter().any(|s| s.symbol_name == "Server.Start" && s.kind == "method"));
+        assert!(go_parsed
+            .imports
+            .contains(&"myapp/internal/auth".to_string()));
+        assert!(go_parsed
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "Server" && s.kind == "struct"));
+        assert!(go_parsed
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "Handler" && s.kind == "interface"));
+        assert!(go_parsed
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "Server.Start" && s.kind == "method"));
         assert_drift_zero_for_reformat("pkg/server.go", go_v1, go_v2, "NewServer");
 
-        let go_test = parse_blob_for_path("pkg/server_test.go", b"package server\nfunc TestStart(t *testing.T) {}\n").unwrap();
+        let go_test = parse_blob_for_path(
+            "pkg/server_test.go",
+            b"package server\nfunc TestStart(t *testing.T) {}\n",
+        )
+        .unwrap();
         assert!(go_test.symbols[0].is_test);
     }
 
@@ -1507,8 +1682,14 @@ public class UserRepo {
         let jp = parse_blob_for_path("src/test/java/UserRepoTest.java", java).unwrap();
         assert!(!jp.had_errors);
         assert!(jp.imports.contains(&"java.util.List".to_string()));
-        assert!(jp.symbols.iter().any(|s| s.symbol_name == "UserRepo" && s.is_test));
-        assert!(jp.symbols.iter().any(|s| s.symbol_name == "UserRepo.findAll" && s.kind == "method"));
+        assert!(jp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "UserRepo" && s.is_test));
+        assert!(jp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "UserRepo.findAll" && s.kind == "method"));
 
         // C#
         let csharp = br#"
@@ -1522,9 +1703,17 @@ public class AuthTests {
 "#;
         let csp = parse_blob_for_path("tests/AuthTests.cs", csharp).unwrap();
         assert!(!csp.had_errors);
-        assert!(csp.imports.contains(&"System.Collections.Generic".to_string()));
-        assert!(csp.symbols.iter().any(|s| s.symbol_name == "App.Auth.UserDto" && s.kind == "record"));
-        assert!(csp.symbols.iter().any(|s| s.symbol_name == "App.Auth.AuthTests.CheckLogin" && s.is_test));
+        assert!(csp
+            .imports
+            .contains(&"System.Collections.Generic".to_string()));
+        assert!(csp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "App.Auth.UserDto" && s.kind == "record"));
+        assert!(csp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "App.Auth.AuthTests.CheckLogin" && s.is_test));
 
         // Kotlin
         let kt = br#"
@@ -1542,10 +1731,21 @@ class AuthTest {
 "#;
         let ktp = parse_blob_for_path("src/AuthTest.kt", kt).unwrap();
         assert!(!ktp.had_errors);
-        assert!(ktp.imports.contains(&"kotlinx.coroutines.flow.Flow".to_string()));
-        assert!(ktp.symbols.iter().any(|s| s.symbol_name == "TokenStore" && s.kind == "interface"));
-        assert!(ktp.symbols.iter().any(|s| s.symbol_name == "Registry" && s.kind == "object"));
-        assert!(ktp.symbols.iter().any(|s| s.symbol_name == "AuthTest.verify" && s.is_test));
+        assert!(ktp
+            .imports
+            .contains(&"kotlinx.coroutines.flow.Flow".to_string()));
+        assert!(ktp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "TokenStore" && s.kind == "interface"));
+        assert!(ktp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "Registry" && s.kind == "object"));
+        assert!(ktp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "AuthTest.verify" && s.is_test));
 
         // Swift
         let swift = br#"
@@ -1559,8 +1759,14 @@ struct SessionManager {
         let swp = parse_blob_for_path("Sources/Session.swift", swift).unwrap();
         assert!(!swp.had_errors);
         assert!(swp.imports.contains(&"Foundation".to_string()));
-        assert!(swp.symbols.iter().any(|s| s.symbol_name == "Authenticatable" && s.kind == "protocol"));
-        assert!(swp.symbols.iter().any(|s| s.symbol_name == "SessionManager.startSession" && s.kind == "method"));
+        assert!(swp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "Authenticatable" && s.kind == "protocol"));
+        assert!(swp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "SessionManager.startSession" && s.kind == "method"));
 
         // Scala
         let scala = br#"
@@ -1572,8 +1778,14 @@ class RepoSpec
         let scp = parse_blob_for_path("src/MainApp.scala", scala).unwrap();
         assert!(!scp.had_errors);
         assert!(scp.imports.contains(&"scala.concurrent.Future".to_string()));
-        assert!(scp.symbols.iter().any(|s| s.symbol_name == "Repo" && s.kind == "trait"));
-        assert!(scp.symbols.iter().any(|s| s.symbol_name == "RepoSpec" && s.is_test));
+        assert!(scp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "Repo" && s.kind == "trait"));
+        assert!(scp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "RepoSpec" && s.is_test));
 
         // PHP
         let php = br#"<?php
@@ -1586,8 +1798,14 @@ class Guard implements AuthInterface {
         let phpp = parse_blob_for_path("src/Guard.php", php).unwrap();
         assert!(!phpp.had_errors);
         assert!(phpp.imports.contains(&"App\\Services\\Hasher".to_string()));
-        assert!(phpp.symbols.iter().any(|s| s.symbol_name == "AuthInterface" && s.kind == "interface"));
-        assert!(phpp.symbols.iter().any(|s| s.symbol_name == "Guard::check" && s.kind == "method"));
+        assert!(phpp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "AuthInterface" && s.kind == "interface"));
+        assert!(phpp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "Guard::check" && s.kind == "method"));
 
         // Dart
         let dart = br#"
@@ -1601,9 +1819,18 @@ void main() {}
         let dp = parse_blob_for_path("test/api_client_test.dart", dart).unwrap();
         assert!(!dp.had_errors);
         assert!(dp.imports.contains(&"package:http/http.dart".to_string()));
-        assert!(dp.symbols.iter().any(|s| s.symbol_name == "ApiClient" && s.is_test));
-        assert!(dp.symbols.iter().any(|s| s.symbol_name == "ApiClient.fetch" && s.kind == "method"));
-        assert!(dp.symbols.iter().any(|s| s.symbol_name == "main" && s.kind == "function"));
+        assert!(dp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "ApiClient" && s.is_test));
+        assert!(dp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "ApiClient.fetch" && s.kind == "method"));
+        assert!(dp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "main" && s.kind == "function"));
 
         // C & C++
         let c_src = br#"
@@ -1614,7 +1841,10 @@ int decode_packet(struct Packet *p) { return p->len; }
         let cp = parse_blob_for_path("src/codec.c", c_src).unwrap();
         assert!(!cp.had_errors);
         assert!(cp.imports.contains(&"codec.h".to_string()));
-        assert!(cp.symbols.iter().any(|s| s.symbol_name == "Packet" && s.kind == "struct"));
+        assert!(cp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "Packet" && s.kind == "struct"));
         assert!(cp.symbols.iter().any(|s| s.symbol_name == "decode_packet"));
 
         let cpp_v1 = br#"
@@ -1645,7 +1875,10 @@ public:
         let cppp = parse_blob_for_path("src/engine.cpp", cpp_v1).unwrap();
         assert!(!cppp.had_errors);
         assert!(cppp.imports.contains(&"vector".to_string()));
-        assert!(cppp.symbols.iter().any(|s| s.symbol_name == "core::Engine::step"));
+        assert!(cppp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "core::Engine::step"));
         assert_drift_zero_for_reformat("src/engine.cpp", cpp_v1, cpp_v2, "core::Engine::step");
 
         // Ruby & Bash
@@ -1667,8 +1900,14 @@ end
         assert!(!rbp.had_errors);
         assert!(rbp.imports.contains(&"json".to_string()));
         assert!(rbp.imports.contains(&"./helper".to_string()));
-        assert!(rbp.symbols.iter().any(|s| s.symbol_name == "Billing::Invoice::total" && s.is_test));
-        assert!(rbp.symbols.iter().any(|s| s.symbol_name == "Billing::Invoice::self.build"));
+        assert!(rbp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "Billing::Invoice::total" && s.is_test));
+        assert!(rbp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "Billing::Invoice::self.build"));
 
         let sh = br#"
 #!/usr/bin/env bash
@@ -1704,10 +1943,22 @@ CREATE FUNCTION count_users() RETURNS INT AS $$ SELECT 1; $$ LANGUAGE SQL;
 "#;
         let sp = parse_blob_for_path("db/schema.sql", sql_v1).unwrap();
         assert!(!sp.had_errors);
-        assert!(sp.symbols.iter().any(|s| s.symbol_name == "users" && s.kind == "table"));
-        assert!(sp.symbols.iter().any(|s| s.symbol_name == "active_users" && s.kind == "view"));
-        assert!(sp.symbols.iter().any(|s| s.symbol_name == "idx_users_email" && s.kind == "index"));
-        assert!(sp.symbols.iter().any(|s| s.symbol_name == "count_users" && s.kind == "function"));
+        assert!(sp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "users" && s.kind == "table"));
+        assert!(sp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "active_users" && s.kind == "view"));
+        assert!(sp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "idx_users_email" && s.kind == "index"));
+        assert!(sp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "count_users" && s.kind == "function"));
         assert_drift_zero_for_reformat("db/schema.sql", sql_v1, sql_v2, "users");
 
         let proto = br#"
@@ -1721,10 +1972,21 @@ service UserService {
 "#;
         let pp = parse_blob_for_path("api/user.proto", proto).unwrap();
         assert!(!pp.had_errors);
-        assert!(pp.imports.contains(&"google/protobuf/timestamp.proto".to_string()));
-        assert!(pp.symbols.iter().any(|s| s.symbol_name == "Status" && s.kind == "enum"));
-        assert!(pp.symbols.iter().any(|s| s.symbol_name == "UserRequest" && s.kind == "message"));
-        assert!(pp.symbols.iter().any(|s| s.symbol_name == "UserService.GetUser" && s.kind == "rpc"));
+        assert!(pp
+            .imports
+            .contains(&"google/protobuf/timestamp.proto".to_string()));
+        assert!(pp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "Status" && s.kind == "enum"));
+        assert!(pp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "UserRequest" && s.kind == "message"));
+        assert!(pp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "UserService.GetUser" && s.kind == "rpc"));
 
         let gql = br#"
 enum Role { ADMIN MEMBER }
@@ -1736,8 +1998,18 @@ fragment UserFields on User { id name }
 "#;
         let gp = parse_blob_for_path("schema/api.graphql", gql).unwrap();
         assert!(!gp.had_errors);
-        for name in ["Role", "Node", "UserInput", "User", "GetUsers", "UserFields"] {
-            assert!(gp.symbols.iter().any(|s| s.symbol_name == name), "missing gql {name}");
+        for name in [
+            "Role",
+            "Node",
+            "UserInput",
+            "User",
+            "GetUsers",
+            "UserFields",
+        ] {
+            assert!(
+                gp.symbols.iter().any(|s| s.symbol_name == name),
+                "missing gql {name}"
+            );
         }
     }
 
@@ -1782,10 +2054,18 @@ locals { env = "prod" }
             "module.vpc",
             "locals",
         ] {
-            assert!(tfp.symbols.iter().any(|s| s.symbol_name == name), "missing tf {name}");
+            assert!(
+                tfp.symbols.iter().any(|s| s.symbol_name == name),
+                "missing tf {name}"
+            );
         }
         assert!(tfp.imports.contains(&"./modules/vpc".to_string()));
-        assert_drift_zero_for_reformat("infra/main.tf", tf_v1, tf_v2, "resource.aws_iam_role.worker");
+        assert_drift_zero_for_reformat(
+            "infra/main.tf",
+            tf_v1,
+            tf_v2,
+            "resource.aws_iam_role.worker",
+        );
 
         // Helm Chart.yaml, values.yaml, _helpers.tpl, templates/deployment.yaml
         let chart_yaml = br#"
@@ -1808,7 +2088,10 @@ image:
 "#;
         let vp = parse_blob_for_path("charts/api/values.yaml", values_yaml).unwrap();
         assert!(!vp.had_errors);
-        assert!(vp.symbols.iter().any(|s| s.symbol_name == "image.repository"));
+        assert!(vp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "image.repository"));
         assert!(vp.symbols.iter().any(|s| s.symbol_name == "image.tag"));
 
         let helpers_tpl = br#"
@@ -1818,7 +2101,10 @@ image:
 "#;
         let hp = parse_blob_for_path("charts/api/templates/_helpers.tpl", helpers_tpl).unwrap();
         assert!(!hp.had_errors);
-        assert!(hp.symbols.iter().any(|s| s.symbol_name == "api.fullname" && s.kind == "template"));
+        assert!(hp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "api.fullname" && s.kind == "template"));
 
         let deploy_v1 = br#"
 {{- if .Values.enabled }}
@@ -1853,8 +2139,14 @@ spec:
 {{- end }}
 "#;
         let dp = parse_blob_for_path("charts/api/templates/deployment.yaml", deploy_v1).unwrap();
-        assert!(!dp.had_errors, "Helm template must parse cleanly without errors");
-        assert!(dp.symbols.iter().any(|s| s.symbol_name == "Deployment/api.fullname" && s.kind == "k8s_resource"));
+        assert!(
+            !dp.had_errors,
+            "Helm template must parse cleanly without errors"
+        );
+        assert!(dp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "Deployment/api.fullname" && s.kind == "k8s_resource"));
         assert!(dp.imports.contains(&"api.fullname".to_string()));
         assert!(dp.imports.contains(&".Values.enabled".to_string()));
         assert!(dp.imports.contains(&".Values.replicaCount".to_string()));
@@ -1884,7 +2176,10 @@ spec:
         let jsp = parse_blob_for_path("package.json", pkg_v1).unwrap();
         assert!(!jsp.had_errors);
         assert!(jsp.symbols.iter().any(|s| s.symbol_name == "scripts.build"));
-        assert!(jsp.symbols.iter().any(|s| s.symbol_name == "dependencies.zod"));
+        assert!(jsp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "dependencies.zod"));
         assert!(jsp.imports.contains(&"./schemas/config.json".to_string()));
         assert_drift_zero_for_reformat("package.json", pkg_v1, pkg_v2, "scripts");
 
@@ -1907,9 +2202,18 @@ name = "app-cli"
 "#;
         let tp = parse_blob_for_path("Cargo.toml", toml_v1).unwrap();
         assert!(!tp.had_errors);
-        assert!(tp.symbols.iter().any(|s| s.symbol_name == "edition" && s.kind == "config_key"));
-        assert!(tp.symbols.iter().any(|s| s.symbol_name == "package" && s.kind == "table"));
-        assert!(tp.symbols.iter().any(|s| s.symbol_name == "bin" && s.kind == "table_array"));
+        assert!(tp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "edition" && s.kind == "config_key"));
+        assert!(tp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "package" && s.kind == "table"));
+        assert!(tp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "bin" && s.kind == "table_array"));
         assert_drift_zero_for_reformat("Cargo.toml", toml_v1, toml_v2, "package");
 
         // Dockerfile
@@ -1937,11 +2241,26 @@ CMD ["--help"]
         assert!(dfp.imports.contains(&"rust:1.82".to_string()));
         assert!(dfp.imports.contains(&"debian:bookworm-slim".to_string()));
         assert!(dfp.imports.contains(&"builder".to_string()));
-        assert!(dfp.symbols.iter().any(|s| s.symbol_name == "builder" && s.kind == "stage"));
-        assert!(dfp.symbols.iter().any(|s| s.symbol_name == "TARGETPLATFORM" && s.kind == "arg"));
-        assert!(dfp.symbols.iter().any(|s| s.symbol_name == "RUST_LOG" && s.kind == "env"));
-        assert!(dfp.symbols.iter().any(|s| s.symbol_name == "ENTRYPOINT" && s.kind == "entrypoint"));
-        assert!(dfp.symbols.iter().any(|s| s.symbol_name == "CMD" && s.kind == "cmd"));
+        assert!(dfp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "builder" && s.kind == "stage"));
+        assert!(dfp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "TARGETPLATFORM" && s.kind == "arg"));
+        assert!(dfp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "RUST_LOG" && s.kind == "env"));
+        assert!(dfp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "ENTRYPOINT" && s.kind == "entrypoint"));
+        assert!(dfp
+            .symbols
+            .iter()
+            .any(|s| s.symbol_name == "CMD" && s.kind == "cmd"));
         assert_drift_zero_for_reformat("docker/Dockerfile.prod", df_v1, df_v2, "ENTRYPOINT");
 
         // Markdown
@@ -1956,9 +2275,18 @@ CMD ["--help"]
         assert!(!mdp.had_errors);
         assert!(mdp.imports.contains(&"./guide.md".to_string()));
         assert!(!mdp.imports.iter().any(|i| i.contains("https://")));
-        let details = mdp.symbols.iter().find(|s| s.symbol_name == "Details").unwrap();
+        let details = mdp
+            .symbols
+            .iter()
+            .find(|s| s.symbol_name == "Details")
+            .unwrap();
         assert!(details.embed_text.chars().count() <= 1500);
-        assert_drift_zero_for_reformat("docs/README.md", md_v1.as_bytes(), md_v2.as_bytes(), "Overview");
+        assert_drift_zero_for_reformat(
+            "docs/README.md",
+            md_v1.as_bytes(),
+            md_v2.as_bytes(),
+            "Overview",
+        );
 
         // Multi-language neighbor resolution via run_query
         let dir = init_repo();
@@ -1967,12 +2295,32 @@ import { Token } from "./types";
 export const verifyArrow = (t: Token): boolean => t.id.length > 0;
 export class AuthService {}
 "#;
-        commit_file(dir.path(), "src/types.ts", b"export interface Token { id: string; }\n", "ts types");
+        commit_file(
+            dir.path(),
+            "src/types.ts",
+            b"export interface Token { id: string; }\n",
+            "ts types",
+        );
         commit_file(dir.path(), "src/auth.ts", ts_src, "ts auth");
-        commit_file(dir.path(), "infra/modules/vpc/main.tf", b"variable \"cidr\" {}\n", "vpc module");
+        commit_file(
+            dir.path(),
+            "infra/modules/vpc/main.tf",
+            b"variable \"cidr\" {}\n",
+            "vpc module",
+        );
         commit_file(dir.path(), "infra/main.tf", tf_v1, "main tf");
-        commit_file(dir.path(), "docs/guide.md", b"# Install Guide\nRun install.\n", "guide");
-        commit_file(dir.path(), "docs/README.md", b"# Overview\nRead [Guide](./guide.md).\n", "readme");
+        commit_file(
+            dir.path(),
+            "docs/guide.md",
+            b"# Install Guide\nRun install.\n",
+            "guide",
+        );
+        commit_file(
+            dir.path(),
+            "docs/README.md",
+            b"# Overview\nRead [Guide](./guide.md).\n",
+            "readme",
+        );
 
         let repo = GitRepo::open(dir.path()).unwrap();
         let db_path = repo.ensure_lattice_dir().unwrap();
@@ -1987,8 +2335,14 @@ export class AuthService {}
             &QueryOptions::default(),
         )
         .unwrap();
-        let auth_hit = q_ts.results.iter().find(|h| h.path == "src/auth.ts").unwrap();
-        assert!(auth_hit.neighbor_files.contains(&"src/types.ts".to_string()));
+        let auth_hit = q_ts
+            .results
+            .iter()
+            .find(|h| h.path == "src/auth.ts")
+            .unwrap();
+        assert!(auth_hit
+            .neighbor_files
+            .contains(&"src/types.ts".to_string()));
 
         let q_tf = run_query(
             &repo,
@@ -1998,8 +2352,14 @@ export class AuthService {}
             &QueryOptions::default(),
         )
         .unwrap();
-        let tf_hit = q_tf.results.iter().find(|h| h.path == "infra/main.tf").unwrap();
-        assert!(tf_hit.neighbor_files.contains(&"infra/modules/vpc/main.tf".to_string()));
+        let tf_hit = q_tf
+            .results
+            .iter()
+            .find(|h| h.path == "infra/main.tf")
+            .unwrap();
+        assert!(tf_hit
+            .neighbor_files
+            .contains(&"infra/modules/vpc/main.tf".to_string()));
 
         let q_md = run_query(
             &repo,
@@ -2009,7 +2369,11 @@ export class AuthService {}
             &QueryOptions::default(),
         )
         .unwrap();
-        let md_hit = q_md.results.iter().find(|h| h.path == "docs/README.md").unwrap();
+        let md_hit = q_md
+            .results
+            .iter()
+            .find(|h| h.path == "docs/README.md")
+            .unwrap();
         assert!(md_hit.neighbor_files.contains(&"docs/guide.md".to_string()));
     }
 }
@@ -2017,7 +2381,7 @@ export class AuthService {}
 #[test]
 fn blast_multi_hop_rust_and_python_edges_cli_and_mcp() {
     use lattice::ast::parse_blob;
-    use lattice::drift::{BlastOptions, run_blast};
+    use lattice::drift::{run_blast, BlastOptions};
 
     let dir = init_repo();
     let store_rs = br#"
@@ -2107,8 +2471,16 @@ pub fn validate_crc(x: i32) -> i32 {
 "#;
     let p_a = parse_blob("rust", "src/store.rs", store_rs).unwrap();
     let p_b = parse_blob("rust", "src/store.rs", store_rs_fmt).unwrap();
-    let l_a = p_a.symbols.iter().find(|s| s.symbol_name.ends_with("::load")).unwrap();
-    let l_b = p_b.symbols.iter().find(|s| s.symbol_name.ends_with("::load")).unwrap();
+    let l_a = p_a
+        .symbols
+        .iter()
+        .find(|s| s.symbol_name.ends_with("::load"))
+        .unwrap();
+    let l_b = p_b
+        .symbols
+        .iter()
+        .find(|s| s.symbol_name.ends_with("::load"))
+        .unwrap();
     assert_eq!(l_a.norm_hash, l_b.norm_hash);
     assert!(!p_a.edges.is_empty());
 
@@ -2131,57 +2503,43 @@ pub fn validate_crc(x: i32) -> i32 {
     .unwrap();
     assert_eq!(blast.target_symbols.len(), 1);
     assert_eq!(blast.target_symbols[0].symbol_name, "process_request");
-    assert!(
-        blast
-            .upstream_callers
-            .iter()
-            .any(|h| h.symbol_name == "handle_http" && h.hop == 1)
-    );
-    assert!(
-        blast
-            .covering_tests
-            .iter()
-            .any(|h| h.symbol_name == "test_process_request" && h.edge_kind == "tested_by")
-    );
-    assert!(
-        blast
-            .downstream_callees
-            .iter()
-            .any(|h| h.symbol_name.ends_with("::load") && h.hop == 1)
-    );
-    assert!(
-        blast
-            .downstream_callees
-            .iter()
-            .any(|h| h.symbol_name == "decode_row" && h.hop == 2)
-    );
+    assert!(blast
+        .upstream_callers
+        .iter()
+        .any(|h| h.symbol_name == "handle_http" && h.hop == 1));
+    assert!(blast
+        .covering_tests
+        .iter()
+        .any(|h| h.symbol_name == "test_process_request" && h.edge_kind == "tested_by"));
+    assert!(blast
+        .downstream_callees
+        .iter()
+        .any(|h| h.symbol_name.ends_with("::load") && h.hop == 1));
+    assert!(blast
+        .downstream_callees
+        .iter()
+        .any(|h| h.symbol_name == "decode_row" && h.hop == 2));
 
     // Rust: trait implementations
     let trait_blast = run_blast(&repo, &mut store, "Storage", &BlastOptions::default()).unwrap();
-    assert!(
-        trait_blast
-            .implementations
-            .iter()
-            .any(|h| h.symbol_name == "SqlStore" && h.edge_kind == "implemented_by")
-    );
+    assert!(trait_blast
+        .implementations
+        .iter()
+        .any(|h| h.symbol_name == "SqlStore" && h.edge_kind == "implemented_by"));
 
     // Python: class inheritance + covering test
     let py_base_blast =
         run_blast(&repo, &mut store, "BaseHandler", &BlastOptions::default()).unwrap();
-    assert!(
-        py_base_blast
-            .implementations
-            .iter()
-            .any(|h| h.symbol_name == "ApiHandler" && h.edge_kind == "implemented_by")
-    );
+    assert!(py_base_blast
+        .implementations
+        .iter()
+        .any(|h| h.symbol_name == "ApiHandler" && h.edge_kind == "implemented_by"));
     let py_run_blast =
         run_blast(&repo, &mut store, "run_handler", &BlastOptions::default()).unwrap();
-    assert!(
-        py_run_blast
-            .covering_tests
-            .iter()
-            .any(|h| h.symbol_name == "test_run_handler" && h.edge_kind == "tested_by")
-    );
+    assert!(py_run_blast
+        .covering_tests
+        .iter()
+        .any(|h| h.symbol_name == "test_run_handler" && h.edge_kind == "tested_by"));
 
     drop(store);
 
@@ -2205,27 +2563,21 @@ pub fn validate_crc(x: i32) -> i32 {
         String::from_utf8_lossy(&cli_out.stderr)
     );
     let cli_json: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
-    assert!(
-        cli_json["upstream_callers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["symbol_name"].as_str().unwrap().ends_with("::load") && e["hop"] == 1)
-    );
-    assert!(
-        cli_json["upstream_callers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["symbol_name"] == "process_request" && e["hop"] == 2)
-    );
-    assert!(
-        cli_json["downstream_callees"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["symbol_name"] == "validate_crc" && e["hop"] == 1)
-    );
+    assert!(cli_json["upstream_callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["symbol_name"].as_str().unwrap().ends_with("::load") && e["hop"] == 1));
+    assert!(cli_json["upstream_callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["symbol_name"] == "process_request" && e["hop"] == 2));
+    assert!(cli_json["downstream_callees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["symbol_name"] == "validate_crc" && e["hop"] == 1));
 
     // MCP `tools/list` & `tools/call` for `get_symbol_blast_radius`
     let mut child = Command::new(bin)
@@ -2267,20 +2619,18 @@ pub fn validate_crc(x: i32) -> i32 {
     assert!(tools.iter().any(|t| t["name"] == "trace_symbols"));
     let blast_text = lines[1]["result"]["content"][0]["text"].as_str().unwrap();
     let blast_payload: Value = serde_json::from_str(blast_text).unwrap();
-    assert!(
-        blast_payload["implementations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["symbol_name"] == "SqlStore")
-    );
+    assert!(blast_payload["implementations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["symbol_name"] == "SqlStore"));
 }
 
 #[cfg(feature = "all-languages")]
 #[test]
 fn typed_edges_and_blast_across_ts_go_java_csharp_cpp_terraform_and_helm() {
     use lattice::ast::parse_blob_for_path;
-    use lattice::drift::{BlastOptions, run_blast};
+    use lattice::drift::{run_blast, BlastOptions};
 
     // TypeScript calls + implements
     let ts_src = br#"
@@ -2404,29 +2754,30 @@ spec:
     let db_path = repo.ensure_lattice_dir().unwrap();
     let mut store = Store::open(&db_path).unwrap();
 
-    let tf_blast = run_blast(&repo, &mut store, "variable.vpc_cidr", &BlastOptions::default()).unwrap();
-    assert!(
-        tf_blast
-            .config_links
-            .iter()
-            .any(|h| h.symbol_name == "resource.aws_subnet.main" && h.edge_kind == "configured_by")
-    );
+    let tf_blast = run_blast(
+        &repo,
+        &mut store,
+        "variable.vpc_cidr",
+        &BlastOptions::default(),
+    )
+    .unwrap();
+    assert!(tf_blast
+        .config_links
+        .iter()
+        .any(|h| h.symbol_name == "resource.aws_subnet.main" && h.edge_kind == "configured_by"));
 
-    let helm_blast = run_blast(&repo, &mut store, "replicaCount", &BlastOptions::default()).unwrap();
-    assert!(
-        helm_blast
-            .config_links
-            .iter()
-            .any(|h| h.symbol_name == "Deployment/app.fullname" && h.edge_kind == "configured_by")
-    );
+    let helm_blast =
+        run_blast(&repo, &mut store, "replicaCount", &BlastOptions::default()).unwrap();
+    assert!(helm_blast
+        .config_links
+        .iter()
+        .any(|h| h.symbol_name == "Deployment/app.fullname" && h.edge_kind == "configured_by"));
 
     let tpl_blast = run_blast(&repo, &mut store, "app.fullname", &BlastOptions::default()).unwrap();
-    assert!(
-        tpl_blast
-            .upstream_callers
-            .iter()
-            .any(|h| h.symbol_name == "Deployment/app.fullname" && h.edge_kind == "calls")
-    );
+    assert!(tpl_blast
+        .upstream_callers
+        .iter()
+        .any(|h| h.symbol_name == "Deployment/app.fullname" && h.edge_kind == "calls"));
 }
 
 #[test]
@@ -2491,8 +2842,14 @@ pub fn entry(x: i32) -> i32 { helper(x) }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_ne!(fs::metadata(&post_commit).unwrap().permissions().mode() & 0o111, 0);
-        assert_ne!(fs::metadata(&post_checkout).unwrap().permissions().mode() & 0o111, 0);
+        assert_ne!(
+            fs::metadata(&post_commit).unwrap().permissions().mode() & 0o111,
+            0
+        );
+        assert_ne!(
+            fs::metadata(&post_checkout).unwrap().permissions().mode() & 0o111,
+            0
+        );
     }
 
     // Re-running init must be idempotent.
@@ -2537,7 +2894,10 @@ pub fn entry(x: i32) -> i32 { helper(x) }
     let rep_nh: Value = serde_json::from_slice(&out_nh.stdout).unwrap();
     assert_eq!(rep_nh["hooks_installed"], json!(false));
     assert!(!dir_no_hooks.path().join(".git/hooks/post-commit").exists());
-    assert!(!dir_no_hooks.path().join(".git/hooks/post-checkout").exists());
+    assert!(!dir_no_hooks
+        .path()
+        .join(".git/hooks/post-checkout")
+        .exists());
 }
 
 #[test]
@@ -2568,7 +2928,10 @@ fn help_and_query_long_help_output_docs() {
         assert!(res.status.success(), "topic {topic} failed");
     }
 
-    let qh = Command::new(bin).args(["query", "--help"]).output().unwrap();
+    let qh = Command::new(bin)
+        .args(["query", "--help"])
+        .output()
+        .unwrap();
     assert!(qh.status.success());
     let qh_out = String::from_utf8_lossy(&qh.stdout);
     assert!(qh_out.contains("TEMP.rev_files"));
@@ -2605,12 +2968,7 @@ mod tests {
 
     let bin = env!("CARGO_BIN_EXE_lattice");
     let init_out = Command::new(bin)
-        .args([
-            "--repo",
-            dir.path().to_str().unwrap(),
-            "init",
-            "--no-hooks",
-        ])
+        .args(["--repo", dir.path().to_str().unwrap(), "init", "--no-hooks"])
         .env("LATTICE_NO_LOCAL_MODEL", "1")
         .env_remove("EMBEDDING_URL")
         .output()
@@ -2635,10 +2993,14 @@ mod tests {
         String::from_utf8_lossy(&raw_json.stderr)
     );
     let rows: Vec<Value> = serde_json::from_slice(&raw_json.stdout).unwrap();
-    assert!(rows.iter().any(|r| r["symbol_name"] == "alpha_core" && r["path"] == "src/lib.rs"));
+    assert!(rows
+        .iter()
+        .any(|r| r["symbol_name"] == "alpha_core" && r["path"] == "src/lib.rs"));
     let hex_oid = rows[0]["blob_oid"].as_str().unwrap();
     assert!(!hex_oid.is_empty());
-    assert!(hex_oid.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert!(hex_oid
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
 
     // ASCII table output joining rev_files + blob_edges
     let raw_table = Command::new(bin)
@@ -2666,7 +3028,13 @@ mod tests {
         "PRAGMA user_version = 99",
     ] {
         let bad = Command::new(bin)
-            .args(["--repo", dir.path().to_str().unwrap(), "query", "--raw", bad_sql])
+            .args([
+                "--repo",
+                dir.path().to_str().unwrap(),
+                "query",
+                "--raw",
+                bad_sql,
+            ])
             .output()
             .unwrap();
         assert!(
@@ -2762,7 +3130,10 @@ fn init_ai_generates_skills_merges_mcp_and_updates_docs_idempotently() {
 
     let agents_md = fs::read_to_string(dir.path().join("AGENTS.md")).unwrap();
     assert!(agents_md.contains("Always run unit tests before committing."));
-    assert_eq!(agents_md.matches("<!-- lattice-routing-rules -->").count(), 1);
+    assert_eq!(
+        agents_md.matches("<!-- lattice-routing-rules -->").count(),
+        1
+    );
     assert!(dir.path().join("CLAUDE.md").exists());
 
     // Re-running init-ai must be strictly idempotent.
@@ -2773,7 +3144,11 @@ fn init_ai_generates_skills_merges_mcp_and_updates_docs_idempotently() {
     assert!(out2.status.success());
     let rep2: Value = serde_json::from_slice(&out2.stdout).unwrap();
     for action in rep2["actions"].as_array().unwrap() {
-        assert_eq!(action["status"], json!("unchanged"), "action {action:?} should be unchanged");
+        assert_eq!(
+            action["status"],
+            json!("unchanged"),
+            "action {action:?} should be unchanged"
+        );
     }
 }
 
@@ -2783,11 +3158,17 @@ fn version_and_status_reports_git_coverage_and_ping() {
 
     let ver_long = Command::new(bin).args(["--version"]).output().unwrap();
     assert!(ver_long.status.success());
-    assert_eq!(String::from_utf8_lossy(&ver_long.stdout).trim(), "lattice 1.0.0");
+    assert_eq!(
+        String::from_utf8_lossy(&ver_long.stdout).trim(),
+        "lattice 1.0.0"
+    );
 
     let ver_short = Command::new(bin).args(["-V"]).output().unwrap();
     assert!(ver_short.status.success());
-    assert_eq!(String::from_utf8_lossy(&ver_short.stdout).trim(), "lattice 1.0.0");
+    assert_eq!(
+        String::from_utf8_lossy(&ver_short.stdout).trim(),
+        "lattice 1.0.0"
+    );
 
     let dir = init_repo();
     commit_file(
@@ -2845,18 +3226,27 @@ pub fn entry_point(v: i32) -> i32 { compute_hash(v) }
     assert!(sj["db_size_bytes"].as_u64().unwrap() > 0);
     assert_eq!(sj["git"]["exclude_configured"], json!(true));
     let hooks = sj["git"]["hooks"].as_array().unwrap();
-    assert!(hooks.iter().any(|h| h["name"] == "post-commit" && h["status"] == "installed"));
-    assert!(hooks.iter().any(|h| h["name"] == "post-checkout" && h["status"] == "installed"));
+    assert!(hooks
+        .iter()
+        .any(|h| h["name"] == "post-commit" && h["status"] == "installed"));
+    assert!(hooks
+        .iter()
+        .any(|h| h["name"] == "post-checkout" && h["status"] == "installed"));
     assert_eq!(sj["git"]["dirty_files"], json!(0));
     assert!(sj["total_symbols"].as_u64().unwrap() >= 2);
     assert!(sj["blob_edges"].as_u64().unwrap() >= 1);
     assert_eq!(sj["embedded_symbols"], sj["unique_symbols_for_embedding"]);
     assert!((sj["embedding_coverage_pct"].as_f64().unwrap() - 100.0).abs() < 0.01);
-    assert_eq!(sj["embedding_backend"], json!("DeterministicFeatureHasherEmbedder"));
+    assert_eq!(
+        sj["embedding_backend"],
+        json!("DeterministicFeatureHasherEmbedder")
+    );
     assert_eq!(sj["ping"]["status"], json!("healthy"));
     let tips = sj["tips"].as_array().unwrap();
     assert!(
-        !tips.iter().any(|t| t.as_str().unwrap_or("").contains("0 symbols missing")),
+        !tips
+            .iter()
+            .any(|t| t.as_str().unwrap_or("").contains("0 symbols missing")),
         "unexpected 0-missing-embeddings tip: {tips:?}"
     );
 }
@@ -2864,7 +3254,12 @@ pub fn entry_point(v: i32) -> i32 { compute_hash(v) }
 #[test]
 fn init_ai_copilot_generates_github_skills_instructions_and_vscode_mcp() {
     let dir = init_repo();
-    commit_file(dir.path(), "src/lib.rs", b"pub fn copilot_ok() {}\n", "init");
+    commit_file(
+        dir.path(),
+        "src/lib.rs",
+        b"pub fn copilot_ok() {}\n",
+        "init",
+    );
 
     fs::create_dir_all(dir.path().join(".vscode")).unwrap();
     fs::write(
@@ -3029,8 +3424,12 @@ pub fn brand_new_untracked_fn() -> i32 { crate::committed_helper() + 99 }
     assert_eq!(drift_json["rev_a"], json!("HEAD"));
     assert_eq!(drift_json["rev_b"], json!("WORKTREE"));
     let entries = drift_json["entries"].as_array().unwrap();
-    assert!(entries.iter().any(|e| e["symbol_name"] == "dirty_modified_logic"));
-    assert!(entries.iter().any(|e| e["symbol_name"] == "brand_new_untracked_fn"));
+    assert!(entries
+        .iter()
+        .any(|e| e["symbol_name"] == "dirty_modified_logic"));
+    assert!(entries
+        .iter()
+        .any(|e| e["symbol_name"] == "brand_new_untracked_fn"));
 
     // 2. Default `lat query` sees dirty/untracked symbols while `--no-worktree` ignores them
     let q_wt = Command::new(bin)
@@ -3047,13 +3446,11 @@ pub fn brand_new_untracked_fn() -> i32 { crate::committed_helper() + 99 }
         .unwrap();
     assert!(q_wt.status.success());
     let q_wt_json: Value = serde_json::from_slice(&q_wt.stdout).unwrap();
-    assert!(
-        q_wt_json["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["symbol_name"] == "brand_new_untracked_fn")
-    );
+    assert!(q_wt_json["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["symbol_name"] == "brand_new_untracked_fn"));
 
     let q_clean = Command::new(bin)
         .args([
@@ -3070,13 +3467,11 @@ pub fn brand_new_untracked_fn() -> i32 { crate::committed_helper() + 99 }
         .unwrap();
     assert!(q_clean.status.success());
     let q_clean_json: Value = serde_json::from_slice(&q_clean.stdout).unwrap();
-    assert!(
-        !q_clean_json["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["symbol_name"] == "brand_new_untracked_fn")
-    );
+    assert!(!q_clean_json["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["symbol_name"] == "brand_new_untracked_fn"));
 
     // 3. `lat trace` and `lat query --raw` with worktree overlay see untracked file
     let tr_wt = Command::new(bin)
@@ -3091,13 +3486,11 @@ pub fn brand_new_untracked_fn() -> i32 { crate::committed_helper() + 99 }
         .unwrap();
     assert!(tr_wt.status.success());
     let tr_json: Value = serde_json::from_slice(&tr_wt.stdout).unwrap();
-    assert!(
-        tr_json["downstream_callees"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["symbol_name"] == "committed_helper")
-    );
+    assert!(tr_json["downstream_callees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["symbol_name"] == "committed_helper"));
 
     let raw_wt = Command::new(bin)
         .args([
@@ -3189,13 +3582,11 @@ mod tests {
     assert_eq!(mj["total_files"], json!(3));
     assert!(mj["total_symbols"].as_u64().unwrap() >= 4);
     assert!(!mj["top_modules"].as_array().unwrap().is_empty());
-    assert!(
-        mj["entrypoints"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["symbol_name"] == "handle_request")
-    );
+    assert!(mj["entrypoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["symbol_name"] == "handle_request"));
 
     // 2. 2-arg `lat trace handle_request load_user_row --include-source --json` finds shortest path with source
     let path_out = Command::new(bin)
@@ -3225,7 +3616,10 @@ mod tests {
     assert_eq!(hops[0]["to_symbol"], json!("verify_session"));
     assert_eq!(hops[1]["from_symbol"], json!("verify_session"));
     assert_eq!(hops[1]["to_symbol"], json!("load_user_row"));
-    assert!(hops[0]["from_source"].as_str().unwrap().contains("verify_session"));
+    assert!(hops[0]["from_source"]
+        .as_str()
+        .unwrap()
+        .contains("verify_session"));
     assert!(pj["source_tokens_used"].as_u64().unwrap() > 0);
 
     // 3. `lat query --path src/core --kind function --include-source --max-tokens 1500 --json`
@@ -3362,11 +3756,9 @@ pub fn dirty_untracked_fn(x: i32) -> i32 { crate::dirty_modified_fn(x) }
     assert!(edges_out.status.success());
     let edge_rows: Vec<Value> = serde_json::from_slice(&edges_out.stdout).unwrap();
     assert!(
-        edge_rows
-            .iter()
-            .any(|r| r["path"] == "src/new_dirty.rs"
-                && r["src_symbol"] == "dirty_untracked_fn"
-                && r["dst_symbol"] == "dirty_modified_fn"),
+        edge_rows.iter().any(|r| r["path"] == "src/new_dirty.rs"
+            && r["src_symbol"] == "dirty_untracked_fn"
+            && r["dst_symbol"] == "dirty_modified_fn"),
         "expected dirty call edge in v_edges: {edge_rows:?}"
     );
 
@@ -3385,8 +3777,12 @@ pub fn dirty_untracked_fn(x: i32) -> i32 { crate::dirty_modified_fn(x) }
         .unwrap();
     assert!(no_wt_out.status.success());
     let no_wt_rows: Vec<Value> = serde_json::from_slice(&no_wt_out.stdout).unwrap();
-    assert!(!no_wt_rows.iter().any(|r| r["symbol_name"] == "dirty_modified_fn"));
-    assert!(!no_wt_rows.iter().any(|r| r["symbol_name"] == "dirty_untracked_fn"));
+    assert!(!no_wt_rows
+        .iter()
+        .any(|r| r["symbol_name"] == "dirty_modified_fn"));
+    assert!(!no_wt_rows
+        .iter()
+        .any(|r| r["symbol_name"] == "dirty_untracked_fn"));
 
     // 3. MCP `query_structural_sql` sees dirty symbols, supports max_rows truncation, and rejects writes
     let mut child = Command::new(bin)
@@ -3562,13 +3958,11 @@ def main():
         "expected test/script hubs when --include-tests is set: {:?}",
         mij["hub_symbols"]
     );
-    assert!(
-        mij["entrypoints"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["path"] == "scripts/bench.py")
-    );
+    assert!(mij["entrypoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["path"] == "scripts/bench.py"));
 }
 
 #[test]
@@ -3632,11 +4026,15 @@ pub fn check_map(m: &HashMap<String, i32>, x: &LocalBag) -> i32 {
     let cj: Value = serde_json::from_slice(&trace_check.stdout).unwrap();
     let callees = cj["downstream_callees"].as_array().unwrap();
     assert!(
-        !callees.iter().any(|c| c["symbol_name"] == "MySlab::contains_key"),
+        !callees
+            .iter()
+            .any(|c| c["symbol_name"] == "MySlab::contains_key"),
         "HashMap::contains_key must not link to MySlab::contains_key: {callees:?}"
     );
     assert!(
-        !callees.iter().any(|c| c["symbol_name"] == "MySlab::lookup_custom"),
+        !callees
+            .iter()
+            .any(|c| c["symbol_name"] == "MySlab::lookup_custom"),
         "unimported cross-file MySlab::lookup_custom must be below min_confidence=0.7: {callees:?}"
     );
 
@@ -3668,3 +4066,129 @@ pub fn check_map(m: &HashMap<String, i32>, x: &LocalBag) -> i32 {
     );
 }
 
+#[test]
+fn init_ai_always_on_and_strict_generate_rules_and_merge_claude_hooks() {
+    let dir = init_repo();
+    commit_file(dir.path(), "src/lib.rs", b"pub fn x() {}\n", "init");
+    fs::create_dir_all(dir.path().join(".claude")).unwrap();
+    fs::write(
+        dir.path().join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash(ls)"]},"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let run = |flag: &str| {
+        let out = Command::new(bin)
+            .args([
+                "--repo",
+                dir.path().to_str().unwrap(),
+                "init-ai",
+                flag,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run("--always-on");
+    let mdc = fs::read_to_string(dir.path().join(".cursor/rules/lattice.mdc")).unwrap();
+    assert!(mdc.contains("alwaysApply: true"));
+    let ins = fs::read_to_string(
+        dir.path()
+            .join(".github/instructions/lattice.instructions.md"),
+    )
+    .unwrap();
+    assert!(ins.contains("applyTo: \"**\""));
+    let agents = fs::read_to_string(dir.path().join("CLAUDE.md")).unwrap();
+    assert!(agents.contains("MANDATORY: Always query"));
+    let settings_text = fs::read_to_string(dir.path().join(".claude/settings.json")).unwrap();
+    let settings: Value = serde_json::from_str(&settings_text).unwrap();
+    assert_eq!(settings["permissions"]["allow"][0], "Bash(ls)");
+    assert_eq!(
+        settings["hooks"]["UserPromptSubmit"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(settings["hooks"].get("PreToolUse").is_none());
+
+    // Idempotent re-run.
+    run("--always-on");
+    let again = fs::read_to_string(dir.path().join(".claude/settings.json")).unwrap();
+    assert_eq!(settings_text, again);
+
+    run("--strict");
+    let strict: Value = serde_json::from_str(
+        &fs::read_to_string(dir.path().join(".claude/settings.json")).unwrap(),
+    )
+    .unwrap();
+    let pre = &strict["hooks"]["PreToolUse"][0];
+    assert_eq!(pre["matcher"], "Grep|Glob");
+    assert_eq!(pre["hooks"][0]["command"], "lat hook pre-tool-use");
+    assert_eq!(strict["permissions"]["allow"][0], "Bash(ls)");
+    assert_eq!(
+        strict["hooks"]["UserPromptSubmit"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn hook_pre_tool_use_denies_grep_until_lat_runs() {
+    let dir = init_repo();
+    commit_file(dir.path(), "src/lib.rs", b"pub fn x() {}\n", "init");
+    fs::create_dir_all(dir.path().join(".lattice")).unwrap();
+    fs::write(dir.path().join(".lattice/index.db"), b"").unwrap();
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let pid = format!("{}", 900_000 + std::process::id() % 50_000);
+
+    let hook = |event: &str, tool: &str| -> String {
+        let mut child = Command::new(bin)
+            .args(["--repo", dir.path().to_str().unwrap(), "hook", event])
+            .env("LATTICE_SESSION_PID", &pid)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let payload = json!({"tool_name": tool, "tool_input": {}, "cwd": dir.path()});
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    let prompt = hook("prompt-submit", "");
+    assert!(prompt.contains("additionalContext"));
+
+    let denied = hook("pre-tool-use", "Grep");
+    let v: Value = serde_json::from_str(denied.trim()).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(hook("pre-tool-use", "Read").trim().is_empty());
+
+    let map = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "map", "--json"])
+        .env("LATTICE_SESSION_PID", &pid)
+        .output()
+        .unwrap();
+    assert!(
+        map.status.success(),
+        "{}",
+        String::from_utf8_lossy(&map.stderr)
+    );
+    assert!(hook("pre-tool-use", "Grep").trim().is_empty());
+    assert!(hook("pre-tool-use", "Glob").trim().is_empty());
+}

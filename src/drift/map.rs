@@ -9,7 +9,7 @@ use crate::git::{GitRepo, TreeBlob};
 use crate::store::Store;
 
 use super::pipeline::{ensure_blob_edges_indexed, ensure_blobs_parsed};
-use super::{KindFilter, PathFilter, bare_symbol_name};
+use super::{bare_symbol_name, KindFilter, PathFilter};
 
 #[derive(Debug, Clone, Default)]
 pub struct MapOptions {
@@ -175,7 +175,13 @@ pub fn run_map(repo: &GitRepo, store: &mut Store, opts: &MapOptions) -> Result<M
                     if (opts.include_tests || (!is_t && !is_script_or_bench))
                         && (matches!(
                             bare,
-                            "main" | "run" | "serve" | "handler" | "cli" | "execute" | "handle_request"
+                            "main"
+                                | "run"
+                                | "serve"
+                                | "handler"
+                                | "cli"
+                                | "execute"
+                                | "handle_request"
                         ) || s.symbol_name.starts_with("Commands::"))
                     {
                         entrypoints.push(entry.clone());
@@ -206,8 +212,10 @@ pub fn run_map(repo: &GitRepo, store: &mut Store, opts: &MapOptions) -> Result<M
     let mut hop1_test_called: HashSet<String> = HashSet::new();
 
     for e in &all_edges {
-        if matches!(e.edge_kind, crate::ast::EdgeKind::Calls | crate::ast::EdgeKind::Implements)
-            && sym_by_exact.contains_key(&e.dst_symbol)
+        if matches!(
+            e.edge_kind,
+            crate::ast::EdgeKind::Calls | crate::ast::EdgeKind::Implements
+        ) && sym_by_exact.contains_key(&e.dst_symbol)
         {
             let entry = in_deg
                 .entry(e.dst_symbol.clone())
@@ -218,7 +226,11 @@ pub fn run_map(repo: &GitRepo, store: &mut Store, opts: &MapOptions) -> Result<M
             }
         }
         if e.edge_kind == crate::ast::EdgeKind::Calls
-            && test_src_keys.contains(&(e.blob_oid.as_str(), e.src_symbol.as_str(), e.src_start_line))
+            && test_src_keys.contains(&(
+                e.blob_oid.as_str(),
+                e.src_symbol.as_str(),
+                e.src_start_line,
+            ))
         {
             hop1_test_called.insert(e.dst_symbol.clone());
             hop1_test_called.insert(bare_symbol_name(&e.dst_symbol).to_string());
@@ -244,7 +256,11 @@ pub fn run_map(repo: &GitRepo, store: &mut Store, opts: &MapOptions) -> Result<M
             symbols,
         })
         .collect();
-    top_modules.sort_by(|a, b| b.symbols.cmp(&a.symbols).then_with(|| a.module.cmp(&b.module)));
+    top_modules.sort_by(|a, b| {
+        b.symbols
+            .cmp(&a.symbols)
+            .then_with(|| a.module.cmp(&b.module))
+    });
     top_modules.truncate(top_n);
 
     let mut hub_symbols: Vec<MapHubSymbol> = in_deg
@@ -273,7 +289,11 @@ pub fn run_map(repo: &GitRepo, store: &mut Store, opts: &MapOptions) -> Result<M
     });
     hub_symbols.truncate(top_n);
 
-    entrypoints.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.start_line.cmp(&b.start_line)));
+    entrypoints.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.start_line.cmp(&b.start_line))
+    });
     entrypoints.truncate(top_n);
 
     let mut largest_untested: Vec<MapSymbolEntry> = prod_fns

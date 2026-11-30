@@ -1,8 +1,8 @@
 use tree_sitter::Node;
 
 use super::common::{
-    ContainerRule, DeclarativeSpec, LeafRule, VisitAction, WalkCtx, build_standard_symbol,
-    node_text, unquote_string, walk_declarative,
+    build_standard_symbol, node_text, unquote_string, walk_declarative, ContainerRule,
+    DeclarativeSpec, LeafRule, VisitAction, WalkCtx,
 };
 
 define_extractor!(
@@ -15,8 +15,24 @@ define_extractor!(
 );
 
 const RUBY_CONTAINERS: &[ContainerRule] = &[
-    ContainerRule { node_kinds: &["class"], symbol_kind: "class", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: &[], fallback_prefix: "Anon" },
-    ContainerRule { node_kinds: &["module"], symbol_kind: "module", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: &[], fallback_prefix: "Anon" },
+    ContainerRule {
+        node_kinds: &["class"],
+        symbol_kind: "class",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: &[],
+        fallback_prefix: "Anon",
+    },
+    ContainerRule {
+        node_kinds: &["module"],
+        symbol_kind: "module",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: &[],
+        fallback_prefix: "Anon",
+    },
 ];
 
 const RUBY_LEAVES: &[LeafRule] = &[LeafRule {
@@ -31,8 +47,8 @@ static RUBY_SPEC: DeclarativeSpec = DeclarativeSpec {
     use_colons: true,
     containers: RUBY_CONTAINERS,
     leaves: RUBY_LEAVES,
-    custom_node: Some(|ctx: &mut WalkCtx<'_>, child: Node<'_>, in_test: bool| {
-        match child.kind() {
+    custom_node: Some(
+        |ctx: &mut WalkCtx<'_>, child: Node<'_>, in_test: bool| match child.kind() {
             "call" => {
                 if let Some(m) = child.child_by_field_name("method") {
                     let mname = node_text(m, ctx.bytes);
@@ -56,7 +72,9 @@ static RUBY_SPEC: DeclarativeSpec = DeclarativeSpec {
                 let name = child
                     .child_by_field_name("name")
                     .map(|n| node_text(n, ctx.bytes))
-                    .unwrap_or_else(|| format!("anon_singleton_{}", child.start_position().row + 1));
+                    .unwrap_or_else(|| {
+                        format!("anon_singleton_{}", child.start_position().row + 1)
+                    });
                 let obj = child
                     .child_by_field_name("object")
                     .map(|n| node_text(n, ctx.bytes))
@@ -73,8 +91,8 @@ static RUBY_SPEC: DeclarativeSpec = DeclarativeSpec {
                 VisitAction::Done
             }
             _ => VisitAction::Continue,
-        }
-    }),
+        },
+    ),
     is_test_node: Some(|_ctx: &WalkCtx<'_>, node: Node<'_>, name: &str| {
         node.kind() == "method" && name.starts_with("test_")
     }),

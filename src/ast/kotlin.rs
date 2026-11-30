@@ -1,10 +1,10 @@
 use tree_sitter::{Node, Tree};
 
 use super::common::{
-    NormOptions, build_standard_symbol, compact_ws, is_comment_kind, node_text, qualify_dot,
-    strip_generic_args, summarize_brace_container,
+    build_standard_symbol, compact_ws, is_comment_kind, node_text, qualify_dot, strip_generic_args,
+    summarize_brace_container, NormOptions,
 };
-use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
+use super::{is_test_path, EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol};
 
 define_extractor!(
     KotlinExtractor,
@@ -41,7 +41,9 @@ fn extract_kotlin(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
 
 fn first_child_of_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     let mut cursor = node.walk();
-    let res = node.children(&mut cursor).find(|&child| child.kind() == kind);
+    let res = node
+        .children(&mut cursor)
+        .find(|&child| child.kind() == kind);
     res
 }
 
@@ -120,16 +122,7 @@ fn walk_kotlin(
                 symbols.push(sym);
                 if let Some(b) = body {
                     scope.push(name);
-                    walk_kotlin(
-                        b,
-                        path,
-                        bytes,
-                        scope,
-                        is_test,
-                        symbols,
-                        imports,
-                        edges,
-                    );
+                    walk_kotlin(b, path, bytes, scope, is_test, symbols, imports, edges);
                     scope.pop();
                 }
             }
@@ -145,7 +138,11 @@ fn walk_kotlin(
                     _ => raw_name,
                 };
                 let full_name = qualify_dot(scope, &name);
-                let kind = if scope.is_empty() { "function" } else { "method" };
+                let kind = if scope.is_empty() {
+                    "function"
+                } else {
+                    "method"
+                };
                 let is_test = in_test || kt_has_test_annotation(child, bytes);
                 symbols.push(build_standard_symbol(
                     path, child, bytes, full_name, kind, is_test, opts, None,

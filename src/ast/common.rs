@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::{Node, Tree};
 
-use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
+use super::{is_test_path, EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol};
 
 pub const MAX_EMBED_CHARS: usize = 1500;
 
@@ -215,9 +215,8 @@ pub fn serialize_normalized_ast(
             continue;
         }
         if let Some(p) = prev {
-            let skip_trailing_comma = !p.is_named()
-                && p.kind() == ","
-                && matches!(c.kind(), ")" | "]" | "}");
+            let skip_trailing_comma =
+                !p.is_named() && p.kind() == "," && matches!(c.kind(), ")" | "]" | "}");
             if !skip_trailing_comma {
                 norm_buf.push(b' ');
                 serialize_normalized_ast(opts, p, bytes, norm_buf);
@@ -329,7 +328,8 @@ pub fn summarize_brace_container(
     let mut out = String::with_capacity(512);
     push_header_and_docs(&mut out, path, symbol_name, &[], bytes);
 
-    let header = String::from_utf8_lossy(&bytes[container_node.start_byte()..body_node.start_byte()]);
+    let header =
+        String::from_utf8_lossy(&bytes[container_node.start_byte()..body_node.start_byte()]);
     out.push_str(header.trim_end());
     out.push_str(" {\n");
 
@@ -579,7 +579,8 @@ pub fn is_noise_callee(name: &str) -> bool {
 
 /// Deduplicate extracted edges keeping the highest confidence for identical keys, sorted deterministically.
 pub fn deduplicate_edges(edges: &mut Vec<ExtractedEdge>) {
-    let mut best: HashMap<(String, usize, String, EdgeKind), f32> = HashMap::with_capacity(edges.len());
+    let mut best: HashMap<(String, usize, String, EdgeKind), f32> =
+        HashMap::with_capacity(edges.len());
     for e in edges.drain(..) {
         if e.src_symbol.is_empty() || e.dst_symbol.is_empty() {
             continue;
@@ -794,20 +795,19 @@ pub fn walk_declarative_node(
         {
             let name = resolve_rule_name(ctx, child, rule.name_field, rule.fallback_prefix, spec);
             let full_name = ctx.qualify(&name, spec.use_colons);
-            let is_test =
-                in_test || spec.is_test_node.is_some_and(|f| f(ctx, child, &name));
+            let is_test = in_test || spec.is_test_node.is_some_and(|f| f(ctx, child, &name));
             let body = rule
                 .body_field
                 .and_then(|f| child.child_by_field_name(f))
-                .or_else(|| rule.body_child_kind.and_then(|k| find_named_child(child, k)));
+                .or_else(|| {
+                    rule.body_child_kind
+                        .and_then(|k| find_named_child(child, k))
+                });
             let summary = if rule.summary_members.is_empty() {
                 None
             } else {
                 body.map(|b| {
-                    let body_label = rule
-                        .body_field
-                        .or(rule.body_child_kind)
-                        .unwrap_or("body");
+                    let body_label = rule.body_field.or(rule.body_child_kind).unwrap_or("body");
                     summarize_brace_container(
                         ctx.path,
                         &full_name,
@@ -849,17 +849,9 @@ pub fn walk_declarative_node(
             } else {
                 rule.symbol_kind
             };
-            let is_test =
-                in_test || spec.is_test_node.is_some_and(|f| f(ctx, child, &name));
+            let is_test = in_test || spec.is_test_node.is_some_and(|f| f(ctx, child, &name));
             let sym = build_standard_symbol(
-                ctx.path,
-                child,
-                ctx.bytes,
-                full_name,
-                kind,
-                is_test,
-                ctx.opts,
-                None,
+                ctx.path, child, ctx.bytes, full_name, kind, is_test, ctx.opts, None,
             );
             if let Some(cb) = spec.on_leaf {
                 cb(ctx, child, &sym);

@@ -1,7 +1,7 @@
 use tree_sitter::{Node, Tree};
 
 use super::common::{build_span_symbol, compact_ws, node_text};
-use super::{ExtractedFile, ExtractedSymbol, is_test_path};
+use super::{is_test_path, ExtractedFile, ExtractedSymbol};
 
 define_extractor!(
     MarkdownExtractor,
@@ -16,13 +16,7 @@ fn extract_markdown(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
     let mut symbols = Vec::new();
     let mut imports = Vec::new();
     let path_is_test = is_test_path(path);
-    walk_markdown(
-        tree.root_node(),
-        path,
-        src,
-        path_is_test,
-        &mut symbols,
-    );
+    walk_markdown(tree.root_node(), path, src, path_is_test, &mut symbols);
     extract_relative_md_links(src, &mut imports);
     ExtractedFile {
         symbols,
@@ -44,7 +38,8 @@ fn walk_markdown(
         if child.kind() == "section" {
             if let Some((heading_node, title)) = extract_section_heading(child, bytes) {
                 let _ = heading_node;
-                let norm_bytes = normalize_markdown_section(&bytes[child.start_byte()..child.end_byte()]);
+                let norm_bytes =
+                    normalize_markdown_section(&bytes[child.start_byte()..child.end_byte()]);
                 symbols.push(build_span_symbol(
                     path,
                     child.start_byte(),
@@ -65,10 +60,7 @@ fn walk_markdown(
     }
 }
 
-fn extract_section_heading<'a>(
-    section: Node<'a>,
-    bytes: &[u8],
-) -> Option<(Node<'a>, String)> {
+fn extract_section_heading<'a>(section: Node<'a>, bytes: &[u8]) -> Option<(Node<'a>, String)> {
     let mut cursor = section.walk();
     for child in section.named_children(&mut cursor) {
         if child.kind() == "atx_heading" {

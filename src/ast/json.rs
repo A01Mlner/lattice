@@ -1,9 +1,9 @@
 use tree_sitter::{Node, Tree};
 
 use super::common::{
-    NormOptions, build_standard_symbol, is_comment_kind, node_text, unquote_string,
+    build_standard_symbol, is_comment_kind, node_text, unquote_string, NormOptions,
 };
-use super::{ExtractedFile, ExtractedSymbol, is_test_path};
+use super::{is_test_path, ExtractedFile, ExtractedSymbol};
 
 define_extractor!(
     JsonExtractor,
@@ -48,7 +48,9 @@ fn extract_json(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
 
 fn find_top_object(node: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = node.walk();
-    let res = node.named_children(&mut cursor).find(|&child| child.kind() == "object");
+    let res = node
+        .named_children(&mut cursor)
+        .find(|&child| child.kind() == "object");
     res
 }
 

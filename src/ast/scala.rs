@@ -1,8 +1,8 @@
 use tree_sitter::Node;
 
 use super::common::{
-    ContainerRule, DeclarativeSpec, LeafRule, VisitAction, WalkCtx, compact_ws, node_text,
-    walk_declarative,
+    compact_ws, node_text, walk_declarative, ContainerRule, DeclarativeSpec, LeafRule, VisitAction,
+    WalkCtx,
 };
 
 define_extractor!(
@@ -14,13 +14,49 @@ define_extractor!(
     extract: |tree, src, path| walk_declarative(tree, src, path, &SCALA_SPEC),
 );
 
-const SCALA_MEMBERS: &[&str] = &["function_definition", "function_declaration", "val_definition"];
+const SCALA_MEMBERS: &[&str] = &[
+    "function_definition",
+    "function_declaration",
+    "val_definition",
+];
 
 const SCALA_CONTAINERS: &[ContainerRule] = &[
-    ContainerRule { node_kinds: &["class_definition"], symbol_kind: "class", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: SCALA_MEMBERS, fallback_prefix: "AnonType" },
-    ContainerRule { node_kinds: &["trait_definition"], symbol_kind: "trait", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: SCALA_MEMBERS, fallback_prefix: "AnonType" },
-    ContainerRule { node_kinds: &["object_definition"], symbol_kind: "object", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: SCALA_MEMBERS, fallback_prefix: "AnonType" },
-    ContainerRule { node_kinds: &["enum_definition"], symbol_kind: "enum", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: SCALA_MEMBERS, fallback_prefix: "AnonType" },
+    ContainerRule {
+        node_kinds: &["class_definition"],
+        symbol_kind: "class",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: SCALA_MEMBERS,
+        fallback_prefix: "AnonType",
+    },
+    ContainerRule {
+        node_kinds: &["trait_definition"],
+        symbol_kind: "trait",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: SCALA_MEMBERS,
+        fallback_prefix: "AnonType",
+    },
+    ContainerRule {
+        node_kinds: &["object_definition"],
+        symbol_kind: "object",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: SCALA_MEMBERS,
+        fallback_prefix: "AnonType",
+    },
+    ContainerRule {
+        node_kinds: &["enum_definition"],
+        symbol_kind: "enum",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: SCALA_MEMBERS,
+        fallback_prefix: "AnonType",
+    },
 ];
 
 const SCALA_LEAVES: &[LeafRule] = &[LeafRule {

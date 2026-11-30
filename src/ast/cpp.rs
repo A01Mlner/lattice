@@ -1,10 +1,10 @@
 use tree_sitter::{Node, Tree};
 
 use super::common::{
-    NormOptions, build_standard_symbol, is_comment_kind, is_noise_callee, node_text,
-    qualify_colons, strip_generic_args, summarize_brace_container, unquote_string,
+    build_standard_symbol, is_comment_kind, is_noise_callee, node_text, qualify_colons,
+    strip_generic_args, summarize_brace_container, unquote_string, NormOptions,
 };
-use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
+use super::{is_test_path, EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol};
 
 define_extractor!(
     CppExtractor,
@@ -43,8 +43,12 @@ fn extract_cpp_declarator_name(node: Node<'_>, bytes: &[u8]) -> Option<String> {
     let mut cur = node.child_by_field_name("declarator")?;
     for _ in 0..12 {
         match cur.kind() {
-            "identifier" | "field_identifier" | "type_identifier" | "destructor_name"
-            | "operator_name" | "qualified_identifier" => {
+            "identifier"
+            | "field_identifier"
+            | "type_identifier"
+            | "destructor_name"
+            | "operator_name"
+            | "qualified_identifier" => {
                 return Some(node_text(cur, bytes));
             }
             _ => {
@@ -94,16 +98,7 @@ fn walk_cpp(
                     if pushed {
                         scope.push(ns_name);
                     }
-                    walk_cpp(
-                        body,
-                        path,
-                        bytes,
-                        scope,
-                        in_test,
-                        symbols,
-                        imports,
-                        edges,
-                    );
+                    walk_cpp(body, path, bytes, scope, in_test, symbols, imports, edges);
                     if pushed {
                         scope.pop();
                     }
@@ -160,9 +155,8 @@ fn handle_cpp_item(
             } else {
                 "method"
             };
-            let sym = build_standard_symbol(
-                path, hash_node, bytes, full_name, kind, in_test, opts, None,
-            );
+            let sym =
+                build_standard_symbol(path, hash_node, bytes, full_name, kind, in_test, opts, None);
             if let Some(body) = def_node.child_by_field_name("body") {
                 collect_cpp_calls(body, bytes, &sym.symbol_name, sym.start_line, edges);
             }
@@ -202,16 +196,7 @@ fn handle_cpp_item(
                 collect_cpp_bases(def_node, bytes, &sym.symbol_name, sym.start_line, edges);
                 symbols.push(sym);
                 scope.push(name);
-                walk_cpp(
-                    body,
-                    path,
-                    bytes,
-                    scope,
-                    in_test,
-                    symbols,
-                    imports,
-                    edges,
-                );
+                walk_cpp(body, path, bytes, scope, in_test, symbols, imports, edges);
                 scope.pop();
             }
         }
@@ -277,7 +262,9 @@ fn collect_cpp_calls(
                     let raw = strip_generic_args(&node_text(func, bytes));
                     Some(raw.rsplit("::").next().unwrap_or(&raw).trim().to_string())
                 }
-                "field_expression" => func.child_by_field_name("field").map(|n| node_text(n, bytes)),
+                "field_expression" => func
+                    .child_by_field_name("field")
+                    .map(|n| node_text(n, bytes)),
                 _ => None,
             };
             if let Some(d) = dst {

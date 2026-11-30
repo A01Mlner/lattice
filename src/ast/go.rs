@@ -1,10 +1,10 @@
 use tree_sitter::{Node, Tree};
 
 use super::common::{
-    NormOptions, build_standard_symbol, compact_ws, is_comment_kind, is_noise_callee, node_text,
-    unquote_string,
+    build_standard_symbol, compact_ws, is_comment_kind, is_noise_callee, node_text, unquote_string,
+    NormOptions,
 };
-use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
+use super::{is_test_path, EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol};
 
 define_extractor!(
     GoExtractor,
@@ -117,9 +117,8 @@ fn walk_go(
                     Some("interface_type") => "interface",
                     _ => "type",
                 };
-                let sym = build_standard_symbol(
-                    path, child, bytes, name, kind, in_test, opts, None,
-                );
+                let sym =
+                    build_standard_symbol(path, child, bytes, name, kind, in_test, opts, None);
                 if let Some(tn) = type_node {
                     collect_go_embedded(tn, bytes, &sym.symbol_name, sym.start_line, edges);
                 }
@@ -166,11 +165,13 @@ fn collect_go_embedded(
                 if child.kind() == "field_declaration_list" {
                     let mut fc = child.walk();
                     for f in child.named_children(&mut fc) {
-                        if f.kind() == "field_declaration" && f.child_by_field_name("name").is_none()
+                        if f.kind() == "field_declaration"
+                            && f.child_by_field_name("name").is_none()
                         {
                             if let Some(ty) = f.child_by_field_name("type") {
                                 let base = clean_go_type_name(&node_text(ty, bytes));
-                                let bare = base.rsplit('.').next().unwrap_or(&base).trim().to_string();
+                                let bare =
+                                    base.rsplit('.').next().unwrap_or(&base).trim().to_string();
                                 if !bare.is_empty() {
                                     edges.push(ExtractedEdge {
                                         src_symbol: src_symbol.to_string(),
@@ -189,7 +190,10 @@ fn collect_go_embedded(
         "interface_type" => {
             let mut cursor = type_node.walk();
             for child in type_node.named_children(&mut cursor) {
-                if matches!(child.kind(), "type_elem" | "type_identifier" | "qualified_type") {
+                if matches!(
+                    child.kind(),
+                    "type_elem" | "type_identifier" | "qualified_type"
+                ) {
                     let raw = clean_go_type_name(&node_text(child, bytes));
                     let bare = raw.rsplit('.').next().unwrap_or(&raw).trim().to_string();
                     if !bare.is_empty() && !bare.contains(' ') {

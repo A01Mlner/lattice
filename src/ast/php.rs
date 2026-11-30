@@ -1,8 +1,8 @@
 use tree_sitter::Node;
 
 use super::common::{
-    ContainerRule, DeclarativeSpec, LeafRule, VisitAction, WalkCtx, compact_ws, node_text,
-    walk_declarative,
+    compact_ws, node_text, walk_declarative, ContainerRule, DeclarativeSpec, LeafRule, VisitAction,
+    WalkCtx,
 };
 
 define_extractor!(
@@ -17,15 +17,59 @@ define_extractor!(
 const PHP_MEMBERS: &[&str] = &["method_declaration", "property_declaration"];
 
 const PHP_CONTAINERS: &[ContainerRule] = &[
-    ContainerRule { node_kinds: &["class_declaration"], symbol_kind: "class", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: PHP_MEMBERS, fallback_prefix: "AnonType" },
-    ContainerRule { node_kinds: &["interface_declaration"], symbol_kind: "interface", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: PHP_MEMBERS, fallback_prefix: "AnonType" },
-    ContainerRule { node_kinds: &["trait_declaration"], symbol_kind: "trait", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: PHP_MEMBERS, fallback_prefix: "AnonType" },
-    ContainerRule { node_kinds: &["enum_declaration"], symbol_kind: "enum", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: PHP_MEMBERS, fallback_prefix: "AnonType" },
+    ContainerRule {
+        node_kinds: &["class_declaration"],
+        symbol_kind: "class",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: PHP_MEMBERS,
+        fallback_prefix: "AnonType",
+    },
+    ContainerRule {
+        node_kinds: &["interface_declaration"],
+        symbol_kind: "interface",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: PHP_MEMBERS,
+        fallback_prefix: "AnonType",
+    },
+    ContainerRule {
+        node_kinds: &["trait_declaration"],
+        symbol_kind: "trait",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: PHP_MEMBERS,
+        fallback_prefix: "AnonType",
+    },
+    ContainerRule {
+        node_kinds: &["enum_declaration"],
+        symbol_kind: "enum",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: PHP_MEMBERS,
+        fallback_prefix: "AnonType",
+    },
 ];
 
 const PHP_LEAVES: &[LeafRule] = &[
-    LeafRule { node_kinds: &["function_definition"], symbol_kind: "function", method_when_scoped: false, name_field: Some("name"), fallback_prefix: "anon_fn" },
-    LeafRule { node_kinds: &["method_declaration"], symbol_kind: "method", method_when_scoped: false, name_field: Some("name"), fallback_prefix: "anon_fn" },
+    LeafRule {
+        node_kinds: &["function_definition"],
+        symbol_kind: "function",
+        method_when_scoped: false,
+        name_field: Some("name"),
+        fallback_prefix: "anon_fn",
+    },
+    LeafRule {
+        node_kinds: &["method_declaration"],
+        symbol_kind: "method",
+        method_when_scoped: false,
+        name_field: Some("name"),
+        fallback_prefix: "anon_fn",
+    },
 ];
 
 static PHP_SPEC: DeclarativeSpec = DeclarativeSpec {

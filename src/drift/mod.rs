@@ -11,20 +11,20 @@ mod query;
 mod status;
 
 pub use diff::{
-    DriftEntry, DriftOptions, DriftReport, DriftStatus, run_drift, run_drift_with_filters,
-    run_drift_with_options,
+    run_drift, run_drift_with_filters, run_drift_with_options, DriftEntry, DriftOptions,
+    DriftReport, DriftStatus,
 };
 pub use graph::{
-    BlastEdgeHit, BlastOptions, BlastReport, BlastTargetSymbol, TracePathHop, TracePathOptions,
-    TracePathReport, run_blast, run_trace_path, run_trace_radial,
+    run_blast, run_trace_path, run_trace_radial, BlastEdgeHit, BlastOptions, BlastReport,
+    BlastTargetSymbol, TracePathHop, TracePathOptions, TracePathReport,
 };
-pub use map::{MapHubSymbol, MapModuleSummary, MapOptions, MapReport, MapSymbolEntry, run_map};
+pub use map::{run_map, MapHubSymbol, MapModuleSummary, MapOptions, MapReport, MapSymbolEntry};
 pub use pipeline::{
-    IndexReport, InitReport, run_index, run_index_with_options, run_init,
-    run_raw_query_with_options,
+    run_index, run_index_with_options, run_init, run_raw_query_with_options, IndexReport,
+    InitReport,
 };
-pub use query::{QueryHit, QueryOptions, QueryReport, run_query};
-pub use status::{PingReport, StatusOptions, StatusReport, run_status};
+pub use query::{run_query, QueryHit, QueryOptions, QueryReport};
+pub use status::{run_status, PingReport, StatusOptions, StatusReport};
 
 pub(crate) struct PathFilter {
     clean: String,

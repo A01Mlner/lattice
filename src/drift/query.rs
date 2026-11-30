@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ast::is_test_path;
 use crate::embed::{
-    DeterministicFeatureHasherEmbedder, Embedder, QuantizedVec, cosine_similarity_i8,
-    quantize_f32_to_i8,
+    cosine_similarity_i8, quantize_f32_to_i8, DeterministicFeatureHasherEmbedder, Embedder,
+    QuantizedVec,
 };
 use crate::git::{GitRepo, TreeBlob};
 use crate::store::{FlatQuantizedVectors, Store, StoredSymbol};
@@ -17,7 +17,7 @@ use super::pipeline::{
     build_norm_to_blob_and_committed, embed_missing_incrementally, ensure_blobs_parsed,
     ensure_local_vectors,
 };
-use super::{KindFilter, PathFilter, extract_source_with_budget};
+use super::{extract_source_with_budget, KindFilter, PathFilter};
 
 const TWO_STAGE_CANDIDATE_LIMIT: usize = 256;
 
@@ -232,11 +232,8 @@ pub fn run_query(
         .filter_map(|b| parsed.symbols_by_oid.get(&b.oid))
         .map(Vec::len)
         .sum();
-    let (norm_to_blob, committed_norms) = build_norm_to_blob_and_committed(
-        tree_blobs,
-        &parsed.symbols_by_oid,
-        &snapshot.dirty_blobs,
-    );
+    let (norm_to_blob, committed_norms) =
+        build_norm_to_blob_and_committed(tree_blobs, &parsed.symbols_by_oid, &snapshot.dirty_blobs);
 
     let (retrieval_mode, mut candidates) = if is_local {
         let (vectors, _) = ensure_local_vectors(
@@ -441,10 +438,7 @@ pub fn run_query(
 
     let mut results = Vec::with_capacity(candidates.len());
     for (idx, c) in candidates.into_iter().enumerate() {
-        let imports = imports_by_oid
-            .get(&c.blob.oid)
-            .cloned()
-            .unwrap_or_default();
+        let imports = imports_by_oid.get(&c.blob.oid).cloned().unwrap_or_default();
         let neighbor_files = resolve_neighbor_files(&c.blob.path, &imports, &path_index);
         let source = if opts.include_source {
             extract_source_with_budget(

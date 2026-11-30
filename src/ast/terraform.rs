@@ -1,9 +1,9 @@
 use tree_sitter::{Node, Tree};
 
 use super::common::{
-    NormOptions, build_standard_symbol, is_comment_kind, node_text, unquote_string,
+    build_standard_symbol, is_comment_kind, node_text, unquote_string, NormOptions,
 };
-use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
+use super::{is_test_path, EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol};
 
 define_extractor!(
     TerraformExtractor,
@@ -70,7 +70,10 @@ fn walk_hcl(
                         _ => {}
                     }
                 }
-                let block_type = parts.first().cloned().unwrap_or_else(|| "block".to_string());
+                let block_type = parts
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "block".to_string());
                 let symbol_name = if parts.is_empty() {
                     format!("block_{}", child.start_position().row + 1)
                 } else {

@@ -3,11 +3,58 @@ use std::collections::{HashMap, HashSet};
 use crate::git::TreeBlob;
 
 const KNOWN_EXTS: &[&str] = &[
-    ".rs", ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".go",
-    ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".java", ".cs", ".kt", ".kts",
-    ".swift", ".scala", ".sc", ".php", ".phtml", ".dart", ".rb", ".rake", ".sh", ".bash", ".zsh",
-    ".sql", ".proto", ".graphql", ".gql", ".tf", ".tfvars", ".hcl", ".yaml", ".yml", ".tpl",
-    ".json", ".jsonc", ".toml", ".dockerfile", ".md", ".mdx", ".markdown",
+    ".rs",
+    ".py",
+    ".pyi",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".mts",
+    ".cts",
+    ".go",
+    ".c",
+    ".h",
+    ".cpp",
+    ".cc",
+    ".cxx",
+    ".hpp",
+    ".hh",
+    ".hxx",
+    ".java",
+    ".cs",
+    ".kt",
+    ".kts",
+    ".swift",
+    ".scala",
+    ".sc",
+    ".php",
+    ".phtml",
+    ".dart",
+    ".rb",
+    ".rake",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".sql",
+    ".proto",
+    ".graphql",
+    ".gql",
+    ".tf",
+    ".tfvars",
+    ".hcl",
+    ".yaml",
+    ".yml",
+    ".tpl",
+    ".json",
+    ".jsonc",
+    ".toml",
+    ".dockerfile",
+    ".md",
+    ".mdx",
+    ".markdown",
 ];
 
 fn strip_known_ext(path: &str) -> &str {
@@ -124,7 +171,12 @@ pub(crate) fn resolve_neighbor_files(
             insert_path_matches(stripped, source_path, path_index, &mut neighbors);
             if let Some(alt) = slash_norm.strip_prefix("./") {
                 insert_path_matches(alt, source_path, path_index, &mut neighbors);
-                insert_path_matches(strip_known_ext(alt), source_path, path_index, &mut neighbors);
+                insert_path_matches(
+                    strip_known_ext(alt),
+                    source_path,
+                    path_index,
+                    &mut neighbors,
+                );
             }
         }
 

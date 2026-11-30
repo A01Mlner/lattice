@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::env;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Scalar-quantized embedding vector (`i8` values in `[-127, 127]` plus `scale`).
@@ -395,7 +395,10 @@ impl DeterministicFeatureHasherEmbedder {
                 let b = bytes[i];
                 if !b.is_ascii()
                     || b.is_ascii_whitespace()
-                    || matches!(b, b'(' | b')' | b'{' | b'}' | b'[' | b']' | b',' | b';' | b':')
+                    || matches!(
+                        b,
+                        b'(' | b')' | b'{' | b'}' | b'[' | b']' | b',' | b';' | b':'
+                    )
                 {
                     if b == b':' && i + 1 < len && bytes[i + 1] == b':' {
                         i += 2;
@@ -781,9 +784,14 @@ mod tests {
             .embed_text("function validate_token validate_token fn validate_token ( token ) { if token != expected { return false } return true }")
             .unwrap();
         let sim_inv = cosine_similarity(&v1, &v2);
-        assert!(sim_inv < 0.999, "logic inversion must produce nonzero drift, got sim={sim_inv}");
+        assert!(
+            sim_inv < 0.999,
+            "logic inversion must produce nonzero drift, got sim={sim_inv}"
+        );
 
-        let q = embedder.embed_text("validate authentication token").unwrap();
+        let q = embedder
+            .embed_text("validate authentication token")
+            .unwrap();
         let unrelated = embedder
             .embed_text("function render_svg_matrix render_svg_matrix fn render_svg_matrix ( canvas ) { draw_polygon ( canvas ) }")
             .unwrap();

@@ -1,9 +1,9 @@
 use tree_sitter::{Node, Tree};
 
 use super::common::{
-    NormOptions, build_standard_symbol, is_comment_kind, node_text, unquote_string,
+    build_standard_symbol, is_comment_kind, node_text, unquote_string, NormOptions,
 };
-use super::{ExtractedFile, ExtractedSymbol, is_test_path};
+use super::{is_test_path, ExtractedFile, ExtractedSymbol};
 
 define_extractor!(
     TomlExtractor,

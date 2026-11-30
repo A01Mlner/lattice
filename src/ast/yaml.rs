@@ -3,10 +3,10 @@ use std::borrow::Cow;
 use tree_sitter::{Node, Tree};
 
 use super::common::{
-    NormOptions, build_span_symbol, build_standard_symbol, compact_ws, file_basename,
-    is_comment_kind, node_text, unquote_string,
+    build_span_symbol, build_standard_symbol, compact_ws, file_basename, is_comment_kind,
+    node_text, unquote_string, NormOptions,
 };
-use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
+use super::{is_test_path, EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol};
 
 define_extractor!(
     YamlExtractor,
@@ -38,36 +38,36 @@ fn extract_yaml(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
     let is_chart = file_basename(path).eq_ignore_ascii_case("Chart.yaml")
         || file_basename(path).eq_ignore_ascii_case("Chart.yml");
 
-        if is_helm {
-            extract_helm_defines_and_refs(src, path, path_is_test, &mut symbols, &mut imports);
-        }
+    if is_helm {
+        extract_helm_defines_and_refs(src, path, path_is_test, &mut symbols, &mut imports);
+    }
 
-        let opts = NormOptions {
-            normalize_python_quotes: false,
-            preserve_helm_directives: is_helm,
-        };
+    let opts = NormOptions {
+        normalize_python_quotes: false,
+        preserve_helm_directives: is_helm,
+    };
 
-        let root = tree.root_node();
-        if !path.ends_with(".tpl") {
-            let mut cursor = root.walk();
-            for doc in root.named_children(&mut cursor) {
-                if doc.kind() == "document" {
-                    extract_yaml_document(
-                        doc,
-                        path,
-                        src,
-                        is_helm,
-                        is_values,
-                        is_chart,
-                        path_is_test,
-                        opts,
-                        &mut symbols,
-                        &mut imports,
-                        &mut edges,
-                    );
-                }
+    let root = tree.root_node();
+    if !path.ends_with(".tpl") {
+        let mut cursor = root.walk();
+        for doc in root.named_children(&mut cursor) {
+            if doc.kind() == "document" {
+                extract_yaml_document(
+                    doc,
+                    path,
+                    src,
+                    is_helm,
+                    is_values,
+                    is_chart,
+                    path_is_test,
+                    opts,
+                    &mut symbols,
+                    &mut imports,
+                    &mut edges,
+                );
             }
         }
+    }
 
     ExtractedFile {
         symbols,
@@ -218,9 +218,10 @@ fn extract_helm_defines_and_refs(
         if trimmed.starts_with("/*") {
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("define").filter(|r| {
-            r.is_empty() || r.starts_with(char::is_whitespace) || r.starts_with('"')
-        }) {
+        if let Some(rest) = trimmed
+            .strip_prefix("define")
+            .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace) || r.starts_with('"'))
+        {
             let name = parse_first_quoted_str(rest).unwrap_or_else(|| "define".to_string());
             stack.push((Some(name), s));
         } else if is_block_opener(trimmed) {

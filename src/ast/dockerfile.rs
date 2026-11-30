@@ -1,9 +1,9 @@
 use tree_sitter::{Node, Tree};
 
 use super::common::{
-    NormOptions, build_standard_symbol, is_comment_kind, node_text, unquote_string,
+    build_standard_symbol, is_comment_kind, node_text, unquote_string, NormOptions,
 };
-use super::{ExtractedFile, ExtractedSymbol, is_test_path};
+use super::{is_test_path, ExtractedFile, ExtractedSymbol};
 
 define_extractor!(
     DockerfileExtractor,
@@ -36,7 +36,9 @@ fn extract_dockerfile(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
 
 fn find_docker_child<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     let mut cursor = node.walk();
-    let res = node.named_children(&mut cursor).find(|&child| child.kind() == kind);
+    let res = node
+        .named_children(&mut cursor)
+        .find(|&child| child.kind() == kind);
     res
 }
 

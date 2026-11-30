@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use anyhow::{Result, anyhow};
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
 macro_rules! define_extractor {
@@ -179,7 +179,10 @@ impl std::fmt::Display for EdgeKind {
 }
 
 impl Serialize for EdgeKind {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         serializer.serialize_str(self.as_str())
     }
 }
@@ -584,9 +587,13 @@ fn test_walker_unit() {{
         let parsed = parse_blob("rust", "src/walker.rs", rs_code.as_bytes()).unwrap();
         let impl_sym = parsed.symbols.iter().find(|s| s.kind == "impl").unwrap();
         assert!(!impl_sym.is_test);
-        assert!(impl_sym.embed_text.starts_with("// src/walker.rs :: Walker\n"));
+        assert!(impl_sym
+            .embed_text
+            .starts_with("// src/walker.rs :: Walker\n"));
         assert!(impl_sym.embed_text.contains("Handles walker configuration"));
-        assert!(impl_sym.embed_text.contains("pub fn walk_tree(&self, hidden: bool) -> usize;"));
+        assert!(impl_sym
+            .embed_text
+            .contains("pub fn walk_tree(&self, hidden: bool) -> usize;"));
         assert!(
             !impl_sym.embed_text.contains("secret_body_token_xyz"),
             "container embed_text must omit method body internals"
@@ -595,15 +602,25 @@ fn test_walker_unit() {{
 
         let method_sym = parsed.symbols.iter().find(|s| s.kind == "method").unwrap();
         assert!(method_sym.embed_text.chars().count() <= MAX_EMBED_CHARS);
-        assert!(method_sym.embed_text.contains("42"), "leaf tail must be retained");
+        assert!(
+            method_sym.embed_text.contains("42"),
+            "leaf tail must be retained"
+        );
 
-        let test_sym = parsed.symbols.iter().find(|s| s.symbol_name == "test_walker_unit").unwrap();
+        let test_sym = parsed
+            .symbols
+            .iter()
+            .find(|s| s.symbol_name == "test_walker_unit")
+            .unwrap();
         assert!(test_sym.is_test);
 
         let rs_code_mod = rs_code.replace("42", "99");
-        let parsed_mod =
-            parse_blob("rust", "src/walker.rs", rs_code_mod.as_bytes()).unwrap();
-        let impl_mod = parsed_mod.symbols.iter().find(|s| s.kind == "impl").unwrap();
+        let parsed_mod = parse_blob("rust", "src/walker.rs", rs_code_mod.as_bytes()).unwrap();
+        let impl_mod = parsed_mod
+            .symbols
+            .iter()
+            .find(|s| s.kind == "impl")
+            .unwrap();
         assert_ne!(impl_sym.norm_hash, impl_mod.norm_hash);
 
         let py_code = r#"
@@ -619,9 +636,12 @@ class TestMyService:
     def check_case(self):
         return True
 "#;
-        let py_parsed =
-            parse_blob("python", "pkg/service.py", py_code.as_bytes()).unwrap();
-        let cls = py_parsed.symbols.iter().find(|s| s.symbol_name == "MyService").unwrap();
+        let py_parsed = parse_blob("python", "pkg/service.py", py_code.as_bytes()).unwrap();
+        let cls = py_parsed
+            .symbols
+            .iter()
+            .find(|s| s.symbol_name == "MyService")
+            .unwrap();
         assert!(!cls.is_test);
         assert!(cls.embed_text.contains("Service docstring."));
         assert!(cls.embed_text.contains("def handle_request(self, req):"));

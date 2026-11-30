@@ -1,10 +1,10 @@
 use tree_sitter::{Node, Tree};
 
 use super::common::{
-    MAX_EMBED_CHARS, NormOptions, cap_embed_text, compact_ws, is_comment_kind, is_noise_callee,
-    node_text, push_header_and_docs, qualify_dot, serialize_normalized_ast, strip_generic_args,
+    cap_embed_text, compact_ws, is_comment_kind, is_noise_callee, node_text, push_header_and_docs,
+    qualify_dot, serialize_normalized_ast, strip_generic_args, NormOptions, MAX_EMBED_CHARS,
 };
-use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
+use super::{is_test_path, EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol};
 
 define_extractor!(
     PythonExtractor,
@@ -209,9 +209,8 @@ fn handle_python_definition(
             } else {
                 (qualify_dot(class_scope, &name), "method")
             };
-            let sym = build_python_symbol(
-                path, hash_node, def_node, bytes, full_name, kind, is_test,
-            );
+            let sym =
+                build_python_symbol(path, hash_node, def_node, bytes, full_name, kind, is_test);
             if let Some(body) = def_node.child_by_field_name("body") {
                 let owner = class_scope.last().map(String::as_str);
                 collect_python_calls(body, bytes, &sym.symbol_name, sym.start_line, owner, edges);
@@ -238,7 +237,9 @@ fn collect_python_calls(
                     let attr = func
                         .child_by_field_name("attribute")
                         .map(|n| node_text(n, bytes));
-                    let obj = func.child_by_field_name("object").map(|n| node_text(n, bytes));
+                    let obj = func
+                        .child_by_field_name("object")
+                        .map(|n| node_text(n, bytes));
                     match (obj.as_deref().map(str::trim), attr, owner) {
                         (Some("self"), Some(a), Some(cls)) => Some(format!("{cls}.{a}")),
                         (_, Some(a), _) => Some(a),
@@ -339,11 +340,10 @@ fn build_python_embed_text(
                 if !checked_docstring {
                     checked_docstring = true;
                     if child.kind() == "expression_statement"
-                        && child
-                            .named_child(0)
-                            .is_some_and(|n| n.kind() == "string")
+                        && child.named_child(0).is_some_and(|n| n.kind() == "string")
                     {
-                        let ds = String::from_utf8_lossy(&bytes[child.start_byte()..child.end_byte()]);
+                        let ds =
+                            String::from_utf8_lossy(&bytes[child.start_byte()..child.end_byte()]);
                         out.push_str("    ");
                         out.push_str(ds.trim());
                         out.push('\n');

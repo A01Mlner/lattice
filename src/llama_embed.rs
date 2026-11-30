@@ -2,18 +2,18 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use llama_cpp_2::context::params::{LlamaContextParams, LlamaPoolingType};
 use llama_cpp_2::gguf::GgufContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
+use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::vocab::LlamaVocab;
 use serde::{Deserialize, Serialize};
 
-use crate::embed::{Embedder, l2_normalize};
+use crate::embed::{l2_normalize, Embedder};
 
 const DEFAULT_MAX_TOKENS: usize = 512;
 const DEFAULT_UBATCH_TOKENS: u32 = 512;
@@ -191,8 +191,9 @@ impl LlamaCppEmbedder {
         // Fallback: load CPU model header without vocab_only
         let backend = get_llama_backend(false)?;
         let params = LlamaModelParams::default().with_n_gpu_layers(0);
-        let model = LlamaModel::load_from_file(backend, gguf_path, &params)
-            .with_context(|| format!("failed to inspect GGUF metadata at {}", gguf_path.display()))?;
+        let model = LlamaModel::load_from_file(backend, gguf_path, &params).with_context(|| {
+            format!("failed to inspect GGUF metadata at {}", gguf_path.display())
+        })?;
         let dims = model.n_embd();
         if dims <= 0 {
             return Err(anyhow!(
@@ -264,8 +265,7 @@ impl LlamaCppEmbedder {
         let mut toks = vocab.tokenize(text.as_bytes(), true, false);
         if toks.len() > self.max_tokens {
             let tail = *toks.last().unwrap();
-            let preserve_tail =
-                vocab.is_eog(tail) || tail == vocab.sep() || tail == vocab.eos();
+            let preserve_tail = vocab.is_eog(tail) || tail == vocab.sep() || tail == vocab.eos();
             toks.truncate(self.max_tokens);
             if preserve_tail && self.max_tokens >= 2 {
                 *toks.last_mut().unwrap() = tail;

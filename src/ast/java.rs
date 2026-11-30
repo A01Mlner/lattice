@@ -1,8 +1,8 @@
 use tree_sitter::Node;
 
 use super::common::{
-    ContainerRule, DeclarativeSpec, LeafRule, VisitAction, WalkCtx, compact_ws, is_noise_callee,
-    node_text, strip_generic_args, walk_declarative,
+    compact_ws, is_noise_callee, node_text, strip_generic_args, walk_declarative, ContainerRule,
+    DeclarativeSpec, LeafRule, VisitAction, WalkCtx,
 };
 use super::{EdgeKind, ExtractedEdge, ExtractedSymbol};
 
@@ -22,15 +22,59 @@ const JAVA_MEMBERS: &[&str] = &[
 ];
 
 const JAVA_CONTAINERS: &[ContainerRule] = &[
-    ContainerRule { node_kinds: &["class_declaration"], symbol_kind: "class", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: JAVA_MEMBERS, fallback_prefix: "AnonType" },
-    ContainerRule { node_kinds: &["interface_declaration"], symbol_kind: "interface", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: JAVA_MEMBERS, fallback_prefix: "AnonType" },
-    ContainerRule { node_kinds: &["enum_declaration"], symbol_kind: "enum", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: JAVA_MEMBERS, fallback_prefix: "AnonType" },
-    ContainerRule { node_kinds: &["record_declaration"], symbol_kind: "record", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: JAVA_MEMBERS, fallback_prefix: "AnonType" },
+    ContainerRule {
+        node_kinds: &["class_declaration"],
+        symbol_kind: "class",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: JAVA_MEMBERS,
+        fallback_prefix: "AnonType",
+    },
+    ContainerRule {
+        node_kinds: &["interface_declaration"],
+        symbol_kind: "interface",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: JAVA_MEMBERS,
+        fallback_prefix: "AnonType",
+    },
+    ContainerRule {
+        node_kinds: &["enum_declaration"],
+        symbol_kind: "enum",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: JAVA_MEMBERS,
+        fallback_prefix: "AnonType",
+    },
+    ContainerRule {
+        node_kinds: &["record_declaration"],
+        symbol_kind: "record",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: JAVA_MEMBERS,
+        fallback_prefix: "AnonType",
+    },
 ];
 
 const JAVA_LEAVES: &[LeafRule] = &[
-    LeafRule { node_kinds: &["method_declaration"], symbol_kind: "method", method_when_scoped: false, name_field: Some("name"), fallback_prefix: "anon_method" },
-    LeafRule { node_kinds: &["constructor_declaration"], symbol_kind: "constructor", method_when_scoped: false, name_field: Some("name"), fallback_prefix: "anon_method" },
+    LeafRule {
+        node_kinds: &["method_declaration"],
+        symbol_kind: "method",
+        method_when_scoped: false,
+        name_field: Some("name"),
+        fallback_prefix: "anon_method",
+    },
+    LeafRule {
+        node_kinds: &["constructor_declaration"],
+        symbol_kind: "constructor",
+        method_when_scoped: false,
+        name_field: Some("name"),
+        fallback_prefix: "anon_method",
+    },
 ];
 
 static JAVA_SPEC: DeclarativeSpec = DeclarativeSpec {
@@ -56,21 +100,41 @@ static JAVA_SPEC: DeclarativeSpec = DeclarativeSpec {
         VisitAction::Done
     }),
     is_test_node: Some(|ctx: &WalkCtx<'_>, node: Node<'_>, name: &str| {
-        if matches!(node.kind(), "method_declaration" | "constructor_declaration") {
+        if matches!(
+            node.kind(),
+            "method_declaration" | "constructor_declaration"
+        ) {
             java_has_test_annotation(node, ctx.bytes)
         } else {
             name.ends_with("Test") || name.ends_with("Tests")
         }
     }),
-    on_container: Some(|ctx: &mut WalkCtx<'_>, node: Node<'_>, sym: &ExtractedSymbol| {
-        collect_java_implements(node, ctx.bytes, &sym.symbol_name, sym.start_line, &mut ctx.edges);
-    }),
-    on_leaf: Some(|ctx: &mut WalkCtx<'_>, node: Node<'_>, sym: &ExtractedSymbol| {
-        if let Some(body) = node.child_by_field_name("body") {
-            let owner = ctx.scope.last().map(String::as_str);
-            collect_java_calls(body, ctx.bytes, &sym.symbol_name, sym.start_line, owner, &mut ctx.edges);
-        }
-    }),
+    on_container: Some(
+        |ctx: &mut WalkCtx<'_>, node: Node<'_>, sym: &ExtractedSymbol| {
+            collect_java_implements(
+                node,
+                ctx.bytes,
+                &sym.symbol_name,
+                sym.start_line,
+                &mut ctx.edges,
+            );
+        },
+    ),
+    on_leaf: Some(
+        |ctx: &mut WalkCtx<'_>, node: Node<'_>, sym: &ExtractedSymbol| {
+            if let Some(body) = node.child_by_field_name("body") {
+                let owner = ctx.scope.last().map(String::as_str);
+                collect_java_calls(
+                    body,
+                    ctx.bytes,
+                    &sym.symbol_name,
+                    sym.start_line,
+                    owner,
+                    &mut ctx.edges,
+                );
+            }
+        },
+    ),
     ..DeclarativeSpec::DEFAULT
 };
 

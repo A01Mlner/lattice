@@ -1,8 +1,8 @@
 use tree_sitter::Node;
 
 use super::common::{
-    DeclarativeSpec, LeafRule, VisitAction, WalkCtx, build_standard_symbol, find_named_child,
-    node_text, walk_declarative,
+    build_standard_symbol, find_named_child, node_text, walk_declarative, DeclarativeSpec,
+    LeafRule, VisitAction, WalkCtx,
 };
 
 define_extractor!(
@@ -15,11 +15,41 @@ define_extractor!(
 );
 
 const GRAPHQL_LEAVES: &[LeafRule] = &[
-    LeafRule { node_kinds: &["object_type_definition"], symbol_kind: "type", method_when_scoped: false, name_field: None, fallback_prefix: "AnonType" },
-    LeafRule { node_kinds: &["input_object_type_definition"], symbol_kind: "input", method_when_scoped: false, name_field: None, fallback_prefix: "AnonInput" },
-    LeafRule { node_kinds: &["interface_type_definition"], symbol_kind: "interface", method_when_scoped: false, name_field: None, fallback_prefix: "AnonInterface" },
-    LeafRule { node_kinds: &["enum_type_definition"], symbol_kind: "enum", method_when_scoped: false, name_field: None, fallback_prefix: "AnonEnum" },
-    LeafRule { node_kinds: &["fragment_definition"], symbol_kind: "fragment", method_when_scoped: false, name_field: None, fallback_prefix: "anon_fragment" },
+    LeafRule {
+        node_kinds: &["object_type_definition"],
+        symbol_kind: "type",
+        method_when_scoped: false,
+        name_field: None,
+        fallback_prefix: "AnonType",
+    },
+    LeafRule {
+        node_kinds: &["input_object_type_definition"],
+        symbol_kind: "input",
+        method_when_scoped: false,
+        name_field: None,
+        fallback_prefix: "AnonInput",
+    },
+    LeafRule {
+        node_kinds: &["interface_type_definition"],
+        symbol_kind: "interface",
+        method_when_scoped: false,
+        name_field: None,
+        fallback_prefix: "AnonInterface",
+    },
+    LeafRule {
+        node_kinds: &["enum_type_definition"],
+        symbol_kind: "enum",
+        method_when_scoped: false,
+        name_field: None,
+        fallback_prefix: "AnonEnum",
+    },
+    LeafRule {
+        node_kinds: &["fragment_definition"],
+        symbol_kind: "fragment",
+        method_when_scoped: false,
+        name_field: None,
+        fallback_prefix: "anon_fragment",
+    },
 ];
 
 static GRAPHQL_SPEC: DeclarativeSpec = DeclarativeSpec {

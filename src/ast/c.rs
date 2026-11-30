@@ -1,10 +1,10 @@
 use tree_sitter::{Node, Tree};
 
 use super::common::{
-    NormOptions, build_standard_symbol, is_comment_kind, is_noise_callee, node_text,
-    qualify_colons, unquote_string,
+    build_standard_symbol, is_comment_kind, is_noise_callee, node_text, qualify_colons,
+    unquote_string, NormOptions,
 };
-use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
+use super::{is_test_path, EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol};
 
 define_extractor!(
     CExtractor,
@@ -81,7 +81,9 @@ fn walk_c(
                     let name = child
                         .child_by_field_name("name")
                         .map(|n| node_text(n, bytes))
-                        .unwrap_or_else(|| format!("anon_struct_{}", child.start_position().row + 1));
+                        .unwrap_or_else(|| {
+                            format!("anon_struct_{}", child.start_position().row + 1)
+                        });
                     let full_name = qualify_colons(scope, &name);
                     symbols.push(build_standard_symbol(
                         path, child, bytes, full_name, "struct", in_test, opts, None,
@@ -120,7 +122,9 @@ fn collect_c_calls(
         if let Some(func) = node.child_by_field_name("function") {
             let dst = match func.kind() {
                 "identifier" => Some(node_text(func, bytes)),
-                "field_expression" => func.child_by_field_name("field").map(|n| node_text(n, bytes)),
+                "field_expression" => func
+                    .child_by_field_name("field")
+                    .map(|n| node_text(n, bytes)),
                 _ => None,
             };
             if let Some(d) = dst {
@@ -146,8 +150,12 @@ pub(crate) fn extract_c_declarator_name(node: Node<'_>, bytes: &[u8]) -> Option<
     let mut cur = node.child_by_field_name("declarator")?;
     for _ in 0..12 {
         match cur.kind() {
-            "identifier" | "field_identifier" | "type_identifier" | "destructor_name"
-            | "operator_name" | "qualified_identifier" => {
+            "identifier"
+            | "field_identifier"
+            | "type_identifier"
+            | "destructor_name"
+            | "operator_name"
+            | "qualified_identifier" => {
                 return Some(node_text(cur, bytes));
             }
             _ => {

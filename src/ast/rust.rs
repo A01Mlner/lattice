@@ -1,10 +1,10 @@
 use tree_sitter::{Node, Tree};
 
 use super::common::{
-    MAX_EMBED_CHARS, NormOptions, cap_embed_text, compact_ws, is_comment_kind, is_noise_callee,
-    node_text, push_header_and_docs, qualify_colons, serialize_normalized_ast, strip_generic_args,
+    cap_embed_text, compact_ws, is_comment_kind, is_noise_callee, node_text, push_header_and_docs,
+    qualify_colons, serialize_normalized_ast, strip_generic_args, NormOptions, MAX_EMBED_CHARS,
 };
-use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
+use super::{is_test_path, EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol};
 
 define_extractor!(
     RustExtractor,
@@ -214,8 +214,16 @@ fn extract_rust_node(
                 if let Some(ref tr) = trait_name {
                     let clean_ty = strip_generic_args(&ty);
                     let clean_tr = strip_generic_args(tr);
-                    let clean_ty_bare = clean_ty.rsplit("::").next().unwrap_or(&clean_ty).to_string();
-                    let clean_tr_bare = clean_tr.rsplit("::").next().unwrap_or(&clean_tr).to_string();
+                    let clean_ty_bare = clean_ty
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&clean_ty)
+                        .to_string();
+                    let clean_tr_bare = clean_tr
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&clean_tr)
+                        .to_string();
                     edges.push(ExtractedEdge {
                         src_symbol: clean_ty_bare,
                         src_start_line: sym.start_line,
@@ -364,7 +372,14 @@ fn collect_rust_calls(
             }
         }
         "macro_invocation" => {
-            collect_rust_token_tree_calls(node, bytes, src_symbol, src_start_line, owner_bare, edges);
+            collect_rust_token_tree_calls(
+                node,
+                bytes,
+                src_symbol,
+                src_start_line,
+                owner_bare,
+                edges,
+            );
             return;
         }
         _ => {}
@@ -394,7 +409,14 @@ fn collect_rust_token_tree_calls(
     for i in 0..children.len() {
         let cur = children[i];
         if cur.kind() == "token_tree" {
-            collect_rust_token_tree_calls(cur, bytes, src_symbol, src_start_line, _owner_bare, edges);
+            collect_rust_token_tree_calls(
+                cur,
+                bytes,
+                src_symbol,
+                src_start_line,
+                _owner_bare,
+                edges,
+            );
         }
         if i + 1 < children.len() {
             let next = children[i + 1];
@@ -428,7 +450,11 @@ fn extract_rust_callee(
         "identifier" => Some(node_text(func, bytes)),
         "scoped_identifier" => {
             let raw = strip_generic_args(&node_text(func, bytes));
-            let parts: Vec<&str> = raw.split("::").map(str::trim).filter(|s| !s.is_empty()).collect();
+            let parts: Vec<&str> = raw
+                .split("::")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
             if parts.is_empty() {
                 return None;
             }
@@ -448,7 +474,9 @@ fn extract_rust_callee(
             Some(parts.last().copied().unwrap_or("").to_string())
         }
         "field_expression" => {
-            let field = func.child_by_field_name("field").map(|n| node_text(n, bytes))?;
+            let field = func
+                .child_by_field_name("field")
+                .map(|n| node_text(n, bytes))?;
             if let Some(val) = func.child_by_field_name("value") {
                 if node_text(val, bytes).trim() == "self" {
                     if let Some(o) = owner_bare {

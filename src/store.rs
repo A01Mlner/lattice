@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -106,8 +106,7 @@ impl FlatQuantizedVectors {
         }
         let idx = self.scales.len();
         self.scales.push(scale);
-        self.data
-            .extend(raw_i8_bytes.iter().map(|&b| b as i8));
+        self.data.extend(raw_i8_bytes.iter().map(|&b| b as i8));
         self.index.insert(norm_hash, idx);
     }
 
@@ -355,10 +354,7 @@ impl Store {
     }
 
     /// Fetch cached `file_imports` rows grouped by `blob_oid`.
-    pub fn get_imports_for_blobs(
-        &self,
-        oids: &[String],
-    ) -> Result<HashMap<String, Vec<String>>> {
+    pub fn get_imports_for_blobs(&self, oids: &[String]) -> Result<HashMap<String, Vec<String>>> {
         if oids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -734,7 +730,13 @@ impl Store {
         self.conn.execute(
             "INSERT OR REPLACE INTO query_vectors (query_hash, model_id, dims, scale, vector_blob)
              VALUES (?, ?, ?, ?, ?)",
-            (query_hash, model_id, dims as i64, qv.scale as f64, &vec_bytes),
+            (
+                query_hash,
+                model_id,
+                dims as i64,
+                qv.scale as f64,
+                &vec_bytes,
+            ),
         )?;
         Ok(())
     }
@@ -771,7 +773,12 @@ impl Store {
             db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .with_context(|| format!("failed to open SQLite db read-only at {}", db_path.display()))?;
+        .with_context(|| {
+            format!(
+                "failed to open SQLite db read-only at {}",
+                db_path.display()
+            )
+        })?;
 
         conn.execute_batch(
             "PRAGMA busy_timeout = 5000;
@@ -1172,11 +1179,19 @@ mod tests {
         let preserved = store
             .get_quantized_vectors(std::slice::from_ref(&nh), "v3-model", Some(4))
             .unwrap();
-        assert!(preserved.get(&nh).is_some(), "v3 symbol_vectors must survive v4 upgrade");
+        assert!(
+            preserved.get(&nh).is_some(),
+            "v3 symbol_vectors must survive v4 upgrade"
+        );
 
         let qh = blake3::hash(b"auth token handler");
-        assert!(store.get_query_vector(qh.as_bytes(), "v3-model", Some(4)).unwrap().is_none());
-        store.put_query_vector(qh.as_bytes(), "v3-model", 4, &qv).unwrap();
+        assert!(store
+            .get_query_vector(qh.as_bytes(), "v3-model", Some(4))
+            .unwrap()
+            .is_none());
+        store
+            .put_query_vector(qh.as_bytes(), "v3-model", 4, &qv)
+            .unwrap();
         let (cached_dims, cached_qv) = store
             .get_query_vector(qh.as_bytes(), "v3-model", Some(4))
             .unwrap()
@@ -1230,12 +1245,10 @@ mod tests {
             .unwrap();
         assert_eq!(ver, 5);
 
-        assert!(
-            store
-                .get_parsed_blob_set(std::slice::from_ref(&oid))
-                .unwrap()
-                .contains(&oid)
-        );
+        assert!(store
+            .get_parsed_blob_set(std::slice::from_ref(&oid))
+            .unwrap()
+            .contains(&oid));
         assert!(
             store
                 .get_quantized_vectors(std::slice::from_ref(&nh), "v4-model", Some(4))
@@ -1252,12 +1265,10 @@ mod tests {
             "v4 query_vectors must survive v5 upgrade"
         );
 
-        assert!(
-            store
-                .get_edge_indexed_blob_set(std::slice::from_ref(&oid))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(store
+            .get_edge_indexed_blob_set(std::slice::from_ref(&oid))
+            .unwrap()
+            .is_empty());
         store
             .put_blob_edges_batch(&[(
                 oid.clone(),

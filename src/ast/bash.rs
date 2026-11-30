@@ -1,8 +1,8 @@
 use tree_sitter::Node;
 
 use super::common::{
-    ContainerRule, DeclarativeSpec, LeafRule, VisitAction, WalkCtx, node_text, unquote_string,
-    walk_declarative,
+    node_text, unquote_string, walk_declarative, ContainerRule, DeclarativeSpec, LeafRule,
+    VisitAction, WalkCtx,
 };
 
 define_extractor!(

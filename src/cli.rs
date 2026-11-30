@@ -1,21 +1,25 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow};
+use anyhow::{anyhow, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde::Serialize;
 
-use crate::ast::{LanguageInfo, active_feature_mode, compiled_languages};
 #[cfg(feature = "bench-tools")]
 use crate::ast::parse_blob;
+use crate::ast::{active_feature_mode, compiled_languages, LanguageInfo};
 use crate::drift::{
-    BlastEdgeHit, BlastOptions, BlastReport, DriftOptions, DriftReport, IndexReport, InitReport,
-    MapOptions, MapReport, QueryOptions, QueryReport, StatusOptions, StatusReport,
-    TracePathOptions, TracePathReport, run_drift_with_filters, run_index_with_options, run_init,
-    run_map, run_query, run_raw_query_with_options, run_status, run_trace_path, run_trace_radial,
+    run_drift_with_filters, run_index_with_options, run_init, run_map, run_query,
+    run_raw_query_with_options, run_status, run_trace_path, run_trace_radial, BlastEdgeHit,
+    BlastOptions, BlastReport, DriftOptions, DriftReport, IndexReport, InitReport, MapOptions,
+    MapReport, QueryOptions, QueryReport, StatusOptions, StatusReport, TracePathOptions,
+    TracePathReport,
 };
-use crate::embed::{EmbedConfig, default_embedder_with_config};
+use crate::embed::{default_embedder_with_config, EmbedConfig};
 use crate::git::GitRepo;
-use crate::init_ai::{InitAiReport, run_init_ai};
+use crate::init_ai::{
+    run_hook_pre_tool_use, run_hook_prompt_submit, run_init_ai_with_options, touch_session_marker,
+    InitAiOptions, InitAiReport,
+};
 #[cfg(feature = "bench-tools")]
 use crate::llama_embed::LazyLlamaEmbedder;
 use crate::llama_embed::PoolingStrategy;
@@ -23,10 +27,10 @@ use crate::mcp::run_mcp_server;
 #[cfg(feature = "bench-tools")]
 use crate::model_registry::resolve_active_model_dir;
 use crate::model_registry::{
-    ImportModelOptions, ModelListEntry, import_model, install_model, list_models, remove_model,
-    use_model,
+    import_model, install_model, list_models, remove_model, use_model, ImportModelOptions,
+    ModelListEntry,
 };
-use crate::store::{RawQueryResult, Store, rows_as_json_objects};
+use crate::store::{rows_as_json_objects, RawQueryResult, Store};
 
 #[derive(Parser)]
 #[command(
@@ -89,8 +93,22 @@ pub struct SourceArgs {
     max_source_lines: usize,
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+pub enum HookEvent {
+    /// Claude Code UserPromptSubmit context injection
+    PromptSubmit,
+    /// Claude Code PreToolUse Grep/Glob gate
+    PreToolUse,
+}
+
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Internal agent hook handlers (reads JSON from stdin)
+    #[command(hide = true)]
+    Hook {
+        #[arg(value_enum)]
+        event: HookEvent,
+    },
     /// Initialize .lattice/, exclude it in Git, warm the index, and install auto-index hooks
     Init {
         /// Target Git revision to warm in .lattice/index.db
@@ -112,6 +130,12 @@ pub enum Commands {
         /// Overwrite existing Lattice SKILL.md, MCP lattice entry, or marked routing block
         #[arg(long)]
         force: bool,
+        /// Install unconditional routing rules (always-on)
+        #[arg(long)]
+        always_on: bool,
+        /// Install strict enforcement (adds PreToolUse hook)
+        #[arg(long)]
+        strict: bool,
         /// Emit strict machine-readable JSON output
         #[arg(long)]
         json: bool,
@@ -381,11 +405,27 @@ pub fn run() -> Result<()> {
             let report = run_init(&repo, embedder.as_ref(), &rev, no_hooks, cli.verbose)?;
             emit(json, &report, print_init_human)?;
         }
-        Commands::InitAi { tools, force, json } => {
+        Commands::Hook { event } => match event {
+            HookEvent::PromptSubmit => run_hook_prompt_submit(&cli.repo)?,
+            HookEvent::PreToolUse => run_hook_pre_tool_use(&cli.repo)?,
+        },
+        Commands::InitAi {
+            tools,
+            force,
+            always_on,
+            strict,
+            json,
+        } => {
             let root = GitRepo::open(&cli.repo)
                 .map(|r| r.root_dir().to_path_buf())
                 .unwrap_or_else(|_| cli.repo.clone());
-            let report = run_init_ai(&root, &tools, force)?;
+            let opts = InitAiOptions {
+                tools_spec: tools,
+                force,
+                always_on,
+                strict,
+            };
+            let report = run_init_ai_with_options(&root, &opts)?;
             emit(json, &report, print_init_ai_human)?;
         }
         Commands::Status {
@@ -394,6 +434,7 @@ pub fn run() -> Result<()> {
             json,
         } => {
             let repo = GitRepo::open(&cli.repo)?;
+            touch_session_marker(repo.root_dir());
             let embedder = default_embedder_with_config(&embed_cfg)?;
             let opts = StatusOptions {
                 rev: snap.rev,
@@ -413,6 +454,7 @@ pub fn run() -> Result<()> {
             json,
         } => {
             let (repo, mut store) = open_repo_and_store(&cli.repo)?;
+            touch_session_marker(repo.root_dir());
             let opts = MapOptions {
                 rev: snap.rev,
                 worktree: snap.worktree,
@@ -436,6 +478,7 @@ pub fn run() -> Result<()> {
             json,
         } => {
             let (repo, mut store) = open_repo_and_store(&cli.repo)?;
+            touch_session_marker(repo.root_dir());
             let embedder = default_embedder_with_config(&embed_cfg)?;
             let opts = DriftOptions {
                 rev_range,
@@ -451,6 +494,7 @@ pub fn run() -> Result<()> {
         }
         Commands::Index { snap, quiet, json } => {
             let (repo, mut store) = open_repo_and_store(&cli.repo)?;
+            touch_session_marker(repo.root_dir());
             let embedder = default_embedder_with_config(&embed_cfg)?;
             let report = run_index_with_options(
                 &repo,
@@ -482,6 +526,7 @@ pub fn run() -> Result<()> {
         } => {
             if raw {
                 let repo = GitRepo::open(&cli.repo)?;
+                touch_session_marker(repo.root_dir());
                 let db_path = repo.root_dir().join(".lattice").join("index.db");
                 let res = run_raw_query_with_options(
                     &repo,
@@ -499,6 +544,7 @@ pub fn run() -> Result<()> {
                 }
             } else {
                 let (repo, mut store) = open_repo_and_store(&cli.repo)?;
+                touch_session_marker(repo.root_dir());
                 let embedder = default_embedder_with_config(&embed_cfg)?;
                 let explicit_rev = snap.rev.is_some();
                 let opts = QueryOptions {
@@ -533,6 +579,7 @@ pub fn run() -> Result<()> {
             json,
         } => {
             let (repo, mut store) = open_repo_and_store(&cli.repo)?;
+            touch_session_marker(repo.root_dir());
             if let Some(dest) = to_symbol {
                 let opts = TracePathOptions {
                     rev: snap.rev,
@@ -735,7 +782,10 @@ pub fn run() -> Result<()> {
 }
 
 fn print_languages_human(mode: &str, langs: &[LanguageInfo]) {
-    println!("Lattice compiled languages (mode: {mode}, count: {})", langs.len());
+    println!(
+        "Lattice compiled languages (mode: {mode}, count: {})",
+        langs.len()
+    );
     if langs.is_empty() {
         println!("No language extractors compiled in this build.");
         return;
@@ -875,7 +925,9 @@ fn print_drift_human(report: &DriftReport) {
     );
     for e in &report.entries {
         let loc = match (&e.old_path, &e.new_start_line) {
-            (Some(old_p), Some(line)) if old_p != &e.path => format!("{old_p} -> {}:{}", e.path, line),
+            (Some(old_p), Some(line)) if old_p != &e.path => {
+                format!("{old_p} -> {}:{}", e.path, line)
+            }
             (_, Some(line)) => format!("{}:{}", e.path, line),
             (_, None) => e.path.clone(),
         };
@@ -916,7 +968,14 @@ fn print_query_human(report: &QueryReport, show_imports: bool) {
         let tag = if hit.is_test { " [test]" } else { "" };
         println!(
             "{:<5} {:<8.4} {:<10} {:<32} {}:{}-{}{}",
-            hit.rank, hit.score, hit.kind, hit.symbol_name, hit.path, hit.start_line, hit.end_line, tag
+            hit.rank,
+            hit.score,
+            hit.kind,
+            hit.symbol_name,
+            hit.path,
+            hit.start_line,
+            hit.end_line,
+            tag
         );
         if show_imports && !hit.imports.is_empty() {
             println!("      imports: {}", hit.imports.join(", "));
@@ -990,7 +1049,10 @@ fn print_status_human(report: &StatusReport) {
             "  Ping:     {} ({:.2} ms): {}",
             report.ping.status, report.ping.latency_ms, err
         ),
-        None => println!("  Ping:     {} ({:.2} ms)", report.ping.status, report.ping.latency_ms),
+        None => println!(
+            "  Ping:     {} ({:.2} ms)",
+            report.ping.status, report.ping.latency_ms
+        ),
     }
     if !report.tips.is_empty() {
         println!("  Tips:");
@@ -1016,7 +1078,10 @@ fn print_map_human(report: &MapReport) {
     if !report.top_modules.is_empty() {
         println!("\nTop Modules ({}):", report.top_modules.len());
         for m in &report.top_modules {
-            println!("  {:<28} {:>3} files  {:>4} symbols", m.module, m.files, m.symbols);
+            println!(
+                "  {:<28} {:>3} files  {:>4} symbols",
+                m.module, m.files, m.symbols
+            );
         }
     }
     if !report.hub_symbols.is_empty() {
@@ -1024,7 +1089,13 @@ fn print_map_human(report: &MapReport) {
         for h in &report.hub_symbols {
             println!(
                 "  {:<28} {:<10} in_deg={:<3} files={:<2} ({}:{}-{})",
-                h.symbol_name, h.kind, h.in_degree, h.caller_files, h.path, h.start_line, h.end_line
+                h.symbol_name,
+                h.kind,
+                h.in_degree,
+                h.caller_files,
+                h.path,
+                h.start_line,
+                h.end_line
             );
         }
     }
@@ -1038,7 +1109,10 @@ fn print_map_human(report: &MapReport) {
         }
     }
     if !report.largest_untested.is_empty() {
-        println!("\nLargest Untested Production Functions ({}):", report.largest_untested.len());
+        println!(
+            "\nLargest Untested Production Functions ({}):",
+            report.largest_untested.len()
+        );
         for u in &report.largest_untested {
             println!(
                 "  {:<28} {:<10} {:>4} L ({}:{}-{})",
@@ -1060,7 +1134,10 @@ fn print_trace_path_human(report: &TracePathReport) {
         report.elapsed_ms
     );
     if !report.found {
-        println!("No directed call/impl/config/import path found within {} hops.", report.max_hops);
+        println!(
+            "No directed call/impl/config/import path found within {} hops.",
+            report.max_hops
+        );
         return;
     }
     for h in &report.hops {
@@ -1280,7 +1357,9 @@ const TOPIC_SPECS: &[TopicSpec] = &[
         cmd: "init-ai",
         title: "lat init-ai — Configure AI Coding Agents, Skills & MCP",
         items: &[
-            "lat init-ai [--tools all|copilot,claude,cursor,codex,gemini,agents] [--force] [--json]",
+            "lat init-ai [--tools all|copilot,claude,cursor,codex,gemini,agents] [--force] [--always-on | --strict] [--json]",
+            "--always-on: unconditional rules (.cursor/rules, .github/instructions, Claude UserPromptSubmit hook, mandatory AGENTS.md/CLAUDE.md block)",
+            "--strict: --always-on plus Claude PreToolUse hook (`lat hook pre-tool-use`) denying Grep/Glob until a lattice tool runs",
         ],
     },
     TopicSpec {
@@ -1303,11 +1382,23 @@ fn lookup_help_document(topic: Option<&str>) -> Result<HelpDocument> {
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
     let Some(t) = normalized else {
-        let cmd_items: Vec<String> = ["init", "init-ai", "status", "map", "drift", "query", "trace", "languages", "mcp"]
-            .iter()
-            .map(|c| format!("lat {c:<12} {}", clap_subcommand_about(c)))
-            .chain(std::iter::once("lat query --raw \"<sql>\"  Read-only SQL over v_symbols/v_edges/v_imports".to_string()))
-            .collect();
+        let cmd_items: Vec<String> = [
+            "init",
+            "init-ai",
+            "status",
+            "map",
+            "drift",
+            "query",
+            "trace",
+            "languages",
+            "mcp",
+        ]
+        .iter()
+        .map(|c| format!("lat {c:<12} {}", clap_subcommand_about(c)))
+        .chain(std::iter::once(
+            "lat query --raw \"<sql>\"  Read-only SQL over v_symbols/v_edges/v_imports".to_string(),
+        ))
+        .collect();
         return Ok(HelpDocument {
             topic: "overview".to_string(),
             title: "Lattice (lat) — Semantic Git Sidecar & AST Graph".to_string(),
@@ -1323,8 +1414,12 @@ fn lookup_help_document(topic: Option<&str>) -> Result<HelpDocument> {
                 HelpSection {
                     heading: "3. Topic Drill-Downs".to_string(),
                     items: vec![
-                        format!("Run `lat help <topic>` for examples: {}", HELP_TOPIC_NAMES.join(" | ")),
-                        "Run `lat query --help` for the full SQLite table & column reference.".to_string(),
+                        format!(
+                            "Run `lat help <topic>` for examples: {}",
+                            HELP_TOPIC_NAMES.join(" | ")
+                        ),
+                        "Run `lat query --help` for the full SQLite table & column reference."
+                            .to_string(),
                     ],
                 },
             ],
@@ -1426,9 +1521,15 @@ fn print_aligned_table(columns: &[String], rows: &[Vec<String>], footer: Option<
 
 fn print_raw_query_table(res: &RawQueryResult) {
     let trunc_note = if res.truncated { " [truncated]" } else { "" };
-    let footer = format!("({} rows, {:.2} ms){trunc_note}", res.row_count, res.elapsed_ms);
+    let footer = format!(
+        "({} rows, {:.2} ms){trunc_note}",
+        res.row_count, res.elapsed_ms
+    );
     if res.columns.is_empty() {
-        println!("(0 columns, {} rows, {:.2} ms){trunc_note}", res.row_count, res.elapsed_ms);
+        println!(
+            "(0 columns, {} rows, {:.2} ms){trunc_note}",
+            res.row_count, res.elapsed_ms
+        );
         return;
     }
     let formatted_rows: Vec<Vec<String>> = res

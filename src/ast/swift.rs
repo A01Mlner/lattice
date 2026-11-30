@@ -1,10 +1,10 @@
 use tree_sitter::{Node, Tree};
 
 use super::common::{
-    NormOptions, build_standard_symbol, compact_ws, is_comment_kind, node_text, qualify_dot,
-    strip_generic_args, summarize_brace_container,
+    build_standard_symbol, compact_ws, is_comment_kind, node_text, qualify_dot, strip_generic_args,
+    summarize_brace_container, NormOptions,
 };
-use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
+use super::{is_test_path, EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol};
 
 define_extractor!(
     SwiftExtractor,
@@ -106,16 +106,7 @@ fn walk_swift(
                 symbols.push(sym);
                 if let Some(body) = child.child_by_field_name("body") {
                     scope.push(name);
-                    walk_swift(
-                        body,
-                        path,
-                        bytes,
-                        scope,
-                        is_test,
-                        symbols,
-                        imports,
-                        edges,
-                    );
+                    walk_swift(body, path, bytes, scope, is_test, symbols, imports, edges);
                     scope.pop();
                 }
             }

@@ -58,8 +58,12 @@ pub fn run_status(
 ) -> Result<StatusReport> {
     let st = repo.worktree_status()?;
     let git = repo.git_health_with_status(&st);
-    let snapshot =
-        repo.resolve_snapshot_with_status(opts.rev.as_deref(), opts.worktree, opts.no_worktree, Some(&st))?;
+    let snapshot = repo.resolve_snapshot_with_status(
+        opts.rev.as_deref(),
+        opts.worktree,
+        opts.no_worktree,
+        Some(&st),
+    )?;
     let mut languages: BTreeMap<String, usize> = BTreeMap::new();
     let mut all_oids: Vec<String> = Vec::with_capacity(snapshot.blobs.len());
     let mut unique_committed_oids: HashSet<&str> = HashSet::with_capacity(snapshot.blobs.len());

@@ -10,9 +10,9 @@ use crate::git::{GitRepo, TreeBlob, TreeSnapshot};
 use crate::store::{Store, StoredSymbol};
 
 use super::imports::{build_module_path_index, resolve_neighbor_files};
-use super::pipeline::{ParsedBlobsState, ensure_blob_edges_indexed, ensure_blobs_parsed};
+use super::pipeline::{ensure_blob_edges_indexed, ensure_blobs_parsed, ParsedBlobsState};
 use super::{
-    KindFilter, PathFilter, bare_symbol_name, extract_source_with_budget, read_symbol_signature,
+    bare_symbol_name, extract_source_with_budget, read_symbol_signature, KindFilter, PathFilter,
 };
 
 #[derive(Debug, Clone)]
@@ -253,7 +253,9 @@ impl<'a> SymbolIndex<'a> {
         if !suffix_hits.is_empty() {
             if filter_impls_on_suffix
                 && suffix_hits.len() > 1
-                && suffix_hits.iter().any(|&id| self.nodes[id].sym.kind != "impl")
+                && suffix_hits
+                    .iter()
+                    .any(|&id| self.nodes[id].sym.kind != "impl")
             {
                 suffix_hits.retain(|&id| self.nodes[id].sym.kind != "impl");
             }
@@ -432,11 +434,21 @@ pub fn run_trace_radial(
             source: None,
         })
         .collect();
-    target_symbols.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.start_line.cmp(&b.start_line)));
+    target_symbols.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.start_line.cmp(&b.start_line))
+    });
 
     let target_key_set: HashSet<(String, String, usize)> = targets
         .iter()
-        .map(|t| (t.oid.to_string(), t.sym.symbol_name.clone(), t.sym.start_line))
+        .map(|t| {
+            (
+                t.oid.to_string(),
+                t.sym.symbol_name.clone(),
+                t.sym.start_line,
+            )
+        })
         .collect();
 
     let mut imports = ImportAdjacency::load(store, &graph)?;
@@ -599,7 +611,10 @@ fn bfs_upstream(
         }
 
         for edge in incoming {
-            let Some(src_path) = graph.oid_to_path.get(edge.blob_oid.as_str()).map(String::as_str)
+            let Some(src_path) = graph
+                .oid_to_path
+                .get(edge.blob_oid.as_str())
+                .map(String::as_str)
             else {
                 continue;
             };
@@ -670,8 +685,8 @@ fn bfs_upstream(
                 continue;
             }
 
-            let target_has_prod = matching_targets.is_empty()
-                || matching_targets.iter().any(|t| !t.is_test);
+            let target_has_prod =
+                matching_targets.is_empty() || matching_targets.iter().any(|t| !t.is_test);
 
             match edge.edge_kind {
                 crate::ast::EdgeKind::Calls => {
@@ -810,11 +825,8 @@ fn bfs_downstream(
                         ids.iter()
                             .map(|&id| {
                                 let c = index.nodes[id];
-                                let imported = imports.caller_imports_target(
-                                    &edge.blob_oid,
-                                    src_path,
-                                    c.path,
-                                );
+                                let imported =
+                                    imports.caller_imports_target(&edge.blob_oid, src_path, c.path);
                                 let conf = if is_unimported_bare_method_collision(
                                     &edge.dst_symbol,
                                     &c,
@@ -1090,8 +1102,7 @@ pub fn run_trace_path(
             if (!path_ok || !kind_ok) && !end_ids.contains(&dst_id) {
                 continue;
             }
-            let step_conf = if used_bare_fallback && edge.edge_kind == crate::ast::EdgeKind::Calls
-            {
+            let step_conf = if used_bare_fallback && edge.edge_kind == crate::ast::EdgeKind::Calls {
                 let src_path = index.nodes[src_id].path;
                 let imp = imports.caller_imports_target(
                     &edge.blob_oid,

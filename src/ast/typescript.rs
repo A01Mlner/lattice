@@ -1,10 +1,10 @@
 use tree_sitter::{Node, Tree};
 
 use super::common::{
-    NormOptions, build_standard_symbol, is_comment_kind, is_noise_callee, node_text, qualify_dot,
-    strip_generic_args, summarize_brace_container, unquote_string,
+    build_standard_symbol, is_comment_kind, is_noise_callee, node_text, qualify_dot,
+    strip_generic_args, summarize_brace_container, unquote_string, NormOptions,
 };
-use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
+use super::{is_test_path, EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol};
 
 define_extractor!(
     TypeScriptExtractor,
@@ -152,16 +152,7 @@ fn walk_ts(
                 symbols.push(sym);
                 if let Some(body) = child.child_by_field_name("body") {
                     scope.push(name);
-                    walk_ts(
-                        body,
-                        path,
-                        bytes,
-                        scope,
-                        in_test,
-                        symbols,
-                        imports,
-                        edges,
-                    );
+                    walk_ts(body, path, bytes, scope, in_test, symbols, imports, edges);
                     scope.pop();
                 }
             }
@@ -184,9 +175,7 @@ fn walk_ts(
                 let name = child
                     .child_by_field_name("name")
                     .map(|n| node_text(n, bytes))
-                    .unwrap_or_else(|| {
-                        format!("AnonInterface_{}", child.start_position().row + 1)
-                    });
+                    .unwrap_or_else(|| format!("AnonInterface_{}", child.start_position().row + 1));
                 let full_name = qualify_dot(scope, &name);
                 let sym = build_standard_symbol(
                     path,
@@ -296,7 +285,9 @@ fn collect_ts_calls(
                         let prop = func
                             .child_by_field_name("property")
                             .map(|n| node_text(n, bytes));
-                        let obj = func.child_by_field_name("object").map(|n| node_text(n, bytes));
+                        let obj = func
+                            .child_by_field_name("object")
+                            .map(|n| node_text(n, bytes));
                         match (obj.as_deref().map(str::trim), prop, owner) {
                             (Some("this"), Some(p), Some(cls)) => Some(format!("{cls}.{p}")),
                             (Some("console"), Some(p), _) => Some(format!("console.{p}")),

@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::ast::parse_blob;
-use crate::embed::{Embedder, QuantizedVec, quantize_f32_to_i8};
+use crate::embed::{quantize_f32_to_i8, Embedder, QuantizedVec};
 use crate::git::{GitRepo, HookInfo, TreeBlob};
 use crate::store::{
     BlobWriteEntry, FlatQuantizedVectors, RawQueryResult, Store, StoredEdge, StoredSymbol,
@@ -542,7 +542,12 @@ pub fn run_init(
             .into_iter()
             .map(|name| HookInfo {
                 name: name.to_string(),
-                path: repo.common_git_dir().join("hooks").join(name).display().to_string(),
+                path: repo
+                    .common_git_dir()
+                    .join("hooks")
+                    .join(name)
+                    .display()
+                    .to_string(),
                 status: "skipped".to_string(),
             })
             .collect();
@@ -608,11 +613,8 @@ pub fn run_index_with_options(
         .filter_map(|b| parsed.symbols_by_oid.get(&b.oid))
         .map(Vec::len)
         .sum();
-    let (norm_to_blob, committed_norms) = build_norm_to_blob_and_committed(
-        tree_blobs,
-        &parsed.symbols_by_oid,
-        &snapshot.dirty_blobs,
-    );
+    let (norm_to_blob, committed_norms) =
+        build_norm_to_blob_and_committed(tree_blobs, &parsed.symbols_by_oid, &snapshot.dirty_blobs);
     let all_norms: Vec<String> = norm_to_blob.keys().cloned().collect();
 
     let (vectors_embedded, vectors_cached, dims) = if is_local {
@@ -692,7 +694,9 @@ pub(crate) fn parse_dirty_blobs_ephemeral(
         .iter()
         .filter_map(|b| {
             let bytes = dirty_blobs.get(&b.oid)?;
-            seen_oids.insert(b.oid.as_str()).then_some((b, bytes.as_slice()))
+            seen_oids
+                .insert(b.oid.as_str())
+                .then_some((b, bytes.as_slice()))
         })
         .collect();
     if dirty_refs.is_empty() {

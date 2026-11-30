@@ -1,8 +1,8 @@
 use tree_sitter::Node;
 
 use super::common::{
-    ContainerRule, DeclarativeSpec, LeafRule, VisitAction, WalkCtx, compact_ws, is_noise_callee,
-    node_text, strip_generic_args, walk_declarative, walk_declarative_node,
+    compact_ws, is_noise_callee, node_text, strip_generic_args, walk_declarative,
+    walk_declarative_node, ContainerRule, DeclarativeSpec, LeafRule, VisitAction, WalkCtx,
 };
 use super::{EdgeKind, ExtractedEdge, ExtractedSymbol};
 
@@ -23,16 +23,68 @@ const CS_MEMBERS: &[&str] = &[
 ];
 
 const CS_CONTAINERS: &[ContainerRule] = &[
-    ContainerRule { node_kinds: &["class_declaration"], symbol_kind: "class", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: CS_MEMBERS, fallback_prefix: "AnonType" },
-    ContainerRule { node_kinds: &["struct_declaration"], symbol_kind: "struct", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: CS_MEMBERS, fallback_prefix: "AnonType" },
-    ContainerRule { node_kinds: &["interface_declaration"], symbol_kind: "interface", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: CS_MEMBERS, fallback_prefix: "AnonType" },
-    ContainerRule { node_kinds: &["enum_declaration"], symbol_kind: "enum", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: CS_MEMBERS, fallback_prefix: "AnonType" },
-    ContainerRule { node_kinds: &["record_declaration"], symbol_kind: "record", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: CS_MEMBERS, fallback_prefix: "AnonType" },
+    ContainerRule {
+        node_kinds: &["class_declaration"],
+        symbol_kind: "class",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: CS_MEMBERS,
+        fallback_prefix: "AnonType",
+    },
+    ContainerRule {
+        node_kinds: &["struct_declaration"],
+        symbol_kind: "struct",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: CS_MEMBERS,
+        fallback_prefix: "AnonType",
+    },
+    ContainerRule {
+        node_kinds: &["interface_declaration"],
+        symbol_kind: "interface",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: CS_MEMBERS,
+        fallback_prefix: "AnonType",
+    },
+    ContainerRule {
+        node_kinds: &["enum_declaration"],
+        symbol_kind: "enum",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: CS_MEMBERS,
+        fallback_prefix: "AnonType",
+    },
+    ContainerRule {
+        node_kinds: &["record_declaration"],
+        symbol_kind: "record",
+        name_field: Some("name"),
+        body_field: Some("body"),
+        body_child_kind: None,
+        summary_members: CS_MEMBERS,
+        fallback_prefix: "AnonType",
+    },
 ];
 
 const CS_LEAVES: &[LeafRule] = &[
-    LeafRule { node_kinds: &["method_declaration"], symbol_kind: "method", method_when_scoped: false, name_field: Some("name"), fallback_prefix: "anon_method" },
-    LeafRule { node_kinds: &["constructor_declaration"], symbol_kind: "constructor", method_when_scoped: false, name_field: Some("name"), fallback_prefix: "anon_method" },
+    LeafRule {
+        node_kinds: &["method_declaration"],
+        symbol_kind: "method",
+        method_when_scoped: false,
+        name_field: Some("name"),
+        fallback_prefix: "anon_method",
+    },
+    LeafRule {
+        node_kinds: &["constructor_declaration"],
+        symbol_kind: "constructor",
+        method_when_scoped: false,
+        name_field: Some("name"),
+        fallback_prefix: "anon_method",
+    },
 ];
 
 static CSHARP_SPEC: DeclarativeSpec = DeclarativeSpec {
@@ -40,18 +92,37 @@ static CSHARP_SPEC: DeclarativeSpec = DeclarativeSpec {
     leaves: CS_LEAVES,
     custom_node: Some(cs_custom_node),
     is_test_node: Some(|ctx: &WalkCtx<'_>, node: Node<'_>, name: &str| {
-        let is_container = !matches!(node.kind(), "method_declaration" | "constructor_declaration");
+        let is_container = !matches!(
+            node.kind(),
+            "method_declaration" | "constructor_declaration"
+        );
         (is_container && (name.ends_with("Test") || name.ends_with("Tests")))
             || cs_has_test_attr(node, ctx.bytes)
     }),
-    on_container: Some(|ctx: &mut WalkCtx<'_>, node: Node<'_>, sym: &ExtractedSymbol| {
-        collect_cs_base_list(node, ctx.bytes, &sym.symbol_name, sym.start_line, &mut ctx.edges);
-    }),
-    on_leaf: Some(|ctx: &mut WalkCtx<'_>, node: Node<'_>, sym: &ExtractedSymbol| {
-        if let Some(body) = node.child_by_field_name("body") {
-            collect_cs_calls(body, ctx.bytes, &sym.symbol_name, sym.start_line, &mut ctx.edges);
-        }
-    }),
+    on_container: Some(
+        |ctx: &mut WalkCtx<'_>, node: Node<'_>, sym: &ExtractedSymbol| {
+            collect_cs_base_list(
+                node,
+                ctx.bytes,
+                &sym.symbol_name,
+                sym.start_line,
+                &mut ctx.edges,
+            );
+        },
+    ),
+    on_leaf: Some(
+        |ctx: &mut WalkCtx<'_>, node: Node<'_>, sym: &ExtractedSymbol| {
+            if let Some(body) = node.child_by_field_name("body") {
+                collect_cs_calls(
+                    body,
+                    ctx.bytes,
+                    &sym.symbol_name,
+                    sym.start_line,
+                    &mut ctx.edges,
+                );
+            }
+        },
+    ),
     ..DeclarativeSpec::DEFAULT
 };
 
@@ -98,7 +169,9 @@ fn cs_custom_node(ctx: &mut WalkCtx<'_>, child: Node<'_>, in_test: bool) -> Visi
                 .map(|n| compact_ws(&node_text(n, ctx.bytes)))
                 .unwrap_or_default();
             let target = child.child_by_field_name("body").unwrap_or(child);
-            ctx.with_scope(ns_name, |c| walk_declarative_node(target, c, in_test, &CSHARP_SPEC));
+            ctx.with_scope(ns_name, |c| {
+                walk_declarative_node(target, c, in_test, &CSHARP_SPEC)
+            });
             VisitAction::Done
         }
         _ => VisitAction::Continue,
@@ -170,9 +243,9 @@ fn collect_cs_calls(
             if let Some(func) = node.child_by_field_name("function") {
                 let dst = match func.kind() {
                     "identifier" => Some(node_text(func, bytes)),
-                    "member_access_expression" => {
-                        func.child_by_field_name("name").map(|n| node_text(n, bytes))
-                    }
+                    "member_access_expression" => func
+                        .child_by_field_name("name")
+                        .map(|n| node_text(n, bytes)),
                     _ => None,
                 };
                 if let Some(d) = dst {

@@ -4,13 +4,11 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::ast::is_test_path;
-use crate::embed::{Embedder, cosine_similarity_i8};
+use crate::embed::{cosine_similarity_i8, Embedder};
 use crate::git::{GitRepo, SourceChange, TreeBlob};
 use crate::store::{FlatQuantizedVectors, Store, StoredSymbol};
 
-use super::pipeline::{
-    embed_missing_incrementally, ensure_blobs_parsed, ensure_local_vectors,
-};
+use super::pipeline::{embed_missing_incrementally, ensure_blobs_parsed, ensure_local_vectors};
 use super::{KindFilter, PathFilter};
 
 const CROSS_FILE_MOVE_EDIT_THRESHOLD: f32 = 0.75;
@@ -355,9 +353,11 @@ pub fn run_drift_with_filters(
             .push(ni);
     }
     for (oi, o) in old_syms.iter().enumerate() {
-        let Some(cands) =
-            new_by_same_key.get(&(o.path.as_str(), o.sym.symbol_name.as_str(), o.sym.kind.as_str()))
-        else {
+        let Some(cands) = new_by_same_key.get(&(
+            o.path.as_str(),
+            o.sym.symbol_name.as_str(),
+            o.sym.kind.as_str(),
+        )) else {
             continue;
         };
         if let Some(ni) = cands

@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::embed::Embedder;
@@ -162,7 +162,10 @@ fn infer_defaults_from_hint(hint: &str) -> (PoolingStrategy, String, String) {
     } else if lower.contains("e5") {
         ("query: ".to_string(), "passage: ".to_string())
     } else if lower.contains("nomic") {
-        ("search_query: ".to_string(), "search_document: ".to_string())
+        (
+            "search_query: ".to_string(),
+            "search_document: ".to_string(),
+        )
     } else {
         (String::new(), String::new())
     };
@@ -223,10 +226,7 @@ pub fn install_model(
     pooling_override: Option<PoolingStrategy>,
 ) -> Result<ModelListEntry> {
     let alias = lookup_alias(model_or_alias);
-    let repo_id = alias
-        .as_ref()
-        .map(|a| a.repo_id)
-        .unwrap_or(model_or_alias);
+    let repo_id = alias.as_ref().map(|a| a.repo_id).unwrap_or(model_or_alias);
     if !repo_id.contains('/') {
         return Err(anyhow!(
             "unknown alias '{model_or_alias}'; pass 'bge-small', 'jina-code', or a Hugging Face GGUF repo ID ('org/model-GGUF')"
@@ -261,7 +261,12 @@ pub fn install_model(
         };
 
         let gguf_url = format!("https://huggingface.co/{repo_id}/resolve/main/{remote_file}");
-        download_hf_file(&agent, &gguf_url, &tmp_dir.join("model.gguf"), hf_token.as_deref())?;
+        download_hf_file(
+            &agent,
+            &gguf_url,
+            &tmp_dir.join("model.gguf"),
+            hf_token.as_deref(),
+        )?;
 
         let (default_pooling, query_prefix, doc_prefix) = match alias {
             Some(ref a) => (
@@ -585,10 +590,7 @@ fn download_hf_file(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse().ok());
 
-    let fname = dest
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let fname = dest.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     if let Some(total) = total_len {
         if total > 1_000_000 {
             eprintln!(

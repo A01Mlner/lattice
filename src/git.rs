@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use gix::bstr::ByteSlice;
 use serde::{Deserialize, Serialize};
 
@@ -135,7 +135,10 @@ impl GitRepo {
         let lattice_dir = self.root_dir.join(".lattice");
         if !lattice_dir.exists() {
             fs::create_dir_all(&lattice_dir).with_context(|| {
-                format!("failed to create lattice directory {}", lattice_dir.display())
+                format!(
+                    "failed to create lattice directory {}",
+                    lattice_dir.display()
+                )
             })?;
         }
 
@@ -185,7 +188,10 @@ impl GitRepo {
         let hooks_dir = self.common_git_dir.join("hooks");
         if !hooks_dir.exists() {
             fs::create_dir_all(&hooks_dir).with_context(|| {
-                format!("failed to create git hooks directory {}", hooks_dir.display())
+                format!(
+                    "failed to create git hooks directory {}",
+                    hooks_dir.display()
+                )
             })?;
         }
 
@@ -194,9 +200,8 @@ impl GitRepo {
             let hook_path = hooks_dir.join(name);
             let status = if !hook_path.exists() {
                 let content = format!("#!/bin/sh\n{HOOK_BODY}");
-                fs::write(&hook_path, content).with_context(|| {
-                    format!("failed to write git hook {}", hook_path.display())
-                })?;
+                fs::write(&hook_path, content)
+                    .with_context(|| format!("failed to write git hook {}", hook_path.display()))?;
                 ensure_executable(&hook_path)?;
                 "installed".to_string()
             } else {
@@ -434,12 +439,7 @@ impl GitRepo {
     pub fn worktree_status(&self) -> Result<WorktreeStatus> {
         let out = Command::new("git")
             .current_dir(&self.root_dir)
-            .args([
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
-            ])
+            .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
             .output()
             .with_context(|| {
                 format!(

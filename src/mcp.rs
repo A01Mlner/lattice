@@ -3,15 +3,15 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 use crate::drift::{
-    BlastOptions, DriftOptions, MapOptions, QueryOptions, TracePathOptions, run_drift_with_filters,
-    run_map, run_query, run_raw_query_with_options, run_trace_path, run_trace_radial,
+    run_drift_with_filters, run_map, run_query, run_raw_query_with_options, run_trace_path,
+    run_trace_radial, BlastOptions, DriftOptions, MapOptions, QueryOptions, TracePathOptions,
 };
-use crate::embed::{Embedder, default_embedder};
+use crate::embed::{default_embedder, Embedder};
 use crate::git::GitRepo;
-use crate::store::{Store, rows_as_json_objects};
+use crate::store::{rows_as_json_objects, Store};
 
 #[derive(Deserialize)]
 struct RpcRequest {
@@ -124,7 +124,10 @@ pub fn run_mcp_server(default_repo_path: &Path) -> Result<()> {
         let req: RpcRequest = match serde_json::from_str(trimmed) {
             Ok(r) => r,
             Err(e) => {
-                write_json_line(&mut out, &RpcResponse::err(Value::Null, -32700, format!("Parse error: {e}")))?;
+                write_json_line(
+                    &mut out,
+                    &RpcResponse::err(Value::Null, -32700, format!("Parse error: {e}")),
+                )?;
                 continue;
             }
         };
@@ -367,14 +370,30 @@ fn decode_worktree_flags(worktree: Option<bool>) -> (bool, bool) {
     }
 }
 
-fn d_15() -> usize { 15 }
-fn d_10() -> usize { 10 }
-fn d_200() -> usize { 200 }
-fn d_hops() -> usize { 2 }
-fn d_max_hops() -> usize { 6 }
-fn d_conf() -> f32 { 0.7 }
-fn d_tokens() -> usize { 4000 }
-fn d_lines() -> usize { 60 }
+fn d_15() -> usize {
+    15
+}
+fn d_10() -> usize {
+    10
+}
+fn d_200() -> usize {
+    200
+}
+fn d_hops() -> usize {
+    2
+}
+fn d_max_hops() -> usize {
+    6
+}
+fn d_conf() -> f32 {
+    0.7
+}
+fn d_tokens() -> usize {
+    4000
+}
+fn d_lines() -> usize {
+    60
+}
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -463,7 +482,16 @@ fn handle_tool_call(id: Value, params: &Value, session: &mut McpSession) -> RpcR
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return RpcResponse::err(id, -32602, "Missing tool 'name'");
     };
-    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let touch_path = args
+        .get("repo_path")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| session.default_repo_path.clone());
+    crate::init_ai::touch_session_marker(&touch_path);
 
     let result_text: Result<String> = match name {
         "get_repo_overview" => {
@@ -471,7 +499,11 @@ fn handle_tool_call(id: Value, params: &Value, session: &mut McpSession) -> RpcR
                 Ok(v) => v,
                 Err(e) => return RpcResponse::err(id, -32602, format!("Invalid arguments: {e}")),
             };
-            let repo_path = p.repo_path.as_deref().unwrap_or(&session.default_repo_path).to_path_buf();
+            let repo_path = p
+                .repo_path
+                .as_deref()
+                .unwrap_or(&session.default_repo_path)
+                .to_path_buf();
             let (worktree, no_worktree) = decode_worktree_flags(p.worktree);
             let opts = MapOptions {
                 rev: p.rev,
@@ -493,7 +525,11 @@ fn handle_tool_call(id: Value, params: &Value, session: &mut McpSession) -> RpcR
                 Ok(v) => v,
                 Err(e) => return RpcResponse::err(id, -32602, format!("Invalid arguments: {e}")),
             };
-            let repo_path = p.repo_path.as_deref().unwrap_or(&session.default_repo_path).to_path_buf();
+            let repo_path = p
+                .repo_path
+                .as_deref()
+                .unwrap_or(&session.default_repo_path)
+                .to_path_buf();
             let (worktree, no_worktree) = decode_worktree_flags(p.worktree);
             let explicit_rev = p.rev.is_some();
             let opts = QueryOptions {
@@ -514,7 +550,9 @@ fn handle_tool_call(id: Value, params: &Value, session: &mut McpSession) -> RpcR
             };
             session
                 .repo_store_embedder(&repo_path)
-                .and_then(|(repo, store, embedder)| run_query(repo, store, embedder, &p.query, &opts))
+                .and_then(|(repo, store, embedder)| {
+                    run_query(repo, store, embedder, &p.query, &opts)
+                })
                 .and_then(|r| Ok(serde_json::to_string_pretty(&r)?))
         }
         "trace_symbols" | "get_symbol_blast_radius" => {
@@ -522,7 +560,11 @@ fn handle_tool_call(id: Value, params: &Value, session: &mut McpSession) -> RpcR
                 Ok(v) => v,
                 Err(e) => return RpcResponse::err(id, -32602, format!("Invalid arguments: {e}")),
             };
-            let repo_path = p.repo_path.as_deref().unwrap_or(&session.default_repo_path).to_path_buf();
+            let repo_path = p
+                .repo_path
+                .as_deref()
+                .unwrap_or(&session.default_repo_path)
+                .to_path_buf();
             let (worktree, no_worktree) = decode_worktree_flags(p.worktree);
             if let Some(dest) = p.to_symbol {
                 let opts = TracePathOptions {
@@ -567,7 +609,11 @@ fn handle_tool_call(id: Value, params: &Value, session: &mut McpSession) -> RpcR
                 Ok(v) => v,
                 Err(e) => return RpcResponse::err(id, -32602, format!("Invalid arguments: {e}")),
             };
-            let repo_path = p.repo_path.as_deref().unwrap_or(&session.default_repo_path).to_path_buf();
+            let repo_path = p
+                .repo_path
+                .as_deref()
+                .unwrap_or(&session.default_repo_path)
+                .to_path_buf();
             let (worktree, no_worktree) = decode_worktree_flags(p.worktree);
             let opts = DriftOptions {
                 rev_range: p.rev_range,
@@ -580,7 +626,9 @@ fn handle_tool_call(id: Value, params: &Value, session: &mut McpSession) -> RpcR
             };
             session
                 .repo_store_embedder(&repo_path)
-                .and_then(|(repo, store, embedder)| run_drift_with_filters(repo, store, embedder, &opts))
+                .and_then(|(repo, store, embedder)| {
+                    run_drift_with_filters(repo, store, embedder, &opts)
+                })
                 .and_then(|r| Ok(serde_json::to_string_pretty(&r)?))
         }
         "query_structural_sql" => {
@@ -588,7 +636,11 @@ fn handle_tool_call(id: Value, params: &Value, session: &mut McpSession) -> RpcR
                 Ok(v) => v,
                 Err(e) => return RpcResponse::err(id, -32602, format!("Invalid arguments: {e}")),
             };
-            let repo_path = p.repo_path.as_deref().unwrap_or(&session.default_repo_path).to_path_buf();
+            let repo_path = p
+                .repo_path
+                .as_deref()
+                .unwrap_or(&session.default_repo_path)
+                .to_path_buf();
             let (worktree, no_worktree) = decode_worktree_flags(p.worktree);
             GitRepo::open(&repo_path).and_then(|repo| {
                 let db_path = repo.root_dir().join(".lattice").join("index.db");
