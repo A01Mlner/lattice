@@ -640,10 +640,7 @@ pub fn run_drift_with_filters(
                     return false;
                 }
             }
-            if opts.no_tests && is_test_path(&e.path) {
-                return false;
-            }
-            true
+            !(opts.no_tests && is_test_path(&e.path))
         });
     }
     if let Some(top) = opts.top {
