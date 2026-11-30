@@ -2922,11 +2922,29 @@ fn help_and_query_long_help_output_docs() {
     assert!(!hj["tool_matrix"].as_array().unwrap().is_empty());
 
     for topic in [
-        "map", "query", "raw", "trace", "drift", "status", "init-ai", "init",
+        "map", "query", "raw", "trace", "drift", "status", "model", "init-ai", "init",
     ] {
         let res = Command::new(bin).args(["help", topic]).output().unwrap();
         assert!(res.status.success(), "topic {topic} failed");
     }
+
+    let hm = Command::new(bin).args(["help", "model"]).output().unwrap();
+    assert!(hm.status.success());
+    let hm_out = String::from_utf8_lossy(&hm.stdout);
+    for needle in [
+        "bge-small",
+        "jina-code",
+        "lat model install",
+        "lat model import",
+        "lat model use",
+        "LATTICE_MODELS_DIR",
+        "EMBEDDING_URL",
+        "norm_hash, model_id, dims",
+    ] {
+        assert!(hm_out.contains(needle), "help model missing {needle}");
+    }
+    assert!(h_out.contains("lat model"));
+    assert!(canonical_skill_has_models_note());
 
     let qh = Command::new(bin)
         .args(["query", "--help"])
@@ -4191,4 +4209,8 @@ fn hook_pre_tool_use_denies_grep_until_lat_runs() {
     );
     assert!(hook("pre-tool-use", "Grep").trim().is_empty());
     assert!(hook("pre-tool-use", "Glob").trim().is_empty());
+}
+
+fn canonical_skill_has_models_note() -> bool {
+    lattice::init_ai::canonical_skill_markdown().contains("Models & BYOEmbeddings")
 }

@@ -148,7 +148,13 @@ description: AST-level semantic search (`lat query`), repo architectural map (`l
    - Radial blast radius: `lat trace <symbol> --hops 2 --include-source --json`
    - Directed path: `lat trace <from_symbol> <to_symbol> --include-source --json`
 
-## 3. Session Enforcement (`lat init-ai`)
+## 3. Models & BYOEmbeddings
+
+- Check model health and embedding coverage with `lat status`; list installed models with `lat model list`.
+- Install or switch local GGUF models: `lat model install <bge-small|jina-code|org/repo>`, `lat model import ./x.gguf`, `lat model use <name|none>`.
+- Cached vectors are isolated per model; re-populate after switching with `lat index`. Details: `lat help model`.
+
+## 4. Session Enforcement (`lat init-ai`)
 
 - `lat init-ai --always-on`: Installs unconditional rules in `.cursor/rules/lattice.mdc` (`alwaysApply: true`), `.github/instructions/lattice.instructions.md` (`applyTo: "**"`), `.claude/settings.json` (`UserPromptSubmit` hook), and mandatory directives in `AGENTS.md` / `CLAUDE.md`.
 - `lat init-ai --strict`: Includes `--always-on` plus a Claude Code `PreToolUse` hook (`lat hook pre-tool-use`) blocking blind `Grep` / `Glob` sweeps until a `lattice` CLI or MCP tool runs in the session.

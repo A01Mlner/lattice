@@ -275,7 +275,7 @@ pub enum Commands {
     },
     /// Show concise setup guide, command reference, and tool selection matrix
     Help {
-        /// Optional topic: map, query, raw, trace, drift, status, init-ai, init
+        /// Optional topic: map, query, raw, trace, drift, status, model, init-ai, init
         topic: Option<String>,
         /// Emit strict machine-readable JSON output
         #[arg(long)]
@@ -1258,7 +1258,7 @@ struct HelpDocument {
 }
 
 const HELP_TOPIC_NAMES: &[&str] = &[
-    "map", "query", "raw", "trace", "drift", "status", "init-ai", "init",
+    "map", "query", "raw", "trace", "drift", "status", "model", "init-ai", "init",
 ];
 
 const OVERVIEW_TOOL_MATRIX: &[ToolMatrixRow] = &[
@@ -1353,6 +1353,22 @@ const TOPIC_SPECS: &[TopicSpec] = &[
         items: &["lat status [--rev <REV>] [--worktree | --no-worktree] [--no-ping] [--json]"],
     },
     TopicSpec {
+        aliases: &["model", "models", "embeddings", "byo"],
+        cmd: "model",
+        title: "lat model — Install & Switch Local GGUF Embedding Models (BYOEmbeddings)",
+        items: &[
+            "lat model list                                  Installed models (* = active)",
+            "lat model install bge-small|jina-code           Built-in Q8_0 aliases: bge-small (default, 256/384d, cls), jina-code (256/768d, mean)",
+            "lat model install <org/repo> --file <X.gguf> [--name <slug>] [--pooling mean|cls] [--dims N] [--max-tokens N]   Any Hugging Face GGUF embedding repo",
+            "lat model import ./local.gguf --name <slug> [--symlink] [--query-prefix P] [--doc-prefix P]   Local GGUF file or directory",
+            "lat model use <name>                            Activate an installed model; `lat model use none` (or `lexical`) deactivates it",
+            "lat model remove <name>                         Delete an installed model",
+            "Env: LATTICE_MODELS_DIR overrides the registry dir; EMBEDDING_URL (+ EMBEDDING_MODEL, EMBEDDING_API_KEY, EMBEDDING_DIMS) uses an OpenAI-compatible HTTP endpoint instead of local GGUF; --device metal|cpu (or LATTICE_DEVICE) picks compute; LATTICE_NO_LOCAL_MODEL=1 disables local GGUF",
+            "Switching is safe: vectors are cached per (norm_hash, model_id, dims), so old vectors are kept and never mixed with the new model's",
+            "After switching, new vectors are populated by `lat index` (eager) or lazily by `lat query`; check embedding coverage with `lat status`",
+        ],
+    },
+    TopicSpec {
         aliases: &["init-ai", "init_ai", "ai"],
         cmd: "init-ai",
         title: "lat init-ai — Configure AI Coding Agents, Skills & MCP",
@@ -1386,6 +1402,7 @@ fn lookup_help_document(topic: Option<&str>) -> Result<HelpDocument> {
             "init",
             "init-ai",
             "status",
+            "model",
             "map",
             "drift",
             "query",

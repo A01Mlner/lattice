@@ -1,5 +1,16 @@
 {
   "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "lat hook pre-tool-use",
+            "type": "command"
+          }
+        ],
+        "matcher": "Grep|Glob"
+      }
+    ],
     "UserPromptSubmit": [
       {
         "hooks": [
