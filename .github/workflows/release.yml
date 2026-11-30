@@ -33,12 +33,14 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev
 
-      - name: Install prerequisites (Windows)
+      - name: Configure LLVM/CMake (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          choco install -y cmake llvm --installargs 'ADD_CMAKE_TO_PATH=System' || true
-          echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+          # windows-latest pre-installs LLVM and CMake; bindgen needs libclang pinned explicitly.
+          echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+          test -f "/c/Program Files/LLVM/bin/libclang.dll" || { echo "libclang.dll not found" >&2; exit 1; }
+          cmake --version
 
       - uses: dtolnay/rust-toolchain@stable
         with:
