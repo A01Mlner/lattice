@@ -1,0 +1,9 @@
+pub mod ast;
+pub mod cli;
+pub mod drift;
+pub mod embed;
+pub mod git;
+pub mod llama_embed;
+pub mod mcp;
+pub mod model_registry;
+pub mod store;

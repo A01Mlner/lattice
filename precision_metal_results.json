@@ -1,0 +1,4252 @@
+{
+  "meta": {
+    "timestamp": "2026-11-29 21:41:01 UTC",
+    "platform": "macOS-15.6.1-arm64-arm-64bit-Mach-O",
+    "cpu_brand": "Apple M2 Pro",
+    "logical_cpus": 10,
+    "ram_gb": 16.0,
+    "ollama_version": "ollama version is 0.40.17",
+    "intent_commits": 8,
+    "fidelity_pairs": 500
+  },
+  "cpu_f16_probe": {
+    "bge-small": {
+      "status": "error",
+      "detail": "Error: the accelerate backend does not support f16 matmul"
+    },
+    "jina-code": {
+      "status": "error",
+      "detail": "Error: the accelerate backend does not support f16 matmul"
+    }
+  },
+  "configs": [
+    {
+      "config": {
+        "id": "candle:bge-small:F16:metal",
+        "engine": "candle",
+        "model": "bge-small",
+        "precision": "F16",
+        "backend": "Metal"
+      },
+      "summary": {
+        "p50_cold_ms": 12090.0,
+        "mean_cold_ms": 12277.2,
+        "ruff_cold_ms": 13458.3,
+        "p50_warm_proc_ms": 108.8,
+        "mean_warm_proc_ms": 137.3,
+        "p50_pure_scan_ms": 15.6,
+        "max_cli_rss_mb": 282.8,
+        "runner_rss_mb": 0.0,
+        "peak_total_rss_mb": 282.8,
+        "ollama_size_mb": 0.0,
+        "ollama_vram_mb": 0.0,
+        "sym_mrr": 0.792,
+        "sym_recall5": 0.875,
+        "file_recall5": 1.0,
+        "prod5_sum": 30,
+        "prod5_total": 30
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 13252.1,
+          "warm_db_cold_proc_ms": 105.6,
+          "warm_scan_ms": 9.8,
+          "cli_rss_mb": 282.8,
+          "effective_rss_mb": 282.8,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "WorkerState::build_walker",
+          "top1_score": 0.7655
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 11483.2,
+          "warm_db_cold_proc_ms": 110.9,
+          "warm_scan_ms": 16.1,
+          "cli_rss_mb": 281.9,
+          "effective_rss_mb": 281.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "RegexSetStrategy::find_matches",
+          "top1_score": 0.7621
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 11289.5,
+          "warm_db_cold_proc_ms": 106.7,
+          "warm_scan_ms": 15.1,
+          "cli_rss_mb": 282.4,
+          "effective_rss_mb": 282.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "module",
+          "top1_score": 0.7834
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 12484.3,
+          "warm_db_cold_proc_ms": 102.0,
+          "warm_scan_ms": 10.3,
+          "cli_rss_mb": 282.8,
+          "effective_rss_mb": 282.8,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient.request",
+          "top1_score": 0.8173
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 11695.8,
+          "warm_db_cold_proc_ms": 120.0,
+          "warm_scan_ms": 25.8,
+          "cli_rss_mb": 282.8,
+          "effective_rss_mb": 282.8,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.7579
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 13458.3,
+          "warm_db_cold_proc_ms": 278.6,
+          "warm_scan_ms": 155.6,
+          "cli_rss_mb": 281.6,
+          "effective_rss_mb": 281.6,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "InferContext<'db, 'ast>::report_lint",
+          "top1_score": 0.7998
+        }
+      ],
+      "commits": [
+        {
+          "repo": "ripgrep",
+          "commit": "3e85c6c148",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "b674410666",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "9c49a25894",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "starship",
+          "commit": "b9432ccbf0",
+          "mrr": 0.3333333333333333,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "httpx",
+          "commit": "b5addb64f0",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "b0a616d9fa",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "55ee14be5e",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "2d64371a2b",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 1
+        }
+      ]
+    },
+    {
+      "config": {
+        "id": "candle:bge-small:Q8_0:metal",
+        "engine": "candle",
+        "model": "bge-small",
+        "precision": "Q8_0",
+        "backend": "Metal"
+      },
+      "summary": {
+        "p50_cold_ms": 12727.9,
+        "mean_cold_ms": 12862.1,
+        "ruff_cold_ms": 14338.1,
+        "p50_warm_proc_ms": 156.2,
+        "mean_warm_proc_ms": 178.8,
+        "p50_pure_scan_ms": 16.1,
+        "max_cli_rss_mb": 493.0,
+        "runner_rss_mb": 0.0,
+        "peak_total_rss_mb": 493.0,
+        "ollama_size_mb": 0.0,
+        "ollama_vram_mb": 0.0,
+        "sym_mrr": 0.792,
+        "sym_recall5": 0.875,
+        "file_recall5": 1.0,
+        "prod5_sum": 30,
+        "prod5_total": 30
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 12951.2,
+          "warm_db_cold_proc_ms": 143.0,
+          "warm_scan_ms": 9.7,
+          "cli_rss_mb": 262.1,
+          "effective_rss_mb": 262.1,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Opts",
+          "top1_score": 0.7661
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 13034.1,
+          "warm_db_cold_proc_ms": 157.5,
+          "warm_scan_ms": 16.6,
+          "cli_rss_mb": 295.4,
+          "effective_rss_mb": 295.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "RegexSetStrategy::find_matches",
+          "top1_score": 0.7637
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 11874.9,
+          "warm_db_cold_proc_ms": 154.9,
+          "warm_scan_ms": 15.7,
+          "cli_rss_mb": 314.7,
+          "effective_rss_mb": 314.7,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "module",
+          "top1_score": 0.7844
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 12504.6,
+          "warm_db_cold_proc_ms": 144.8,
+          "warm_scan_ms": 10.6,
+          "cli_rss_mb": 292.7,
+          "effective_rss_mb": 292.7,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient.request",
+          "top1_score": 0.8185
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 12470.0,
+          "warm_db_cold_proc_ms": 161.9,
+          "warm_scan_ms": 25.8,
+          "cli_rss_mb": 319.6,
+          "effective_rss_mb": 319.6,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.7583
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 14338.1,
+          "warm_db_cold_proc_ms": 310.5,
+          "warm_scan_ms": 156.3,
+          "cli_rss_mb": 493.0,
+          "effective_rss_mb": 493.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "InferContext<'db, 'ast>::report_lint",
+          "top1_score": 0.7995
+        }
+      ],
+      "commits": [
+        {
+          "repo": "ripgrep",
+          "commit": "3e85c6c148",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "b674410666",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "9c49a25894",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "starship",
+          "commit": "b9432ccbf0",
+          "mrr": 0.3333333333333333,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "httpx",
+          "commit": "b5addb64f0",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "b0a616d9fa",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "55ee14be5e",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "2d64371a2b",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 1
+        }
+      ]
+    },
+    {
+      "config": {
+        "id": "candle:bge-small:Q4_K_M:metal",
+        "engine": "candle",
+        "model": "bge-small",
+        "precision": "Q4_K_M",
+        "backend": "Metal"
+      },
+      "summary": {
+        "p50_cold_ms": 12951.0,
+        "mean_cold_ms": 12968.6,
+        "ruff_cold_ms": 14663.7,
+        "p50_warm_proc_ms": 149.6,
+        "mean_warm_proc_ms": 178.7,
+        "p50_pure_scan_ms": 15.1,
+        "max_cli_rss_mb": 439.3,
+        "runner_rss_mb": 0.0,
+        "peak_total_rss_mb": 439.3,
+        "ollama_size_mb": 0.0,
+        "ollama_vram_mb": 0.0,
+        "sym_mrr": 0.792,
+        "sym_recall5": 0.875,
+        "file_recall5": 0.875,
+        "prod5_sum": 30,
+        "prod5_total": 30
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 13233.8,
+          "warm_db_cold_proc_ms": 144.2,
+          "warm_scan_ms": 8.9,
+          "cli_rss_mb": 263.6,
+          "effective_rss_mb": 263.6,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Opts",
+          "top1_score": 0.7833
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 13043.7,
+          "warm_db_cold_proc_ms": 150.1,
+          "warm_scan_ms": 14.7,
+          "cli_rss_mb": 290.4,
+          "effective_rss_mb": 290.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "RegexSetStrategy::find_matches",
+          "top1_score": 0.7735
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 11886.9,
+          "warm_db_cold_proc_ms": 149.1,
+          "warm_scan_ms": 15.6,
+          "cli_rss_mb": 309.9,
+          "effective_rss_mb": 309.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "module",
+          "top1_score": 0.796
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 12858.2,
+          "warm_db_cold_proc_ms": 143.8,
+          "warm_scan_ms": 10.1,
+          "cli_rss_mb": 284.1,
+          "effective_rss_mb": 284.1,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient",
+          "top1_score": 0.8345
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 12125.6,
+          "warm_db_cold_proc_ms": 157.6,
+          "warm_scan_ms": 23.7,
+          "cli_rss_mb": 306.4,
+          "effective_rss_mb": 306.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.7722
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 14663.7,
+          "warm_db_cold_proc_ms": 327.5,
+          "warm_scan_ms": 149.5,
+          "cli_rss_mb": 439.3,
+          "effective_rss_mb": 439.3,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "InferContext<'db, 'ast>::report_lint",
+          "top1_score": 0.7909
+        }
+      ],
+      "commits": [
+        {
+          "repo": "ripgrep",
+          "commit": "3e85c6c148",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "b674410666",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "9c49a25894",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "starship",
+          "commit": "b9432ccbf0",
+          "mrr": 0.3333333333333333,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "httpx",
+          "commit": "b5addb64f0",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "b0a616d9fa",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "55ee14be5e",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "2d64371a2b",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 0
+        }
+      ]
+    },
+    {
+      "config": {
+        "id": "candle:bge-small:F32:metal",
+        "engine": "candle",
+        "model": "bge-small",
+        "precision": "F32",
+        "backend": "Metal"
+      },
+      "summary": {
+        "p50_cold_ms": 13160.9,
+        "mean_cold_ms": 13277.9,
+        "ruff_cold_ms": 15188.9,
+        "p50_warm_proc_ms": 122.6,
+        "mean_warm_proc_ms": 142.9,
+        "p50_pure_scan_ms": 17.1,
+        "max_cli_rss_mb": 424.8,
+        "runner_rss_mb": 0.0,
+        "peak_total_rss_mb": 424.8,
+        "ollama_size_mb": 0.0,
+        "ollama_vram_mb": 0.0,
+        "sym_mrr": 0.792,
+        "sym_recall5": 0.875,
+        "file_recall5": 1.0,
+        "prod5_sum": 30,
+        "prod5_total": 30
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 12409.8,
+          "warm_db_cold_proc_ms": 99.0,
+          "warm_scan_ms": 10.0,
+          "cli_rss_mb": 280.0,
+          "effective_rss_mb": 280.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Opts",
+          "top1_score": 0.766
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 12941.6,
+          "warm_db_cold_proc_ms": 134.6,
+          "warm_scan_ms": 17.5,
+          "cli_rss_mb": 282.6,
+          "effective_rss_mb": 282.6,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "RegexSetStrategy::find_matches",
+          "top1_score": 0.7612
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 12238.5,
+          "warm_db_cold_proc_ms": 103.2,
+          "warm_scan_ms": 16.6,
+          "cli_rss_mb": 280.4,
+          "effective_rss_mb": 280.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "module",
+          "top1_score": 0.7836
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 13380.1,
+          "warm_db_cold_proc_ms": 129.6,
+          "warm_scan_ms": 12.6,
+          "cli_rss_mb": 296.8,
+          "effective_rss_mb": 296.8,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient.request",
+          "top1_score": 0.8173
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 13508.6,
+          "warm_db_cold_proc_ms": 115.6,
+          "warm_scan_ms": 26.8,
+          "cli_rss_mb": 322.6,
+          "effective_rss_mb": 322.6,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.7576
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 15188.9,
+          "warm_db_cold_proc_ms": 275.5,
+          "warm_scan_ms": 150.4,
+          "cli_rss_mb": 424.8,
+          "effective_rss_mb": 424.8,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "InferContext<'db, 'ast>::report_lint",
+          "top1_score": 0.7994
+        }
+      ],
+      "commits": [
+        {
+          "repo": "ripgrep",
+          "commit": "3e85c6c148",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "b674410666",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "9c49a25894",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "starship",
+          "commit": "b9432ccbf0",
+          "mrr": 0.3333333333333333,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "httpx",
+          "commit": "b5addb64f0",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "b0a616d9fa",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "55ee14be5e",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "2d64371a2b",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 1
+        }
+      ]
+    },
+    {
+      "config": {
+        "id": "candle:bge-small:F32:cpu",
+        "engine": "candle",
+        "model": "bge-small",
+        "precision": "F32",
+        "backend": "CPU (Acc/NEON)"
+      },
+      "summary": {
+        "p50_cold_ms": 18877.4,
+        "mean_cold_ms": 18504.7,
+        "ruff_cold_ms": 19799.2,
+        "p50_warm_proc_ms": 85.3,
+        "mean_warm_proc_ms": 115.0,
+        "p50_pure_scan_ms": 16.4,
+        "max_cli_rss_mb": 2336.5,
+        "runner_rss_mb": 0.0,
+        "peak_total_rss_mb": 2336.5,
+        "ollama_size_mb": 0.0,
+        "ollama_vram_mb": 0.0,
+        "sym_mrr": 0.792,
+        "sym_recall5": 0.875,
+        "file_recall5": 1.0,
+        "prod5_sum": 30,
+        "prod5_total": 30
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 20016.4,
+          "warm_db_cold_proc_ms": 75.6,
+          "warm_scan_ms": 10.9,
+          "cli_rss_mb": 2040.6,
+          "effective_rss_mb": 2040.6,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Opts",
+          "top1_score": 0.766
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 19837.4,
+          "warm_db_cold_proc_ms": 125.1,
+          "warm_scan_ms": 17.3,
+          "cli_rss_mb": 1907.7,
+          "effective_rss_mb": 1907.7,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "RegexSetStrategy::find_matches",
+          "top1_score": 0.7612
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 16601.8,
+          "warm_db_cold_proc_ms": 80.1,
+          "warm_scan_ms": 15.6,
+          "cli_rss_mb": 2184.9,
+          "effective_rss_mb": 2184.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "module",
+          "top1_score": 0.7836
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 17955.6,
+          "warm_db_cold_proc_ms": 66.4,
+          "warm_scan_ms": 11.0,
+          "cli_rss_mb": 2336.5,
+          "effective_rss_mb": 2336.5,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient.request",
+          "top1_score": 0.8173
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 16817.6,
+          "warm_db_cold_proc_ms": 90.6,
+          "warm_scan_ms": 26.0,
+          "cli_rss_mb": 1988.8,
+          "effective_rss_mb": 1988.8,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.7576
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 19799.2,
+          "warm_db_cold_proc_ms": 251.9,
+          "warm_scan_ms": 154.3,
+          "cli_rss_mb": 2211.6,
+          "effective_rss_mb": 2211.6,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "InferContext<'db, 'ast>::report_lint",
+          "top1_score": 0.7994
+        }
+      ],
+      "commits": [
+        {
+          "repo": "ripgrep",
+          "commit": "3e85c6c148",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "b674410666",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "9c49a25894",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "starship",
+          "commit": "b9432ccbf0",
+          "mrr": 0.3333333333333333,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "httpx",
+          "commit": "b5addb64f0",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "b0a616d9fa",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "55ee14be5e",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "2d64371a2b",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 1
+        }
+      ]
+    },
+    {
+      "config": {
+        "id": "candle:bge-small:Q8_0:cpu",
+        "engine": "candle",
+        "model": "bge-small",
+        "precision": "Q8_0",
+        "backend": "CPU (Acc/NEON)"
+      },
+      "summary": {
+        "p50_cold_ms": 21142.2,
+        "mean_cold_ms": 20965.5,
+        "ruff_cold_ms": 22624.3,
+        "p50_warm_proc_ms": 75.9,
+        "mean_warm_proc_ms": 96.9,
+        "p50_pure_scan_ms": 14.7,
+        "max_cli_rss_mb": 2354.0,
+        "runner_rss_mb": 0.0,
+        "peak_total_rss_mb": 2354.0,
+        "ollama_size_mb": 0.0,
+        "ollama_vram_mb": 0.0,
+        "sym_mrr": 0.792,
+        "sym_recall5": 0.875,
+        "file_recall5": 1.0,
+        "prod5_sum": 30,
+        "prod5_total": 30,
+        "intent_inherited_from_metal": true
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 21311.3,
+          "warm_db_cold_proc_ms": 74.1,
+          "warm_scan_ms": 9.7,
+          "cli_rss_mb": 1901.1,
+          "effective_rss_mb": 1901.1,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Opts",
+          "top1_score": 0.7704
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 21755.4,
+          "warm_db_cold_proc_ms": 77.7,
+          "warm_scan_ms": 15.4,
+          "cli_rss_mb": 1941.4,
+          "effective_rss_mb": 1941.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "RegexSetStrategy::find_matches",
+          "top1_score": 0.7614
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 19413.5,
+          "warm_db_cold_proc_ms": 70.6,
+          "warm_scan_ms": 14.0,
+          "cli_rss_mb": 2112.4,
+          "effective_rss_mb": 2112.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "module",
+          "top1_score": 0.7855
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 20973.2,
+          "warm_db_cold_proc_ms": 66.4,
+          "warm_scan_ms": 10.3,
+          "cli_rss_mb": 2354.0,
+          "effective_rss_mb": 2354.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient.request",
+          "top1_score": 0.8196
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 19715.0,
+          "warm_db_cold_proc_ms": 78.4,
+          "warm_scan_ms": 31.7,
+          "cli_rss_mb": 1901.0,
+          "effective_rss_mb": 1901.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.7638
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 22624.3,
+          "warm_db_cold_proc_ms": 214.4,
+          "warm_scan_ms": 132.7,
+          "cli_rss_mb": 2205.0,
+          "effective_rss_mb": 2205.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "InferContext<'db, 'ast>::report_lint",
+          "top1_score": 0.7991
+        }
+      ],
+      "commits": []
+    },
+    {
+      "config": {
+        "id": "candle:bge-small:Q4_K_M:cpu",
+        "engine": "candle",
+        "model": "bge-small",
+        "precision": "Q4_K_M",
+        "backend": "CPU (Acc/NEON)"
+      },
+      "summary": {
+        "p50_cold_ms": 24577.8,
+        "mean_cold_ms": 25087.3,
+        "ruff_cold_ms": 28913.7,
+        "p50_warm_proc_ms": 75.1,
+        "mean_warm_proc_ms": 103.3,
+        "p50_pure_scan_ms": 15.7,
+        "max_cli_rss_mb": 2431.4,
+        "runner_rss_mb": 0.0,
+        "peak_total_rss_mb": 2431.4,
+        "ollama_size_mb": 0.0,
+        "ollama_vram_mb": 0.0,
+        "sym_mrr": 0.792,
+        "sym_recall5": 0.875,
+        "file_recall5": 0.875,
+        "prod5_sum": 30,
+        "prod5_total": 30,
+        "intent_inherited_from_metal": true
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 24319.1,
+          "warm_db_cold_proc_ms": 73.0,
+          "warm_scan_ms": 10.1,
+          "cli_rss_mb": 1842.1,
+          "effective_rss_mb": 1842.1,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Opts",
+          "top1_score": 0.7866
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 24836.4,
+          "warm_db_cold_proc_ms": 68.6,
+          "warm_scan_ms": 14.8,
+          "cli_rss_mb": 1883.3,
+          "effective_rss_mb": 1883.3,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "RegexSetStrategy::find_matches",
+          "top1_score": 0.7724
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 23246.6,
+          "warm_db_cold_proc_ms": 77.2,
+          "warm_scan_ms": 16.6,
+          "cli_rss_mb": 2010.7,
+          "effective_rss_mb": 2010.7,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "module",
+          "top1_score": 0.7939
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 25675.2,
+          "warm_db_cold_proc_ms": 63.9,
+          "warm_scan_ms": 10.2,
+          "cli_rss_mb": 2431.4,
+          "effective_rss_mb": 2431.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient",
+          "top1_score": 0.8321
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 23533.0,
+          "warm_db_cold_proc_ms": 85.2,
+          "warm_scan_ms": 26.1,
+          "cli_rss_mb": 2055.0,
+          "effective_rss_mb": 2055.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.7739
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 28913.7,
+          "warm_db_cold_proc_ms": 252.1,
+          "warm_scan_ms": 145.8,
+          "cli_rss_mb": 2222.5,
+          "effective_rss_mb": 2222.5,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "InferContext<'db, 'ast>::report_lint",
+          "top1_score": 0.7909
+        }
+      ],
+      "commits": []
+    },
+    {
+      "config": {
+        "id": "candle:jina-code:F16:metal",
+        "engine": "candle",
+        "model": "jina-code",
+        "precision": "F16",
+        "backend": "Metal"
+      },
+      "summary": {
+        "p50_cold_ms": 14796.5,
+        "mean_cold_ms": 14955.3,
+        "ruff_cold_ms": 16890.0,
+        "p50_warm_proc_ms": 194.6,
+        "mean_warm_proc_ms": 219.4,
+        "p50_pure_scan_ms": 16.4,
+        "max_cli_rss_mb": 690.0,
+        "runner_rss_mb": 0.0,
+        "peak_total_rss_mb": 690.0,
+        "ollama_size_mb": 0.0,
+        "ollama_vram_mb": 0.0,
+        "sym_mrr": 0.604,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.875,
+        "prod5_sum": 29,
+        "prod5_total": 30
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 15856.0,
+          "warm_db_cold_proc_ms": 197.5,
+          "warm_scan_ms": 11.1,
+          "cli_rss_mb": 689.1,
+          "effective_rss_mb": 689.1,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "WorkerState::build_walker",
+          "top1_score": 0.5554
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 13894.9,
+          "warm_db_cold_proc_ms": 191.7,
+          "warm_scan_ms": 17.0,
+          "cli_rss_mb": 688.6,
+          "effective_rss_mb": 688.6,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "example",
+          "top1_score": 0.5873
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 13498.1,
+          "warm_db_cold_proc_ms": 188.4,
+          "warm_scan_ms": 15.8,
+          "cli_rss_mb": 690.0,
+          "effective_rss_mb": 690.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 4,
+          "top1_symbol": "get_repo_status",
+          "top1_score": 0.6412
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 15049.6,
+          "warm_db_cold_proc_ms": 182.4,
+          "warm_scan_ms": 10.2,
+          "cli_rss_mb": 684.4,
+          "effective_rss_mb": 684.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient",
+          "top1_score": 0.6454
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 14543.3,
+          "warm_db_cold_proc_ms": 205.4,
+          "warm_scan_ms": 23.4,
+          "cli_rss_mb": 689.5,
+          "effective_rss_mb": 689.5,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.6578
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 16890.0,
+          "warm_db_cold_proc_ms": 351.1,
+          "warm_scan_ms": 151.1,
+          "cli_rss_mb": 688.5,
+          "effective_rss_mb": 688.5,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Parser<'src>::parse_simple_statement",
+          "top1_score": 0.6497
+        }
+      ],
+      "commits": [
+        {
+          "repo": "ripgrep",
+          "commit": "3e85c6c148",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "b674410666",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "9c49a25894",
+          "mrr": 0.5,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "starship",
+          "commit": "b9432ccbf0",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 1
+        },
+        {
+          "repo": "httpx",
+          "commit": "b5addb64f0",
+          "mrr": 0.3333333333333333,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "b0a616d9fa",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "55ee14be5e",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "2d64371a2b",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 0
+        }
+      ]
+    },
+    {
+      "config": {
+        "id": "candle:jina-code:Q8_0:metal",
+        "engine": "candle",
+        "model": "jina-code",
+        "precision": "Q8_0",
+        "backend": "Metal"
+      },
+      "summary": {
+        "p50_cold_ms": 16280.2,
+        "mean_cold_ms": 16407.3,
+        "ruff_cold_ms": 18334.0,
+        "p50_warm_proc_ms": 392.5,
+        "mean_warm_proc_ms": 407.0,
+        "p50_pure_scan_ms": 15.2,
+        "max_cli_rss_mb": 772.9,
+        "runner_rss_mb": 0.0,
+        "peak_total_rss_mb": 772.9,
+        "ollama_size_mb": 0.0,
+        "ollama_vram_mb": 0.0,
+        "sym_mrr": 0.604,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.875,
+        "prod5_sum": 29,
+        "prod5_total": 30
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 17078.9,
+          "warm_db_cold_proc_ms": 330.4,
+          "warm_scan_ms": 8.6,
+          "cli_rss_mb": 772.6,
+          "effective_rss_mb": 772.6,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "WorkerState::build_walker",
+          "top1_score": 0.5575
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 15267.7,
+          "warm_db_cold_proc_ms": 351.0,
+          "warm_scan_ms": 14.5,
+          "cli_rss_mb": 769.8,
+          "effective_rss_mb": 769.8,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "example",
+          "top1_score": 0.5895
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 15203.0,
+          "warm_db_cold_proc_ms": 387.6,
+          "warm_scan_ms": 15.8,
+          "cli_rss_mb": 770.8,
+          "effective_rss_mb": 770.8,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 4,
+          "top1_symbol": "get_repo_status",
+          "top1_score": 0.643
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 16672.1,
+          "warm_db_cold_proc_ms": 400.8,
+          "warm_scan_ms": 11.1,
+          "cli_rss_mb": 770.7,
+          "effective_rss_mb": 770.7,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient",
+          "top1_score": 0.6449
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 15888.4,
+          "warm_db_cold_proc_ms": 397.3,
+          "warm_scan_ms": 25.2,
+          "cli_rss_mb": 772.5,
+          "effective_rss_mb": 772.5,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.6595
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 18334.0,
+          "warm_db_cold_proc_ms": 575.0,
+          "warm_scan_ms": 151.3,
+          "cli_rss_mb": 772.9,
+          "effective_rss_mb": 772.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Parser<'src>::parse_simple_statement",
+          "top1_score": 0.6483
+        }
+      ],
+      "commits": [
+        {
+          "repo": "ripgrep",
+          "commit": "3e85c6c148",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "b674410666",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "9c49a25894",
+          "mrr": 0.5,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "starship",
+          "commit": "b9432ccbf0",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 1
+        },
+        {
+          "repo": "httpx",
+          "commit": "b5addb64f0",
+          "mrr": 0.3333333333333333,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "b0a616d9fa",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "55ee14be5e",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "2d64371a2b",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 0
+        }
+      ]
+    },
+    {
+      "config": {
+        "id": "candle:jina-code:Q4_K_M:metal",
+        "engine": "candle",
+        "model": "jina-code",
+        "precision": "Q4_K_M",
+        "backend": "Metal"
+      },
+      "summary": {
+        "p50_cold_ms": 17028.8,
+        "mean_cold_ms": 17132.0,
+        "ruff_cold_ms": 19915.5,
+        "p50_warm_proc_ms": 362.7,
+        "mean_warm_proc_ms": 387.2,
+        "p50_pure_scan_ms": 15.7,
+        "max_cli_rss_mb": 773.6,
+        "runner_rss_mb": 0.0,
+        "peak_total_rss_mb": 773.6,
+        "ollama_size_mb": 0.0,
+        "ollama_vram_mb": 0.0,
+        "sym_mrr": 0.604,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.875,
+        "prod5_sum": 30,
+        "prod5_total": 30
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 17949.4,
+          "warm_db_cold_proc_ms": 364.6,
+          "warm_scan_ms": 9.5,
+          "cli_rss_mb": 764.2,
+          "effective_rss_mb": 764.2,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "WorkerState::build_walker",
+          "top1_score": 0.6133
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 15188.1,
+          "warm_db_cold_proc_ms": 360.8,
+          "warm_scan_ms": 16.1,
+          "cli_rss_mb": 768.0,
+          "effective_rss_mb": 768.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "example",
+          "top1_score": 0.5955
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 15681.2,
+          "warm_db_cold_proc_ms": 367.1,
+          "warm_scan_ms": 15.3,
+          "cli_rss_mb": 771.9,
+          "effective_rss_mb": 771.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "get_repo_status",
+          "top1_score": 0.6498
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 17719.2,
+          "warm_db_cold_proc_ms": 339.8,
+          "warm_scan_ms": 11.5,
+          "cli_rss_mb": 773.6,
+          "effective_rss_mb": 773.6,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient",
+          "top1_score": 0.6591
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 16338.4,
+          "warm_db_cold_proc_ms": 353.3,
+          "warm_scan_ms": 27.0,
+          "cli_rss_mb": 773.4,
+          "effective_rss_mb": 773.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.6591
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 19915.5,
+          "warm_db_cold_proc_ms": 537.6,
+          "warm_scan_ms": 144.9,
+          "cli_rss_mb": 764.6,
+          "effective_rss_mb": 764.6,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Ast",
+          "top1_score": 0.6495
+        }
+      ],
+      "commits": [
+        {
+          "repo": "ripgrep",
+          "commit": "3e85c6c148",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "b674410666",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "9c49a25894",
+          "mrr": 0.5,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "starship",
+          "commit": "b9432ccbf0",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 1
+        },
+        {
+          "repo": "httpx",
+          "commit": "b5addb64f0",
+          "mrr": 0.3333333333333333,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "b0a616d9fa",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "55ee14be5e",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "2d64371a2b",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 0
+        }
+      ]
+    },
+    {
+      "config": {
+        "id": "candle:jina-code:F32:metal",
+        "engine": "candle",
+        "model": "jina-code",
+        "precision": "F32",
+        "backend": "Metal"
+      },
+      "summary": {
+        "p50_cold_ms": 16964.1,
+        "mean_cold_ms": 17133.3,
+        "ruff_cold_ms": 19282.0,
+        "p50_warm_proc_ms": 265.5,
+        "mean_warm_proc_ms": 318.6,
+        "p50_pure_scan_ms": 16.1,
+        "max_cli_rss_mb": 696.7,
+        "runner_rss_mb": 0.0,
+        "peak_total_rss_mb": 696.7,
+        "ollama_size_mb": 0.0,
+        "ollama_vram_mb": 0.0,
+        "sym_mrr": 0.604,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.875,
+        "prod5_sum": 29,
+        "prod5_total": 30
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 17771.9,
+          "warm_db_cold_proc_ms": 267.7,
+          "warm_scan_ms": 10.0,
+          "cli_rss_mb": 694.9,
+          "effective_rss_mb": 694.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "WorkerState::build_walker",
+          "top1_score": 0.5555
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 16087.8,
+          "warm_db_cold_proc_ms": 253.3,
+          "warm_scan_ms": 16.3,
+          "cli_rss_mb": 692.4,
+          "effective_rss_mb": 692.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "example",
+          "top1_score": 0.5867
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 15584.9,
+          "warm_db_cold_proc_ms": 250.4,
+          "warm_scan_ms": 15.8,
+          "cli_rss_mb": 695.9,
+          "effective_rss_mb": 695.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 4,
+          "top1_symbol": "get_repo_status",
+          "top1_score": 0.6414
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 17916.9,
+          "warm_db_cold_proc_ms": 430.5,
+          "warm_scan_ms": 12.5,
+          "cli_rss_mb": 696.7,
+          "effective_rss_mb": 696.7,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient",
+          "top1_score": 0.6454
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 16156.2,
+          "warm_db_cold_proc_ms": 263.3,
+          "warm_scan_ms": 26.9,
+          "cli_rss_mb": 693.4,
+          "effective_rss_mb": 693.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.6578
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 19282.0,
+          "warm_db_cold_proc_ms": 446.2,
+          "warm_scan_ms": 154.2,
+          "cli_rss_mb": 692.7,
+          "effective_rss_mb": 692.7,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Parser<'src>::parse_simple_statement",
+          "top1_score": 0.6496
+        }
+      ],
+      "commits": [
+        {
+          "repo": "ripgrep",
+          "commit": "3e85c6c148",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "b674410666",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "9c49a25894",
+          "mrr": 0.5,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "starship",
+          "commit": "b9432ccbf0",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 1
+        },
+        {
+          "repo": "httpx",
+          "commit": "b5addb64f0",
+          "mrr": 0.3333333333333333,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "b0a616d9fa",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "55ee14be5e",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "2d64371a2b",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 0
+        }
+      ]
+    },
+    {
+      "config": {
+        "id": "candle:jina-code:F32:cpu",
+        "engine": "candle",
+        "model": "jina-code",
+        "precision": "F32",
+        "backend": "CPU (Acc/NEON)"
+      },
+      "summary": {
+        "p50_cold_ms": 25554.7,
+        "mean_cold_ms": 25975.5,
+        "ruff_cold_ms": 28795.3,
+        "p50_warm_proc_ms": 290.6,
+        "mean_warm_proc_ms": 318.6,
+        "p50_pure_scan_ms": 14.8,
+        "max_cli_rss_mb": 3057.9,
+        "runner_rss_mb": 0.0,
+        "peak_total_rss_mb": 3057.9,
+        "ollama_size_mb": 0.0,
+        "ollama_vram_mb": 0.0,
+        "sym_mrr": 0.604,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.875,
+        "prod5_sum": 29,
+        "prod5_total": 30,
+        "intent_inherited_from_metal": true
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 27063.6,
+          "warm_db_cold_proc_ms": 292.1,
+          "warm_scan_ms": 9.8,
+          "cli_rss_mb": 3057.9,
+          "effective_rss_mb": 3057.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "WorkerState::build_walker",
+          "top1_score": 0.5555
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 24379.2,
+          "warm_db_cold_proc_ms": 289.0,
+          "warm_scan_ms": 14.7,
+          "cli_rss_mb": 2625.7,
+          "effective_rss_mb": 2625.7,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "example",
+          "top1_score": 0.5867
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 24505.5,
+          "warm_db_cold_proc_ms": 282.4,
+          "warm_scan_ms": 15.0,
+          "cli_rss_mb": 2816.4,
+          "effective_rss_mb": 2816.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 4,
+          "top1_symbol": "get_repo_status",
+          "top1_score": 0.6414
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 26172.7,
+          "warm_db_cold_proc_ms": 281.9,
+          "warm_scan_ms": 13.2,
+          "cli_rss_mb": 2902.9,
+          "effective_rss_mb": 2902.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient",
+          "top1_score": 0.6454
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 24936.7,
+          "warm_db_cold_proc_ms": 303.9,
+          "warm_scan_ms": 27.1,
+          "cli_rss_mb": 2591.5,
+          "effective_rss_mb": 2591.5,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.6578
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 28795.3,
+          "warm_db_cold_proc_ms": 462.5,
+          "warm_scan_ms": 154.8,
+          "cli_rss_mb": 2870.6,
+          "effective_rss_mb": 2870.6,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Parser<'src>::parse_simple_statement",
+          "top1_score": 0.6496
+        }
+      ],
+      "commits": []
+    },
+    {
+      "config": {
+        "id": "candle:jina-code:Q8_0:cpu",
+        "engine": "candle",
+        "model": "jina-code",
+        "precision": "Q8_0",
+        "backend": "CPU (Acc/NEON)"
+      },
+      "summary": {
+        "p50_cold_ms": 37891.9,
+        "mean_cold_ms": 37497.4,
+        "ruff_cold_ms": 40374.6,
+        "p50_warm_proc_ms": 238.8,
+        "mean_warm_proc_ms": 259.4,
+        "p50_pure_scan_ms": 16.8,
+        "max_cli_rss_mb": 2738.5,
+        "runner_rss_mb": 0.0,
+        "peak_total_rss_mb": 2738.5,
+        "ollama_size_mb": 0.0,
+        "ollama_vram_mb": 0.0,
+        "sym_mrr": 0.604,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.875,
+        "prod5_sum": 28,
+        "prod5_total": 30,
+        "intent_inherited_from_metal": true
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 39585.3,
+          "warm_db_cold_proc_ms": 220.8,
+          "warm_scan_ms": 8.7,
+          "cli_rss_mb": 2738.5,
+          "effective_rss_mb": 2738.5,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "WorkerState::build_walker",
+          "top1_score": 0.5593
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 34207.6,
+          "warm_db_cold_proc_ms": 224.9,
+          "warm_scan_ms": 17.2,
+          "cli_rss_mb": 2346.0,
+          "effective_rss_mb": 2346.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "example",
+          "top1_score": 0.5879
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 34805.7,
+          "warm_db_cold_proc_ms": 254.4,
+          "warm_scan_ms": 16.4,
+          "cli_rss_mb": 2534.1,
+          "effective_rss_mb": 2534.1,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 3,
+          "top1_symbol": "get_repo_status",
+          "top1_score": 0.6407
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 39813.0,
+          "warm_db_cold_proc_ms": 241.8,
+          "warm_scan_ms": 11.1,
+          "cli_rss_mb": 2597.5,
+          "effective_rss_mb": 2597.5,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient",
+          "top1_score": 0.6431
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 36198.4,
+          "warm_db_cold_proc_ms": 235.8,
+          "warm_scan_ms": 25.8,
+          "cli_rss_mb": 2413.9,
+          "effective_rss_mb": 2413.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.659
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 40374.6,
+          "warm_db_cold_proc_ms": 378.6,
+          "warm_scan_ms": 144.2,
+          "cli_rss_mb": 2681.3,
+          "effective_rss_mb": 2681.3,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Parser<'src>::parse_simple_statement",
+          "top1_score": 0.6456
+        }
+      ],
+      "commits": []
+    },
+    {
+      "config": {
+        "id": "candle:jina-code:Q4_K_M:cpu",
+        "engine": "candle",
+        "model": "jina-code",
+        "precision": "Q4_K_M",
+        "backend": "CPU (Acc/NEON)"
+      },
+      "summary": {
+        "p50_cold_ms": 53225.4,
+        "mean_cold_ms": 53120.9,
+        "ruff_cold_ms": 57388.6,
+        "p50_warm_proc_ms": 209.1,
+        "mean_warm_proc_ms": 238.0,
+        "p50_pure_scan_ms": 14.5,
+        "max_cli_rss_mb": 2788.5,
+        "runner_rss_mb": 0.0,
+        "peak_total_rss_mb": 2788.5,
+        "ollama_size_mb": 0.0,
+        "ollama_vram_mb": 0.0,
+        "sym_mrr": 0.604,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.875,
+        "prod5_sum": 29,
+        "prod5_total": 30,
+        "intent_inherited_from_metal": true
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 55260.2,
+          "warm_db_cold_proc_ms": 212.4,
+          "warm_scan_ms": 10.5,
+          "cli_rss_mb": 2646.5,
+          "effective_rss_mb": 2646.5,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "WorkerState::build_walker",
+          "top1_score": 0.6044
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 51855.0,
+          "warm_db_cold_proc_ms": 194.9,
+          "warm_scan_ms": 14.7,
+          "cli_rss_mb": 2788.5,
+          "effective_rss_mb": 2788.5,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "example",
+          "top1_score": 0.5908
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 48591.5,
+          "warm_db_cold_proc_ms": 205.5,
+          "warm_scan_ms": 14.3,
+          "cli_rss_mb": 2291.0,
+          "effective_rss_mb": 2291.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 4,
+          "top1_symbol": "get_repo_status",
+          "top1_score": 0.646
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 54595.8,
+          "warm_db_cold_proc_ms": 210.2,
+          "warm_scan_ms": 10.3,
+          "cli_rss_mb": 2598.7,
+          "effective_rss_mb": 2598.7,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient",
+          "top1_score": 0.6649
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 51034.4,
+          "warm_db_cold_proc_ms": 207.9,
+          "warm_scan_ms": 23.1,
+          "cli_rss_mb": 2132.9,
+          "effective_rss_mb": 2132.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.6543
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 57388.6,
+          "warm_db_cold_proc_ms": 397.1,
+          "warm_scan_ms": 156.1,
+          "cli_rss_mb": 2680.2,
+          "effective_rss_mb": 2680.2,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Parser<'src>",
+          "top1_score": 0.652
+        }
+      ],
+      "commits": []
+    },
+    {
+      "config": {
+        "id": "ollama:jina-code:F16:metal",
+        "engine": "ollama",
+        "model": "jina-code",
+        "precision": "F16",
+        "backend": "Metal (Ollama)",
+        "ollama_base": "http://127.0.0.1:11434",
+        "ollama_model": "unclemusclez/jina-embeddings-v2-base-code:f16",
+        "ollama_pid": null
+      },
+      "summary": {
+        "p50_cold_ms": 4781.2,
+        "mean_cold_ms": 4944.1,
+        "ruff_cold_ms": 6406.7,
+        "p50_warm_proc_ms": 28.1,
+        "mean_warm_proc_ms": 52.8,
+        "p50_pure_scan_ms": 16.1,
+        "max_cli_rss_mb": 184.4,
+        "runner_rss_mb": 33.4,
+        "peak_total_rss_mb": 217.8,
+        "ollama_size_mb": 320.6,
+        "ollama_vram_mb": 320.6,
+        "sym_mrr": 0.604,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.875,
+        "prod5_sum": 29,
+        "prod5_total": 30
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 4763.3,
+          "warm_db_cold_proc_ms": 22.2,
+          "warm_scan_ms": 9.0,
+          "cli_rss_mb": 24.9,
+          "effective_rss_mb": 57.5,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "WorkerState::build_walker",
+          "top1_score": 0.5557
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 4207.8,
+          "warm_db_cold_proc_ms": 27.7,
+          "warm_scan_ms": 16.7,
+          "cli_rss_mb": 50.0,
+          "effective_rss_mb": 82.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "example",
+          "top1_score": 0.5868
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 4450.2,
+          "warm_db_cold_proc_ms": 28.5,
+          "warm_scan_ms": 15.5,
+          "cli_rss_mb": 34.3,
+          "effective_rss_mb": 67.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 4,
+          "top1_symbol": "get_repo_status",
+          "top1_score": 0.6414
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 4799.1,
+          "warm_db_cold_proc_ms": 23.5,
+          "warm_scan_ms": 11.0,
+          "cli_rss_mb": 23.9,
+          "effective_rss_mb": 57.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient",
+          "top1_score": 0.6454
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 5037.8,
+          "warm_db_cold_proc_ms": 39.7,
+          "warm_scan_ms": 25.9,
+          "cli_rss_mb": 49.1,
+          "effective_rss_mb": 82.3,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.6577
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 6406.7,
+          "warm_db_cold_proc_ms": 175.0,
+          "warm_scan_ms": 146.1,
+          "cli_rss_mb": 184.4,
+          "effective_rss_mb": 217.8,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Parser<'src>::parse_simple_statement",
+          "top1_score": 0.6494
+        }
+      ],
+      "commits": [
+        {
+          "repo": "ripgrep",
+          "commit": "3e85c6c148",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "b674410666",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "9c49a25894",
+          "mrr": 0.5,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "starship",
+          "commit": "b9432ccbf0",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 1
+        },
+        {
+          "repo": "httpx",
+          "commit": "b5addb64f0",
+          "mrr": 0.3333333333333333,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "b0a616d9fa",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "55ee14be5e",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "2d64371a2b",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 0
+        }
+      ]
+    },
+    {
+      "config": {
+        "id": "ollama:jina-code:Q8_0:metal",
+        "engine": "ollama",
+        "model": "jina-code",
+        "precision": "Q8_0",
+        "backend": "Metal (Ollama)",
+        "ollama_base": "http://127.0.0.1:11434",
+        "ollama_model": "unclemusclez/jina-embeddings-v2-base-code:q8",
+        "ollama_pid": null
+      },
+      "summary": {
+        "p50_cold_ms": 5027.3,
+        "mean_cold_ms": 5168.5,
+        "ruff_cold_ms": 6626.7,
+        "p50_warm_proc_ms": 28.8,
+        "mean_warm_proc_ms": 56.0,
+        "p50_pure_scan_ms": 16.4,
+        "max_cli_rss_mb": 187.6,
+        "runner_rss_mb": 33.9,
+        "peak_total_rss_mb": 221.5,
+        "ollama_size_mb": 219.3,
+        "ollama_vram_mb": 219.3,
+        "sym_mrr": 0.604,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.875,
+        "prod5_sum": 29,
+        "prod5_total": 30
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 5029.9,
+          "warm_db_cold_proc_ms": 21.0,
+          "warm_scan_ms": 10.3,
+          "cli_rss_mb": 24.2,
+          "effective_rss_mb": 57.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "WorkerState::build_walker",
+          "top1_score": 0.5575
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 4442.6,
+          "warm_db_cold_proc_ms": 29.8,
+          "warm_scan_ms": 16.7,
+          "cli_rss_mb": 45.4,
+          "effective_rss_mb": 79.1,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "example",
+          "top1_score": 0.5895
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 4617.2,
+          "warm_db_cold_proc_ms": 27.8,
+          "warm_scan_ms": 16.0,
+          "cli_rss_mb": 35.6,
+          "effective_rss_mb": 69.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 4,
+          "top1_symbol": "get_repo_status",
+          "top1_score": 0.6444
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 5024.7,
+          "warm_db_cold_proc_ms": 23.0,
+          "warm_scan_ms": 10.3,
+          "cli_rss_mb": 27.5,
+          "effective_rss_mb": 61.3,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient",
+          "top1_score": 0.6448
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 5269.9,
+          "warm_db_cold_proc_ms": 39.9,
+          "warm_scan_ms": 26.0,
+          "cli_rss_mb": 56.5,
+          "effective_rss_mb": 90.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.6594
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 6626.7,
+          "warm_db_cold_proc_ms": 194.4,
+          "warm_scan_ms": 134.2,
+          "cli_rss_mb": 187.6,
+          "effective_rss_mb": 221.5,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Parser<'src>::parse_simple_statement",
+          "top1_score": 0.6472
+        }
+      ],
+      "commits": [
+        {
+          "repo": "ripgrep",
+          "commit": "3e85c6c148",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "b674410666",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "9c49a25894",
+          "mrr": 0.5,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "starship",
+          "commit": "b9432ccbf0",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 1
+        },
+        {
+          "repo": "httpx",
+          "commit": "b5addb64f0",
+          "mrr": 0.3333333333333333,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "b0a616d9fa",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "55ee14be5e",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "2d64371a2b",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 0
+        }
+      ]
+    },
+    {
+      "config": {
+        "id": "ollama:jina-code:Q4_K_M:metal",
+        "engine": "ollama",
+        "model": "jina-code",
+        "precision": "Q4_K_M",
+        "backend": "Metal (Ollama)",
+        "ollama_base": "http://127.0.0.1:11434",
+        "ollama_model": "unclemusclez/jina-embeddings-v2-base-code:q4_k_m",
+        "ollama_pid": null
+      },
+      "summary": {
+        "p50_cold_ms": 5424.7,
+        "mean_cold_ms": 5565.8,
+        "ruff_cold_ms": 7029.7,
+        "p50_warm_proc_ms": 29.3,
+        "mean_warm_proc_ms": 57.4,
+        "p50_pure_scan_ms": 16.2,
+        "max_cli_rss_mb": 184.2,
+        "runner_rss_mb": 34.2,
+        "peak_total_rss_mb": 218.4,
+        "ollama_size_mb": 169.7,
+        "ollama_vram_mb": 169.7,
+        "sym_mrr": 0.604,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.875,
+        "prod5_sum": 30,
+        "prod5_total": 30
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 5431.0,
+          "warm_db_cold_proc_ms": 23.8,
+          "warm_scan_ms": 10.5,
+          "cli_rss_mb": 24.8,
+          "effective_rss_mb": 58.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "DirEntryInner",
+          "top1_score": 0.5846
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 4785.8,
+          "warm_db_cold_proc_ms": 29.7,
+          "warm_scan_ms": 17.6,
+          "cli_rss_mb": 49.3,
+          "effective_rss_mb": 83.5,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "SearchWorker<W>::search_path",
+          "top1_score": 0.5873
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 5030.4,
+          "warm_db_cold_proc_ms": 28.9,
+          "warm_scan_ms": 14.9,
+          "cli_rss_mb": 36.7,
+          "effective_rss_mb": 70.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "get_repo_status",
+          "top1_score": 0.6462
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 5418.4,
+          "warm_db_cold_proc_ms": 23.8,
+          "warm_scan_ms": 11.8,
+          "cli_rss_mb": 27.0,
+          "effective_rss_mb": 61.2,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient",
+          "top1_score": 0.6485
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 5699.4,
+          "warm_db_cold_proc_ms": 40.6,
+          "warm_scan_ms": 26.6,
+          "cli_rss_mb": 51.5,
+          "effective_rss_mb": 85.7,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.6439
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 7029.7,
+          "warm_db_cold_proc_ms": 197.5,
+          "warm_scan_ms": 158.5,
+          "cli_rss_mb": 184.2,
+          "effective_rss_mb": 218.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Parser<'src>",
+          "top1_score": 0.6532
+        }
+      ],
+      "commits": [
+        {
+          "repo": "ripgrep",
+          "commit": "3e85c6c148",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "b674410666",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "9c49a25894",
+          "mrr": 0.5,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "starship",
+          "commit": "b9432ccbf0",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 1
+        },
+        {
+          "repo": "httpx",
+          "commit": "b5addb64f0",
+          "mrr": 0.3333333333333333,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "b0a616d9fa",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "55ee14be5e",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "2d64371a2b",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 0
+        }
+      ]
+    },
+    {
+      "config": {
+        "id": "ollama:bge-small:F16:metal",
+        "engine": "ollama",
+        "model": "bge-small",
+        "precision": "F16",
+        "backend": "Metal (Ollama)",
+        "ollama_base": "http://127.0.0.1:11434",
+        "ollama_model": "hf.co/CompendiumLabs/bge-small-en-v1.5-gguf:F16",
+        "ollama_pid": null
+      },
+      "summary": {
+        "p50_cold_ms": 2357.9,
+        "mean_cold_ms": 2572.0,
+        "ruff_cold_ms": 3669.0,
+        "p50_warm_proc_ms": 26.3,
+        "mean_warm_proc_ms": 54.1,
+        "p50_pure_scan_ms": 16.4,
+        "max_cli_rss_mb": 194.7,
+        "runner_rss_mb": 34.5,
+        "peak_total_rss_mb": 229.2,
+        "ollama_size_mb": 48.2,
+        "ollama_vram_mb": 48.2,
+        "sym_mrr": 0.567,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.75,
+        "prod5_sum": 30,
+        "prod5_total": 30
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 2426.8,
+          "warm_db_cold_proc_ms": 18.4,
+          "warm_scan_ms": 10.1,
+          "cli_rss_mb": 22.0,
+          "effective_rss_mb": 56.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "WorkerState::build_walker",
+          "top1_score": 0.7502
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 2203.1,
+          "warm_db_cold_proc_ms": 26.6,
+          "warm_scan_ms": 16.7,
+          "cli_rss_mb": 47.8,
+          "effective_rss_mb": 82.2,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "RegexSetStrategy::find_matches",
+          "top1_score": 0.7275
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 2255.9,
+          "warm_db_cold_proc_ms": 26.0,
+          "warm_scan_ms": 16.0,
+          "cli_rss_mb": 33.8,
+          "effective_rss_mb": 68.2,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "module",
+          "top1_score": 0.7573
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 2289.0,
+          "warm_db_cold_proc_ms": 21.6,
+          "warm_scan_ms": 11.8,
+          "cli_rss_mb": 23.7,
+          "effective_rss_mb": 58.1,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient.request",
+          "top1_score": 0.7941
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 2588.0,
+          "warm_db_cold_proc_ms": 36.9,
+          "warm_scan_ms": 26.9,
+          "cli_rss_mb": 50.2,
+          "effective_rss_mb": 84.6,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "_FrontendRouteGroup.handle",
+          "top1_score": 0.7182
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 3669.0,
+          "warm_db_cold_proc_ms": 194.8,
+          "warm_scan_ms": 157.6,
+          "cli_rss_mb": 194.7,
+          "effective_rss_mb": 229.2,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "InferContext<'db, 'ast>::report_lint",
+          "top1_score": 0.7747
+        }
+      ],
+      "commits": [
+        {
+          "repo": "ripgrep",
+          "commit": "3e85c6c148",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "b674410666",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "9c49a25894",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "starship",
+          "commit": "b9432ccbf0",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 0
+        },
+        {
+          "repo": "httpx",
+          "commit": "b5addb64f0",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "b0a616d9fa",
+          "mrr": 0.3333333333333333,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "55ee14be5e",
+          "mrr": 0.2,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "2d64371a2b",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 0
+        }
+      ]
+    },
+    {
+      "config": {
+        "id": "ollama:bge-small:Q8_0:metal",
+        "engine": "ollama",
+        "model": "bge-small",
+        "precision": "Q8_0",
+        "backend": "Metal (Ollama)",
+        "ollama_base": "http://127.0.0.1:11434",
+        "ollama_model": "hf.co/CompendiumLabs/bge-small-en-v1.5-gguf:Q8_0",
+        "ollama_pid": null
+      },
+      "summary": {
+        "p50_cold_ms": 2318.9,
+        "mean_cold_ms": 2529.9,
+        "ruff_cold_ms": 3568.7,
+        "p50_warm_proc_ms": 25.3,
+        "mean_warm_proc_ms": 53.7,
+        "p50_pure_scan_ms": 15.8,
+        "max_cli_rss_mb": 185.3,
+        "runner_rss_mb": 34.5,
+        "peak_total_rss_mb": 219.8,
+        "ollama_size_mb": 29.2,
+        "ollama_vram_mb": 29.2,
+        "sym_mrr": 0.567,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.75,
+        "prod5_sum": 30,
+        "prod5_total": 30
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 2308.4,
+          "warm_db_cold_proc_ms": 19.2,
+          "warm_scan_ms": 9.6,
+          "cli_rss_mb": 21.2,
+          "effective_rss_mb": 55.7,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "WorkerState::build_walker",
+          "top1_score": 0.7467
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 2216.3,
+          "warm_db_cold_proc_ms": 26.7,
+          "warm_scan_ms": 17.0,
+          "cli_rss_mb": 47.8,
+          "effective_rss_mb": 82.3,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "RegexSetStrategy::find_matches",
+          "top1_score": 0.7266
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 2242.0,
+          "warm_db_cold_proc_ms": 23.9,
+          "warm_scan_ms": 14.5,
+          "cli_rss_mb": 33.8,
+          "effective_rss_mb": 68.3,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "module",
+          "top1_score": 0.7574
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 2329.5,
+          "warm_db_cold_proc_ms": 21.5,
+          "warm_scan_ms": 12.0,
+          "cli_rss_mb": 22.5,
+          "effective_rss_mb": 57.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient.request",
+          "top1_score": 0.7963
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 2514.5,
+          "warm_db_cold_proc_ms": 35.1,
+          "warm_scan_ms": 24.2,
+          "cli_rss_mb": 49.0,
+          "effective_rss_mb": 83.5,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "_FrontendRouteGroup.handle",
+          "top1_score": 0.7193
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 3568.7,
+          "warm_db_cold_proc_ms": 195.7,
+          "warm_scan_ms": 142.3,
+          "cli_rss_mb": 185.3,
+          "effective_rss_mb": 219.8,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "InferContext<'db, 'ast>::report_lint",
+          "top1_score": 0.7751
+        }
+      ],
+      "commits": [
+        {
+          "repo": "ripgrep",
+          "commit": "3e85c6c148",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "b674410666",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "9c49a25894",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "starship",
+          "commit": "b9432ccbf0",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 0
+        },
+        {
+          "repo": "httpx",
+          "commit": "b5addb64f0",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "b0a616d9fa",
+          "mrr": 0.3333333333333333,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "55ee14be5e",
+          "mrr": 0.2,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "2d64371a2b",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 0
+        }
+      ]
+    },
+    {
+      "config": {
+        "id": "ollama:bge-small:Q4_K_M:metal",
+        "engine": "ollama",
+        "model": "bge-small",
+        "precision": "Q4_K_M",
+        "backend": "Metal (Ollama)",
+        "ollama_base": "http://127.0.0.1:11434",
+        "ollama_model": "hf.co/CompendiumLabs/bge-small-en-v1.5-gguf:Q4_K_M",
+        "ollama_pid": null
+      },
+      "summary": {
+        "p50_cold_ms": 2510.4,
+        "mean_cold_ms": 2674.9,
+        "ruff_cold_ms": 3678.4,
+        "p50_warm_proc_ms": 26.0,
+        "mean_warm_proc_ms": 52.7,
+        "p50_pure_scan_ms": 16.4,
+        "max_cli_rss_mb": 186.1,
+        "runner_rss_mb": 34.7,
+        "peak_total_rss_mb": 220.8,
+        "ollama_size_mb": 22.0,
+        "ollama_vram_mb": 22.0,
+        "sym_mrr": 0.604,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.75,
+        "prod5_sum": 30,
+        "prod5_total": 30
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 2546.5,
+          "warm_db_cold_proc_ms": 17.4,
+          "warm_scan_ms": 8.6,
+          "cli_rss_mb": 21.6,
+          "effective_rss_mb": 56.3,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "WorkerState::build_walker",
+          "top1_score": 0.7511
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 2313.9,
+          "warm_db_cold_proc_ms": 26.2,
+          "warm_scan_ms": 16.5,
+          "cli_rss_mb": 47.9,
+          "effective_rss_mb": 82.6,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "RegexSetStrategy::find_matches",
+          "top1_score": 0.7237
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 2356.0,
+          "warm_db_cold_proc_ms": 25.8,
+          "warm_scan_ms": 16.3,
+          "cli_rss_mb": 33.6,
+          "effective_rss_mb": 68.3,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "module",
+          "top1_score": 0.7665
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 2474.4,
+          "warm_db_cold_proc_ms": 22.3,
+          "warm_scan_ms": 12.4,
+          "cli_rss_mb": 23.3,
+          "effective_rss_mb": 58.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient.request",
+          "top1_score": 0.7964
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 2680.5,
+          "warm_db_cold_proc_ms": 35.0,
+          "warm_scan_ms": 24.2,
+          "cli_rss_mb": 51.3,
+          "effective_rss_mb": 86.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.7203
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 3678.4,
+          "warm_db_cold_proc_ms": 189.4,
+          "warm_scan_ms": 133.2,
+          "cli_rss_mb": 186.1,
+          "effective_rss_mb": 220.8,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "InferContext<'db, 'ast>::report_lint",
+          "top1_score": 0.7762
+        }
+      ],
+      "commits": [
+        {
+          "repo": "ripgrep",
+          "commit": "3e85c6c148",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "b674410666",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "ripgrep",
+          "commit": "9c49a25894",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "starship",
+          "commit": "b9432ccbf0",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 0
+        },
+        {
+          "repo": "httpx",
+          "commit": "b5addb64f0",
+          "mrr": 1.0,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "b0a616d9fa",
+          "mrr": 0.3333333333333333,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "55ee14be5e",
+          "mrr": 0.5,
+          "sr5": 1,
+          "fr5": 1
+        },
+        {
+          "repo": "fastapi",
+          "commit": "2d64371a2b",
+          "mrr": 0.0,
+          "sr5": 0,
+          "fr5": 0
+        }
+      ]
+    },
+    {
+      "config": {
+        "id": "ollama:jina-code:F16:cpu",
+        "engine": "ollama",
+        "model": "jina-code",
+        "precision": "F16",
+        "backend": "CPU (Ollama NUM_GPU=0)",
+        "ollama_base": "http://127.0.0.1:11435",
+        "ollama_model": "unclemusclez/jina-embeddings-v2-base-code:f16",
+        "ollama_pid": 84568
+      },
+      "summary": {
+        "p50_cold_ms": 4734.6,
+        "mean_cold_ms": 4908.2,
+        "ruff_cold_ms": 6291.4,
+        "p50_warm_proc_ms": 27.8,
+        "mean_warm_proc_ms": 52.5,
+        "p50_pure_scan_ms": 15.4,
+        "max_cli_rss_mb": 185.7,
+        "runner_rss_mb": 477.1,
+        "peak_total_rss_mb": 662.8,
+        "ollama_size_mb": 320.6,
+        "ollama_vram_mb": 320.6,
+        "sym_mrr": 0.604,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.875,
+        "prod5_sum": 29,
+        "prod5_total": 30,
+        "intent_inherited_from_metal": true
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 4686.3,
+          "warm_db_cold_proc_ms": 22.5,
+          "warm_scan_ms": 10.3,
+          "cli_rss_mb": 22.6,
+          "effective_rss_mb": 498.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "WorkerState::build_walker",
+          "top1_score": 0.5557
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 4211.6,
+          "warm_db_cold_proc_ms": 26.8,
+          "warm_scan_ms": 15.0,
+          "cli_rss_mb": 54.9,
+          "effective_rss_mb": 531.2,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "example",
+          "top1_score": 0.5868
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 4431.0,
+          "warm_db_cold_proc_ms": 28.8,
+          "warm_scan_ms": 15.9,
+          "cli_rss_mb": 39.0,
+          "effective_rss_mb": 515.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 4,
+          "top1_symbol": "get_repo_status",
+          "top1_score": 0.6414
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 4783.0,
+          "warm_db_cold_proc_ms": 23.4,
+          "warm_scan_ms": 10.7,
+          "cli_rss_mb": 26.5,
+          "effective_rss_mb": 503.3,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient",
+          "top1_score": 0.6454
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 5045.7,
+          "warm_db_cold_proc_ms": 40.4,
+          "warm_scan_ms": 26.3,
+          "cli_rss_mb": 54.5,
+          "effective_rss_mb": 531.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.6577
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 6291.4,
+          "warm_db_cold_proc_ms": 173.2,
+          "warm_scan_ms": 154.5,
+          "cli_rss_mb": 185.7,
+          "effective_rss_mb": 662.8,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Parser<'src>::parse_simple_statement",
+          "top1_score": 0.6494
+        }
+      ],
+      "commits": []
+    },
+    {
+      "config": {
+        "id": "ollama:jina-code:Q8_0:cpu",
+        "engine": "ollama",
+        "model": "jina-code",
+        "precision": "Q8_0",
+        "backend": "CPU (Ollama NUM_GPU=0)",
+        "ollama_base": "http://127.0.0.1:11435",
+        "ollama_model": "unclemusclez/jina-embeddings-v2-base-code:q8",
+        "ollama_pid": 84568
+      },
+      "summary": {
+        "p50_cold_ms": 4932.8,
+        "mean_cold_ms": 5120.4,
+        "ruff_cold_ms": 6517.6,
+        "p50_warm_proc_ms": 28.3,
+        "mean_warm_proc_ms": 54.6,
+        "p50_pure_scan_ms": 15.3,
+        "max_cli_rss_mb": 185.4,
+        "runner_rss_mb": 333.6,
+        "peak_total_rss_mb": 519.0,
+        "ollama_size_mb": 219.3,
+        "ollama_vram_mb": 219.3,
+        "sym_mrr": 0.604,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.875,
+        "prod5_sum": 29,
+        "prod5_total": 30,
+        "intent_inherited_from_metal": true
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 4920.6,
+          "warm_db_cold_proc_ms": 21.6,
+          "warm_scan_ms": 9.6,
+          "cli_rss_mb": 25.8,
+          "effective_rss_mb": 358.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "WorkerState::build_walker",
+          "top1_score": 0.5575
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 4415.5,
+          "warm_db_cold_proc_ms": 29.9,
+          "warm_scan_ms": 16.4,
+          "cli_rss_mb": 45.5,
+          "effective_rss_mb": 378.6,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "example",
+          "top1_score": 0.5895
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 4637.5,
+          "warm_db_cold_proc_ms": 26.7,
+          "warm_scan_ms": 14.2,
+          "cli_rss_mb": 35.3,
+          "effective_rss_mb": 368.5,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 4,
+          "top1_symbol": "get_repo_status",
+          "top1_score": 0.6444
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 4945.0,
+          "warm_db_cold_proc_ms": 24.6,
+          "warm_scan_ms": 12.0,
+          "cli_rss_mb": 25.8,
+          "effective_rss_mb": 359.3,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient",
+          "top1_score": 0.6448
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 5286.2,
+          "warm_db_cold_proc_ms": 39.8,
+          "warm_scan_ms": 26.1,
+          "cli_rss_mb": 55.5,
+          "effective_rss_mb": 389.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.6594
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 6517.6,
+          "warm_db_cold_proc_ms": 185.2,
+          "warm_scan_ms": 156.6,
+          "cli_rss_mb": 185.4,
+          "effective_rss_mb": 519.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Parser<'src>::parse_simple_statement",
+          "top1_score": 0.6472
+        }
+      ],
+      "commits": []
+    },
+    {
+      "config": {
+        "id": "ollama:jina-code:Q4_K_M:cpu",
+        "engine": "ollama",
+        "model": "jina-code",
+        "precision": "Q4_K_M",
+        "backend": "CPU (Ollama NUM_GPU=0)",
+        "ollama_base": "http://127.0.0.1:11435",
+        "ollama_model": "unclemusclez/jina-embeddings-v2-base-code:q4_k_m",
+        "ollama_pid": 84568
+      },
+      "summary": {
+        "p50_cold_ms": 5377.2,
+        "mean_cold_ms": 5532.2,
+        "ruff_cold_ms": 7041.8,
+        "p50_warm_proc_ms": 28.5,
+        "mean_warm_proc_ms": 54.8,
+        "p50_pure_scan_ms": 15.2,
+        "max_cli_rss_mb": 193.1,
+        "runner_rss_mb": 271.9,
+        "peak_total_rss_mb": 465.0,
+        "ollama_size_mb": 169.7,
+        "ollama_vram_mb": 169.7,
+        "sym_mrr": 0.604,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.875,
+        "prod5_sum": 30,
+        "prod5_total": 30,
+        "intent_inherited_from_metal": true
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 5330.5,
+          "warm_db_cold_proc_ms": 23.2,
+          "warm_scan_ms": 9.9,
+          "cli_rss_mb": 22.7,
+          "effective_rss_mb": 293.1,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "DirEntryInner",
+          "top1_score": 0.5846
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 4739.8,
+          "warm_db_cold_proc_ms": 31.5,
+          "warm_scan_ms": 16.5,
+          "cli_rss_mb": 46.5,
+          "effective_rss_mb": 317.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "SearchWorker<W>::search_path",
+          "top1_score": 0.5873
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 4964.2,
+          "warm_db_cold_proc_ms": 25.5,
+          "warm_scan_ms": 14.0,
+          "cli_rss_mb": 37.8,
+          "effective_rss_mb": 309.5,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "get_repo_status",
+          "top1_score": 0.6462
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 5424.0,
+          "warm_db_cold_proc_ms": 23.2,
+          "warm_scan_ms": 10.5,
+          "cli_rss_mb": 24.8,
+          "effective_rss_mb": 296.6,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient",
+          "top1_score": 0.6485
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 5693.0,
+          "warm_db_cold_proc_ms": 38.1,
+          "warm_scan_ms": 23.4,
+          "cli_rss_mb": 51.4,
+          "effective_rss_mb": 323.2,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.6439
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 7041.8,
+          "warm_db_cold_proc_ms": 187.1,
+          "warm_scan_ms": 137.5,
+          "cli_rss_mb": 193.1,
+          "effective_rss_mb": 465.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "Parser<'src>",
+          "top1_score": 0.6532
+        }
+      ],
+      "commits": []
+    },
+    {
+      "config": {
+        "id": "ollama:bge-small:F16:cpu",
+        "engine": "ollama",
+        "model": "bge-small",
+        "precision": "F16",
+        "backend": "CPU (Ollama NUM_GPU=0)",
+        "ollama_base": "http://127.0.0.1:11435",
+        "ollama_model": "hf.co/CompendiumLabs/bge-small-en-v1.5-gguf:F16",
+        "ollama_pid": 84568
+      },
+      "summary": {
+        "p50_cold_ms": 2275.9,
+        "mean_cold_ms": 2468.7,
+        "ruff_cold_ms": 3519.1,
+        "p50_warm_proc_ms": 24.6,
+        "mean_warm_proc_ms": 53.6,
+        "p50_pure_scan_ms": 15.8,
+        "max_cli_rss_mb": 187.7,
+        "runner_rss_mb": 220.2,
+        "peak_total_rss_mb": 407.9,
+        "ollama_size_mb": 48.2,
+        "ollama_vram_mb": 48.2,
+        "sym_mrr": 0.567,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.75,
+        "prod5_sum": 30,
+        "prod5_total": 30,
+        "intent_inherited_from_metal": true
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 2294.2,
+          "warm_db_cold_proc_ms": 18.0,
+          "warm_scan_ms": 10.3,
+          "cli_rss_mb": 21.0,
+          "effective_rss_mb": 241.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "WorkerState::build_walker",
+          "top1_score": 0.7502
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 2111.6,
+          "warm_db_cold_proc_ms": 26.4,
+          "warm_scan_ms": 17.2,
+          "cli_rss_mb": 48.0,
+          "effective_rss_mb": 268.0,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "RegexSetStrategy::find_matches",
+          "top1_score": 0.7275
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 2186.8,
+          "warm_db_cold_proc_ms": 22.9,
+          "warm_scan_ms": 14.3,
+          "cli_rss_mb": 33.1,
+          "effective_rss_mb": 253.2,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "module",
+          "top1_score": 0.7573
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 2257.7,
+          "warm_db_cold_proc_ms": 21.1,
+          "warm_scan_ms": 12.5,
+          "cli_rss_mb": 24.6,
+          "effective_rss_mb": 244.7,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient.request",
+          "top1_score": 0.7941
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 2442.6,
+          "warm_db_cold_proc_ms": 36.3,
+          "warm_scan_ms": 26.8,
+          "cli_rss_mb": 49.7,
+          "effective_rss_mb": 269.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "_FrontendRouteGroup.handle",
+          "top1_score": 0.7182
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 3519.1,
+          "warm_db_cold_proc_ms": 197.2,
+          "warm_scan_ms": 146.4,
+          "cli_rss_mb": 187.7,
+          "effective_rss_mb": 407.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "InferContext<'db, 'ast>::report_lint",
+          "top1_score": 0.7747
+        }
+      ],
+      "commits": []
+    },
+    {
+      "config": {
+        "id": "ollama:bge-small:Q8_0:cpu",
+        "engine": "ollama",
+        "model": "bge-small",
+        "precision": "Q8_0",
+        "backend": "CPU (Ollama NUM_GPU=0)",
+        "ollama_base": "http://127.0.0.1:11435",
+        "ollama_model": "hf.co/CompendiumLabs/bge-small-en-v1.5-gguf:Q8_0",
+        "ollama_pid": 84568
+      },
+      "summary": {
+        "p50_cold_ms": 2279.8,
+        "mean_cold_ms": 2530.0,
+        "ruff_cold_ms": 3629.5,
+        "p50_warm_proc_ms": 24.3,
+        "mean_warm_proc_ms": 50.4,
+        "p50_pure_scan_ms": 15.6,
+        "max_cli_rss_mb": 189.9,
+        "runner_rss_mb": 190.3,
+        "peak_total_rss_mb": 335.9,
+        "ollama_size_mb": 29.2,
+        "ollama_vram_mb": 29.2,
+        "sym_mrr": 0.567,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.75,
+        "prod5_sum": 30,
+        "prod5_total": 30,
+        "intent_inherited_from_metal": true
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 2290.6,
+          "warm_db_cold_proc_ms": 18.5,
+          "warm_scan_ms": 10.6,
+          "cli_rss_mb": 21.3,
+          "effective_rss_mb": 211.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "WorkerState::build_walker",
+          "top1_score": 0.7467
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 2250.0,
+          "warm_db_cold_proc_ms": 24.1,
+          "warm_scan_ms": 15.0,
+          "cli_rss_mb": 48.5,
+          "effective_rss_mb": 238.7,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "RegexSetStrategy::find_matches",
+          "top1_score": 0.7266
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 2185.9,
+          "warm_db_cold_proc_ms": 24.5,
+          "warm_scan_ms": 16.1,
+          "cli_rss_mb": 35.4,
+          "effective_rss_mb": 225.6,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "module",
+          "top1_score": 0.7574
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 2269.0,
+          "warm_db_cold_proc_ms": 22.2,
+          "warm_scan_ms": 13.0,
+          "cli_rss_mb": 26.5,
+          "effective_rss_mb": 216.8,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient.request",
+          "top1_score": 0.7963
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 2554.8,
+          "warm_db_cold_proc_ms": 35.3,
+          "warm_scan_ms": 25.3,
+          "cli_rss_mb": 53.6,
+          "effective_rss_mb": 237.7,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "_FrontendRouteGroup.handle",
+          "top1_score": 0.7193
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 3629.5,
+          "warm_db_cold_proc_ms": 177.6,
+          "warm_scan_ms": 154.6,
+          "cli_rss_mb": 189.9,
+          "effective_rss_mb": 335.9,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "InferContext<'db, 'ast>::report_lint",
+          "top1_score": 0.7751
+        }
+      ],
+      "commits": []
+    },
+    {
+      "config": {
+        "id": "ollama:bge-small:Q4_K_M:cpu",
+        "engine": "ollama",
+        "model": "bge-small",
+        "precision": "Q4_K_M",
+        "backend": "CPU (Ollama NUM_GPU=0)",
+        "ollama_base": "http://127.0.0.1:11435",
+        "ollama_model": "hf.co/CompendiumLabs/bge-small-en-v1.5-gguf:Q4_K_M",
+        "ollama_pid": 84568
+      },
+      "summary": {
+        "p50_cold_ms": 2430.4,
+        "mean_cold_ms": 2622.6,
+        "ruff_cold_ms": 3667.7,
+        "p50_warm_proc_ms": 25.5,
+        "mean_warm_proc_ms": 53.7,
+        "p50_pure_scan_ms": 16.2,
+        "max_cli_rss_mb": 192.7,
+        "runner_rss_mb": 176.8,
+        "peak_total_rss_mb": 369.5,
+        "ollama_size_mb": 22.0,
+        "ollama_vram_mb": 22.0,
+        "sym_mrr": 0.604,
+        "sym_recall5": 0.75,
+        "file_recall5": 0.75,
+        "prod5_sum": 30,
+        "prod5_total": 30,
+        "intent_inherited_from_metal": true
+      },
+      "repos": [
+        {
+          "repo": "fd",
+          "total_symbols": 493,
+          "cold_ms": 2442.1,
+          "warm_db_cold_proc_ms": 17.9,
+          "warm_scan_ms": 10.2,
+          "cli_rss_mb": 23.4,
+          "effective_rss_mb": 199.8,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "exact_neural",
+          "prod_top5": 5,
+          "top1_symbol": "WorkerState::build_walker",
+          "top1_score": 0.7511
+        },
+        {
+          "repo": "ripgrep",
+          "total_symbols": 3821,
+          "cold_ms": 2264.3,
+          "warm_db_cold_proc_ms": 25.7,
+          "warm_scan_ms": 16.7,
+          "cli_rss_mb": 48.2,
+          "effective_rss_mb": 224.7,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "RegexSetStrategy::find_matches",
+          "top1_score": 0.7237
+        },
+        {
+          "repo": "starship",
+          "total_symbols": 2782,
+          "cold_ms": 2308.3,
+          "warm_db_cold_proc_ms": 25.3,
+          "warm_scan_ms": 15.8,
+          "cli_rss_mb": 33.7,
+          "effective_rss_mb": 210.4,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "module",
+          "top1_score": 0.7665
+        },
+        {
+          "repo": "httpx",
+          "total_symbols": 1151,
+          "cold_ms": 2418.7,
+          "warm_db_cold_proc_ms": 20.2,
+          "warm_scan_ms": 12.6,
+          "cli_rss_mb": 26.5,
+          "effective_rss_mb": 203.2,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "AsyncClient.request",
+          "top1_score": 0.7964
+        },
+        {
+          "repo": "fastapi",
+          "total_symbols": 5997,
+          "cold_ms": 2634.2,
+          "warm_db_cold_proc_ms": 38.2,
+          "warm_scan_ms": 26.9,
+          "cli_rss_mb": 53.9,
+          "effective_rss_mb": 230.7,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "APIRoute.get_route_handler",
+          "top1_score": 0.7203
+        },
+        {
+          "repo": "ruff",
+          "total_symbols": 52549,
+          "cold_ms": 3667.7,
+          "warm_db_cold_proc_ms": 195.1,
+          "warm_scan_ms": 139.2,
+          "cli_rss_mb": 192.7,
+          "effective_rss_mb": 369.5,
+          "cold_mode": "two_stage_neural",
+          "warm_mode": "two_stage_neural",
+          "prod_top5": 5,
+          "top1_symbol": "InferContext<'db, 'ast>::report_lint",
+          "top1_score": 0.7762
+        }
+      ],
+      "commits": []
+    }
+  ],
+  "drift_fidelity": {
+    "candle:bge-small:F16:metal": {
+      "mean_abs_err": 0.0,
+      "max_abs_err": 0.0,
+      "spearman": 1.0,
+      "i8_mean_abs_err": 0.0,
+      "i8_max_abs_err": 0.0,
+      "i8_quant_noise_mean": 0.001139,
+      "ref_label": "F16 (Metal)",
+      "vs_f32_mean_err": 0.000134,
+      "vs_f32_max_err": 0.000697
+    },
+    "candle:bge-small:Q8_0:metal": {
+      "mean_abs_err": 0.000866,
+      "max_abs_err": 0.003077,
+      "spearman": 0.999831,
+      "i8_mean_abs_err": 0.001572,
+      "i8_max_abs_err": 0.006779,
+      "i8_quant_noise_mean": 0.001099,
+      "ref_label": "F16 (Metal)",
+      "vs_f32_mean_err": 0.000855,
+      "vs_f32_max_err": 0.002967
+    },
+    "candle:bge-small:Q4_K_M:metal": {
+      "mean_abs_err": 0.027416,
+      "max_abs_err": 0.066365,
+      "spearman": 0.980976,
+      "i8_mean_abs_err": 0.027452,
+      "i8_max_abs_err": 0.066372,
+      "i8_quant_noise_mean": 0.001158,
+      "ref_label": "F16 (Metal)",
+      "vs_f32_mean_err": 0.027459,
+      "vs_f32_max_err": 0.066377
+    },
+    "candle:bge-small:F32:metal": {
+      "mean_abs_err": 0.000134,
+      "max_abs_err": 0.000697,
+      "spearman": 0.999986,
+      "i8_mean_abs_err": 0.000707,
+      "i8_max_abs_err": 0.002723,
+      "i8_quant_noise_mean": 0.001187,
+      "ref_label": "F16 (Metal)",
+      "vs_f32_mean_err": 0.0,
+      "vs_f32_max_err": 0.0
+    },
+    "candle:bge-small:F32:cpu": {
+      "mean_abs_err": 0.000134,
+      "max_abs_err": 0.000697,
+      "spearman": 0.999986,
+      "i8_mean_abs_err": 0.000707,
+      "i8_max_abs_err": 0.002722,
+      "i8_quant_noise_mean": 0.001187,
+      "ref_label": "F16 (Metal)",
+      "vs_f32_mean_err": 0.0,
+      "vs_f32_max_err": 0.0
+    },
+    "candle:bge-small:Q8_0:cpu": {
+      "mean_abs_err": 0.001396,
+      "max_abs_err": 0.005582,
+      "spearman": 0.999528,
+      "i8_mean_abs_err": 0.002155,
+      "i8_max_abs_err": 0.007756,
+      "i8_quant_noise_mean": 0.001166,
+      "ref_label": "F16 (Metal)",
+      "vs_f32_mean_err": 0.001378,
+      "vs_f32_max_err": 0.005472
+    },
+    "candle:bge-small:Q4_K_M:cpu": {
+      "mean_abs_err": 0.027294,
+      "max_abs_err": 0.064812,
+      "spearman": 0.981976,
+      "i8_mean_abs_err": 0.027348,
+      "i8_max_abs_err": 0.066252,
+      "i8_quant_noise_mean": 0.0012,
+      "ref_label": "F16 (Metal)",
+      "vs_f32_mean_err": 0.027339,
+      "vs_f32_max_err": 0.064871
+    },
+    "candle:jina-code:F16:metal": {
+      "mean_abs_err": 0.0,
+      "max_abs_err": 0.0,
+      "spearman": 1.0,
+      "i8_mean_abs_err": 0.0,
+      "i8_max_abs_err": 0.0,
+      "i8_quant_noise_mean": 0.000517,
+      "ref_label": "F16 (Metal)",
+      "vs_f32_mean_err": 0.000169,
+      "vs_f32_max_err": 0.000724
+    },
+    "candle:jina-code:Q8_0:metal": {
+      "mean_abs_err": 0.00163,
+      "max_abs_err": 0.006718,
+      "spearman": 0.999877,
+      "i8_mean_abs_err": 0.001767,
+      "i8_max_abs_err": 0.007272,
+      "i8_quant_noise_mean": 0.000504,
+      "ref_label": "F16 (Metal)",
+      "vs_f32_mean_err": 0.001624,
+      "vs_f32_max_err": 0.006472
+    },
+    "candle:jina-code:Q4_K_M:metal": {
+      "mean_abs_err": 0.048211,
+      "max_abs_err": 0.150638,
+      "spearman": 0.982309,
+      "i8_mean_abs_err": 0.048175,
+      "i8_max_abs_err": 0.149645,
+      "i8_quant_noise_mean": 0.00049,
+      "ref_label": "F16 (Metal)",
+      "vs_f32_mean_err": 0.048318,
+      "vs_f32_max_err": 0.150559
+    },
+    "candle:jina-code:F32:metal": {
+      "mean_abs_err": 0.000169,
+      "max_abs_err": 0.000724,
+      "spearman": 0.999995,
+      "i8_mean_abs_err": 0.000392,
+      "i8_max_abs_err": 0.001634,
+      "i8_quant_noise_mean": 0.000502,
+      "ref_label": "F16 (Metal)",
+      "vs_f32_mean_err": 0.0,
+      "vs_f32_max_err": 0.0
+    },
+    "candle:jina-code:F32:cpu": {
+      "mean_abs_err": 0.000169,
+      "max_abs_err": 0.000723,
+      "spearman": 0.999995,
+      "i8_mean_abs_err": 0.00039,
+      "i8_max_abs_err": 0.001634,
+      "i8_quant_noise_mean": 0.000503,
+      "ref_label": "F16 (Metal)",
+      "vs_f32_mean_err": 0.0,
+      "vs_f32_max_err": 1e-06
+    },
+    "candle:jina-code:Q8_0:cpu": {
+      "mean_abs_err": 0.002337,
+      "max_abs_err": 0.011592,
+      "spearman": 0.999786,
+      "i8_mean_abs_err": 0.00244,
+      "i8_max_abs_err": 0.010852,
+      "i8_quant_noise_mean": 0.000536,
+      "ref_label": "F16 (Metal)",
+      "vs_f32_mean_err": 0.002341,
+      "vs_f32_max_err": 0.011567
+    },
+    "candle:jina-code:Q4_K_M:cpu": {
+      "mean_abs_err": 0.048029,
+      "max_abs_err": 0.157747,
+      "spearman": 0.981461,
+      "i8_mean_abs_err": 0.048016,
+      "i8_max_abs_err": 0.156992,
+      "i8_quant_noise_mean": 0.000521,
+      "ref_label": "F16 (Metal)",
+      "vs_f32_mean_err": 0.048137,
+      "vs_f32_max_err": 0.157667
+    },
+    "ollama:jina-code:F16:metal": {
+      "mean_abs_err": 0.0,
+      "max_abs_err": 0.0,
+      "spearman": 1.0,
+      "i8_mean_abs_err": 0.0,
+      "i8_max_abs_err": 0.0,
+      "i8_quant_noise_mean": 0.000517,
+      "ref_label": "F16 (Metal)"
+    },
+    "ollama:jina-code:Q8_0:metal": {
+      "mean_abs_err": 0.001679,
+      "max_abs_err": 0.006943,
+      "spearman": 0.999877,
+      "i8_mean_abs_err": 0.001794,
+      "i8_max_abs_err": 0.006951,
+      "i8_quant_noise_mean": 0.000499,
+      "ref_label": "F16 (Metal)"
+    },
+    "ollama:jina-code:Q4_K_M:metal": {
+      "mean_abs_err": 0.025823,
+      "max_abs_err": 0.090767,
+      "spearman": 0.99254,
+      "i8_mean_abs_err": 0.025931,
+      "i8_max_abs_err": 0.091216,
+      "i8_quant_noise_mean": 0.000513,
+      "ref_label": "F16 (Metal)"
+    },
+    "ollama:bge-small:F16:metal": {
+      "mean_abs_err": 0.0,
+      "max_abs_err": 0.0,
+      "spearman": 1.0,
+      "i8_mean_abs_err": 0.0,
+      "i8_max_abs_err": 0.0,
+      "i8_quant_noise_mean": 0.001222,
+      "ref_label": "F16 (Metal)"
+    },
+    "ollama:bge-small:Q8_0:metal": {
+      "mean_abs_err": 0.000901,
+      "max_abs_err": 0.003387,
+      "spearman": 0.999838,
+      "i8_mean_abs_err": 0.001624,
+      "i8_max_abs_err": 0.006659,
+      "i8_quant_noise_mean": 0.001133,
+      "ref_label": "F16 (Metal)"
+    },
+    "ollama:bge-small:Q4_K_M:metal": {
+      "mean_abs_err": 0.00526,
+      "max_abs_err": 0.02217,
+      "spearman": 0.995074,
+      "i8_mean_abs_err": 0.005336,
+      "i8_max_abs_err": 0.019263,
+      "i8_quant_noise_mean": 0.001087,
+      "ref_label": "F16 (Metal)"
+    },
+    "ollama:jina-code:F16:cpu": {
+      "mean_abs_err": 0.0,
+      "max_abs_err": 0.0,
+      "spearman": 1.0,
+      "i8_mean_abs_err": 0.0,
+      "i8_max_abs_err": 0.0,
+      "i8_quant_noise_mean": 0.000517,
+      "ref_label": "F16 (Metal)"
+    },
+    "ollama:jina-code:Q8_0:cpu": {
+      "mean_abs_err": 0.001679,
+      "max_abs_err": 0.006943,
+      "spearman": 0.999877,
+      "i8_mean_abs_err": 0.001794,
+      "i8_max_abs_err": 0.006951,
+      "i8_quant_noise_mean": 0.000499,
+      "ref_label": "F16 (Metal)"
+    },
+    "ollama:jina-code:Q4_K_M:cpu": {
+      "mean_abs_err": 0.025823,
+      "max_abs_err": 0.090767,
+      "spearman": 0.99254,
+      "i8_mean_abs_err": 0.025931,
+      "i8_max_abs_err": 0.091216,
+      "i8_quant_noise_mean": 0.000513,
+      "ref_label": "F16 (Metal)"
+    },
+    "ollama:bge-small:F16:cpu": {
+      "mean_abs_err": 0.0,
+      "max_abs_err": 0.0,
+      "spearman": 1.0,
+      "i8_mean_abs_err": 0.0,
+      "i8_max_abs_err": 0.0,
+      "i8_quant_noise_mean": 0.001222,
+      "ref_label": "F16 (Metal)"
+    },
+    "ollama:bge-small:Q8_0:cpu": {
+      "mean_abs_err": 0.000901,
+      "max_abs_err": 0.003387,
+      "spearman": 0.999838,
+      "i8_mean_abs_err": 0.001624,
+      "i8_max_abs_err": 0.006659,
+      "i8_quant_noise_mean": 0.001133,
+      "ref_label": "F16 (Metal)"
+    },
+    "ollama:bge-small:Q4_K_M:cpu": {
+      "mean_abs_err": 0.00526,
+      "max_abs_err": 0.02217,
+      "spearman": 0.995074,
+      "i8_mean_abs_err": 0.005336,
+      "i8_max_abs_err": 0.019263,
+      "i8_quant_noise_mean": 0.001087,
+      "ref_label": "F16 (Metal)"
+    }
+  },
+  "metal_cpu_parity": {
+    "candle:bge-small:F32": {
+      "mean_abs_err": 0.0,
+      "max_abs_err": 0.0,
+      "spearman": 1.0,
+      "i8_mean_abs_err": 0.0,
+      "i8_max_abs_err": 1e-06,
+      "i8_quant_noise_mean": 0.001187
+    },
+    "candle:bge-small:Q8_0": {
+      "mean_abs_err": 0.001189,
+      "max_abs_err": 0.004742,
+      "spearman": 0.999685,
+      "i8_mean_abs_err": 0.001798,
+      "i8_max_abs_err": 0.007634,
+      "i8_quant_noise_mean": 0.001166
+    },
+    "candle:bge-small:Q4_K_M": {
+      "mean_abs_err": 0.001441,
+      "max_abs_err": 0.006169,
+      "spearman": 0.999511,
+      "i8_mean_abs_err": 0.002295,
+      "i8_max_abs_err": 0.007715,
+      "i8_quant_noise_mean": 0.0012
+    },
+    "candle:jina-code:F32": {
+      "mean_abs_err": 0.0,
+      "max_abs_err": 1e-06,
+      "spearman": 1.0,
+      "i8_mean_abs_err": 6e-06,
+      "i8_max_abs_err": 0.000279,
+      "i8_quant_noise_mean": 0.000503
+    },
+    "candle:jina-code:Q8_0": {
+      "mean_abs_err": 0.001622,
+      "max_abs_err": 0.007009,
+      "spearman": 0.999892,
+      "i8_mean_abs_err": 0.001798,
+      "i8_max_abs_err": 0.008432,
+      "i8_quant_noise_mean": 0.000536
+    },
+    "candle:jina-code:Q4_K_M": {
+      "mean_abs_err": 0.003788,
+      "max_abs_err": 0.02028,
+      "spearman": 0.999544,
+      "i8_mean_abs_err": 0.003882,
+      "i8_max_abs_err": 0.020441,
+      "i8_quant_noise_mean": 0.000521
+    },
+    "ollama:bge-small:F16": {
+      "mean_abs_err": 0.0,
+      "max_abs_err": 0.0,
+      "spearman": 1.0,
+      "i8_mean_abs_err": 0.0,
+      "i8_max_abs_err": 0.0,
+      "i8_quant_noise_mean": 0.001222
+    },
+    "ollama:bge-small:Q8_0": {
+      "mean_abs_err": 0.0,
+      "max_abs_err": 0.0,
+      "spearman": 1.0,
+      "i8_mean_abs_err": 0.0,
+      "i8_max_abs_err": 0.0,
+      "i8_quant_noise_mean": 0.001133
+    },
+    "ollama:bge-small:Q4_K_M": {
+      "mean_abs_err": 0.0,
+      "max_abs_err": 0.0,
+      "spearman": 1.0,
+      "i8_mean_abs_err": 0.0,
+      "i8_max_abs_err": 0.0,
+      "i8_quant_noise_mean": 0.001087
+    },
+    "ollama:jina-code:F16": {
+      "mean_abs_err": 0.0,
+      "max_abs_err": 0.0,
+      "spearman": 1.0,
+      "i8_mean_abs_err": 0.0,
+      "i8_max_abs_err": 0.0,
+      "i8_quant_noise_mean": 0.000517
+    },
+    "ollama:jina-code:Q8_0": {
+      "mean_abs_err": 0.0,
+      "max_abs_err": 0.0,
+      "spearman": 1.0,
+      "i8_mean_abs_err": 0.0,
+      "i8_max_abs_err": 0.0,
+      "i8_quant_noise_mean": 0.000499
+    },
+    "ollama:jina-code:Q4_K_M": {
+      "mean_abs_err": 0.0,
+      "max_abs_err": 0.0,
+      "spearman": 1.0,
+      "i8_mean_abs_err": 0.0,
+      "i8_max_abs_err": 0.0,
+      "i8_quant_noise_mean": 0.000513
+    }
+  }
+}

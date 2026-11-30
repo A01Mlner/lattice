@@ -1,0 +1,806 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, params_from_iter};
+
+use crate::ast::ExtractedSymbol;
+use crate::embed::QuantizedVec;
+
+const SQLITE_PARAM_CHUNK: usize = 490;
+
+/// Symbol record persisted in `.lattice/index.db` keyed by `blob_oid`.
+#[derive(Debug, Clone)]
+pub struct StoredSymbol {
+    pub blob_oid: String,
+    pub symbol_name: String,
+    pub kind: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub raw_hash: String,
+    pub norm_hash: String,
+    pub is_test: bool,
+}
+
+/// Batch entry for writing parsed blob symbols and imports in a single transaction.
+#[derive(Debug, Clone)]
+pub struct BlobWriteEntry {
+    pub blob_oid: String,
+    pub language: String,
+    pub had_errors: bool,
+    pub symbols: Vec<ExtractedSymbol>,
+    pub imports: Vec<String>,
+}
+
+/// Contiguous `i8`-quantized vector slab avoiding per-symbol `Vec` heap allocations.
+#[derive(Debug, Default)]
+pub struct FlatQuantizedVectors {
+    pub dims: usize,
+    pub index: HashMap<String, usize>,
+    pub scales: Vec<f32>,
+    pub data: Vec<i8>,
+}
+
+impl FlatQuantizedVectors {
+    pub fn with_capacity(dims: usize, count: usize) -> Self {
+        Self {
+            dims,
+            index: HashMap::with_capacity(count),
+            scales: Vec::with_capacity(count),
+            data: Vec::with_capacity(count * dims),
+        }
+    }
+
+    pub fn insert_owned(&mut self, norm_hash: String, qv: QuantizedVec) {
+        if self.dims == 0 {
+            self.dims = qv.data.len();
+        }
+        if qv.data.len() != self.dims || self.dims == 0 {
+            return;
+        }
+        if let Some(&idx) = self.index.get(&norm_hash) {
+            self.scales[idx] = qv.scale;
+            let start = idx * self.dims;
+            self.data[start..start + self.dims].copy_from_slice(&qv.data);
+            return;
+        }
+        let idx = self.scales.len();
+        self.scales.push(qv.scale);
+        self.data.extend_from_slice(&qv.data);
+        self.index.insert(norm_hash, idx);
+    }
+
+    pub fn insert_bytes(&mut self, norm_hash: String, scale: f32, raw_i8_bytes: &[u8]) {
+        if self.dims == 0 {
+            self.dims = raw_i8_bytes.len();
+        }
+        if raw_i8_bytes.len() != self.dims || self.dims == 0 {
+            return;
+        }
+        if self.index.contains_key(&norm_hash) {
+            return;
+        }
+        let idx = self.scales.len();
+        self.scales.push(scale);
+        self.data
+            .extend(raw_i8_bytes.iter().map(|&b| b as i8));
+        self.index.insert(norm_hash, idx);
+    }
+
+    #[inline]
+    pub fn contains_key(&self, norm_hash: &str) -> bool {
+        self.index.contains_key(norm_hash)
+    }
+
+    #[inline]
+    pub fn get(&self, norm_hash: &str) -> Option<(f32, &[i8])> {
+        let &idx = self.index.get(norm_hash)?;
+        let start = idx * self.dims;
+        Some((self.scales[idx], &self.data[start..start + self.dims]))
+    }
+
+    pub fn len(&self) -> usize {
+        self.scales.len()
+    }
+}
+
+/// SQLite WAL-backed index store at `.lattice/index.db`.
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Open or initialize `.lattice/index.db` in WAL mode, auto-migrating v0.1/v0.2 schemas to v0.3.
+    pub fn open(db_path: &Path) -> Result<Self> {
+        let conn = Connection::open(db_path)
+            .with_context(|| format!("failed to open SQLite db at {}", db_path.display()))?;
+
+        let user_version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+        if user_version == 0 {
+            let _ = conn.execute_batch("PRAGMA page_size = 16384;");
+        }
+
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -8000;",
+        )
+        .context("failed to configure SQLite WAL pragmas")?;
+
+        let mut needs_recreate = user_version < 3;
+
+        if !needs_recreate {
+            let has_scale = column_exists(&conn, "symbol_vectors", "scale")?;
+            let has_is_test = column_exists(&conn, "blob_symbols", "is_test")?;
+            if !has_scale || !has_is_test {
+                needs_recreate = true;
+            }
+        }
+
+        if needs_recreate {
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS blob_symbols;
+                 DROP TABLE IF EXISTS symbol_vectors;
+                 DROP TABLE IF EXISTS file_imports;
+                 DROP TABLE IF EXISTS parsed_blobs;
+                 DROP TABLE IF EXISTS query_vectors;
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .context("failed to drop older cache tables during v0.3 migration")?;
+        }
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS parsed_blobs (
+                blob_oid BLOB PRIMARY KEY,
+                language TEXT NOT NULL,
+                had_errors INTEGER NOT NULL DEFAULT 0
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS blob_symbols (
+                blob_oid BLOB NOT NULL,
+                symbol_name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                start_line INTEGER NOT NULL,
+                end_line INTEGER NOT NULL,
+                raw_hash BLOB NOT NULL,
+                norm_hash BLOB NOT NULL,
+                is_test INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (blob_oid, symbol_name, kind, start_line)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS symbol_vectors (
+                norm_hash BLOB NOT NULL,
+                model_id TEXT NOT NULL,
+                dims INTEGER NOT NULL,
+                scale REAL NOT NULL,
+                vector_blob BLOB NOT NULL,
+                PRIMARY KEY (norm_hash, model_id, dims)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS query_vectors (
+                query_hash BLOB NOT NULL,
+                model_id TEXT NOT NULL,
+                dims INTEGER NOT NULL,
+                scale REAL NOT NULL,
+                vector_blob BLOB NOT NULL,
+                PRIMARY KEY (query_hash, model_id, dims)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS file_imports (
+                blob_oid BLOB NOT NULL,
+                import_target TEXT NOT NULL,
+                PRIMARY KEY (blob_oid, import_target)
+            ) WITHOUT ROWID;
+            PRAGMA user_version = 4;",
+        )
+        .context("failed to initialize lattice v0.5 SQLite schema")?;
+
+        Ok(Self { conn })
+    }
+
+    /// Checkpoint the WAL into the main DB file once after bulk writes finish.
+    pub fn checkpoint(&self) {
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    /// Return the subset of `oids` that have already been parsed and stored.
+    pub fn get_parsed_blob_set(&self, oids: &[String]) -> Result<HashSet<String>> {
+        let mut found = HashSet::new();
+        if oids.is_empty() {
+            return Ok(found);
+        }
+
+        if oids.len() > 1500 {
+            let wanted: HashSet<Vec<u8>> = oids.iter().map(|s| encode_hex_or_raw(s)).collect();
+            let mut stmt = self.conn.prepare_cached("SELECT blob_oid FROM parsed_blobs")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let raw: Vec<u8> = row.get(0)?;
+                if wanted.contains(&raw) {
+                    found.insert(decode_hex_or_raw(&raw));
+                }
+            }
+            return Ok(found);
+        }
+
+        for chunk in oids.chunks(SQLITE_PARAM_CHUNK) {
+            let encoded: Vec<Vec<u8>> = chunk.iter().map(|s| encode_hex_or_raw(s)).collect();
+            let placeholders = vec!["?"; encoded.len()].join(",");
+            let sql = format!("SELECT blob_oid FROM parsed_blobs WHERE blob_oid IN ({placeholders})");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(encoded.iter()))?;
+            while let Some(row) = rows.next()? {
+                let raw: Vec<u8> = row.get(0)?;
+                found.insert(decode_hex_or_raw(&raw));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Fetch cached `blob_symbols` rows grouped by `blob_oid`.
+    pub fn get_symbols_for_blobs(
+        &self,
+        oids: &[String],
+    ) -> Result<HashMap<String, Vec<StoredSymbol>>> {
+        let mut map: HashMap<String, Vec<StoredSymbol>> = HashMap::new();
+        if oids.is_empty() {
+            return Ok(map);
+        }
+
+        if oids.len() > 1500 {
+            let wanted: HashSet<Vec<u8>> = oids.iter().map(|s| encode_hex_or_raw(s)).collect();
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT blob_oid, symbol_name, kind, start_line, end_line, raw_hash, norm_hash, is_test
+                 FROM blob_symbols
+                 ORDER BY blob_oid, start_line ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let raw_oid: Vec<u8> = row.get(0)?;
+                if !wanted.contains(&raw_oid) {
+                    continue;
+                }
+                let oid = decode_hex_or_raw(&raw_oid);
+                let raw_h: Vec<u8> = row.get(5)?;
+                let norm_h: Vec<u8> = row.get(6)?;
+                let sym = StoredSymbol {
+                    blob_oid: oid.clone(),
+                    symbol_name: row.get(1)?,
+                    kind: row.get(2)?,
+                    start_line: row.get::<_, i64>(3)? as usize,
+                    end_line: row.get::<_, i64>(4)? as usize,
+                    raw_hash: decode_hex_or_raw(&raw_h),
+                    norm_hash: decode_hex_or_raw(&norm_h),
+                    is_test: row.get::<_, i64>(7)? != 0,
+                };
+                map.entry(oid).or_default().push(sym);
+            }
+            return Ok(map);
+        }
+
+        for chunk in oids.chunks(SQLITE_PARAM_CHUNK) {
+            let encoded: Vec<Vec<u8>> = chunk.iter().map(|s| encode_hex_or_raw(s)).collect();
+            let placeholders = vec!["?"; encoded.len()].join(",");
+            let sql = format!(
+                "SELECT blob_oid, symbol_name, kind, start_line, end_line, raw_hash, norm_hash, is_test
+                 FROM blob_symbols
+                 WHERE blob_oid IN ({placeholders})
+                 ORDER BY start_line ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(encoded.iter()))?;
+            while let Some(row) = rows.next()? {
+                let raw_oid: Vec<u8> = row.get(0)?;
+                let oid = decode_hex_or_raw(&raw_oid);
+                let raw_h: Vec<u8> = row.get(5)?;
+                let norm_h: Vec<u8> = row.get(6)?;
+                let sym = StoredSymbol {
+                    blob_oid: oid.clone(),
+                    symbol_name: row.get(1)?,
+                    kind: row.get(2)?,
+                    start_line: row.get::<_, i64>(3)? as usize,
+                    end_line: row.get::<_, i64>(4)? as usize,
+                    raw_hash: decode_hex_or_raw(&raw_h),
+                    norm_hash: decode_hex_or_raw(&norm_h),
+                    is_test: row.get::<_, i64>(7)? != 0,
+                };
+                map.entry(oid).or_default().push(sym);
+            }
+        }
+        Ok(map)
+    }
+
+    /// Fetch cached `file_imports` rows grouped by `blob_oid`.
+    pub fn get_imports_for_blobs(
+        &self,
+        oids: &[String],
+    ) -> Result<HashMap<String, Vec<String>>> {
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        for chunk in oids.chunks(SQLITE_PARAM_CHUNK) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let encoded: Vec<Vec<u8>> = chunk.iter().map(|s| encode_hex_or_raw(s)).collect();
+            let placeholders = vec!["?"; encoded.len()].join(",");
+            let sql = format!(
+                "SELECT blob_oid, import_target
+                 FROM file_imports
+                 WHERE blob_oid IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(encoded.iter()))?;
+            while let Some(row) = rows.next()? {
+                let raw_oid: Vec<u8> = row.get(0)?;
+                let oid = decode_hex_or_raw(&raw_oid);
+                let target: String = row.get(1)?;
+                map.entry(oid).or_default().push(target);
+            }
+        }
+        Ok(map)
+    }
+
+    /// Lightweight check returning which `norm_hashes` already have stored vectors for `(model_id, dims)`.
+    pub fn get_vector_key_set(
+        &self,
+        norm_hashes: &[String],
+        model_id: &str,
+        dims: Option<usize>,
+    ) -> Result<HashSet<String>> {
+        let mut found = HashSet::new();
+        if norm_hashes.is_empty() {
+            return Ok(found);
+        }
+
+        if norm_hashes.len() > 1500 {
+            let wanted: HashSet<Vec<u8>> =
+                norm_hashes.iter().map(|s| encode_hex_or_raw(s)).collect();
+            if let Some(d) = dims {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT norm_hash FROM symbol_vectors WHERE model_id = ? AND dims = ?",
+                )?;
+                let mut rows = stmt.query((model_id, d as i64))?;
+                while let Some(row) = rows.next()? {
+                    let raw_nh: Vec<u8> = row.get(0)?;
+                    if wanted.contains(&raw_nh) {
+                        found.insert(decode_hex_or_raw(&raw_nh));
+                    }
+                }
+            } else {
+                let mut stmt = self
+                    .conn
+                    .prepare_cached("SELECT norm_hash FROM symbol_vectors WHERE model_id = ?")?;
+                let mut rows = stmt.query([model_id])?;
+                while let Some(row) = rows.next()? {
+                    let raw_nh: Vec<u8> = row.get(0)?;
+                    if wanted.contains(&raw_nh) {
+                        found.insert(decode_hex_or_raw(&raw_nh));
+                    }
+                }
+            }
+            return Ok(found);
+        }
+
+        for chunk in norm_hashes.chunks(SQLITE_PARAM_CHUNK - 2) {
+            let encoded: Vec<Vec<u8>> = chunk.iter().map(|s| encode_hex_or_raw(s)).collect();
+            let placeholders = vec!["?"; encoded.len()].join(",");
+            let (sql, has_dims) = match dims {
+                Some(_) => (
+                    format!(
+                        "SELECT norm_hash FROM symbol_vectors
+                         WHERE model_id = ? AND dims = ? AND norm_hash IN ({placeholders})"
+                    ),
+                    true,
+                ),
+                None => (
+                    format!(
+                        "SELECT norm_hash FROM symbol_vectors
+                         WHERE model_id = ? AND norm_hash IN ({placeholders})"
+                    ),
+                    false,
+                ),
+            };
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(encoded.len() + 2);
+            params.push(rusqlite::types::Value::Text(model_id.to_string()));
+            if has_dims {
+                params.push(rusqlite::types::Value::Integer(dims.unwrap_or(0) as i64));
+            }
+            for bytes in encoded {
+                params.push(rusqlite::types::Value::Blob(bytes));
+            }
+            let mut rows = stmt.query(params_from_iter(params))?;
+            while let Some(row) = rows.next()? {
+                let raw_nh: Vec<u8> = row.get(0)?;
+                found.insert(decode_hex_or_raw(&raw_nh));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Fetch cached quantized `i8` vectors into a contiguous `FlatQuantizedVectors` slab.
+    pub fn get_quantized_vectors(
+        &self,
+        norm_hashes: &[String],
+        model_id: &str,
+        dims: Option<usize>,
+    ) -> Result<FlatQuantizedVectors> {
+        let mut out = FlatQuantizedVectors::with_capacity(dims.unwrap_or(0), norm_hashes.len());
+        if norm_hashes.is_empty() {
+            return Ok(out);
+        }
+
+        if norm_hashes.len() > 1500 {
+            let wanted: HashSet<Vec<u8>> =
+                norm_hashes.iter().map(|s| encode_hex_or_raw(s)).collect();
+            if let Some(d) = dims {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT norm_hash, scale, vector_blob
+                     FROM symbol_vectors
+                     WHERE model_id = ? AND dims = ?",
+                )?;
+                let mut rows = stmt.query((model_id, d as i64))?;
+                while let Some(row) = rows.next()? {
+                    let raw_nh: Vec<u8> = row.get(0)?;
+                    if !wanted.contains(&raw_nh) {
+                        continue;
+                    }
+                    let scale: f64 = row.get(1)?;
+                    let vec_bytes: Vec<u8> = row.get(2)?;
+                    out.insert_bytes(decode_hex_or_raw(&raw_nh), scale as f32, &vec_bytes);
+                }
+            } else {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT norm_hash, scale, vector_blob
+                     FROM symbol_vectors
+                     WHERE model_id = ?",
+                )?;
+                let mut rows = stmt.query([model_id])?;
+                while let Some(row) = rows.next()? {
+                    let raw_nh: Vec<u8> = row.get(0)?;
+                    if !wanted.contains(&raw_nh) {
+                        continue;
+                    }
+                    let scale: f64 = row.get(1)?;
+                    let vec_bytes: Vec<u8> = row.get(2)?;
+                    out.insert_bytes(decode_hex_or_raw(&raw_nh), scale as f32, &vec_bytes);
+                }
+            }
+            return Ok(out);
+        }
+
+        for chunk in norm_hashes.chunks(SQLITE_PARAM_CHUNK - 2) {
+            let encoded: Vec<Vec<u8>> = chunk.iter().map(|s| encode_hex_or_raw(s)).collect();
+            let placeholders = vec!["?"; encoded.len()].join(",");
+            let (sql, has_dims) = match dims {
+                Some(_) => (
+                    format!(
+                        "SELECT norm_hash, scale, vector_blob
+                         FROM symbol_vectors
+                         WHERE model_id = ? AND dims = ? AND norm_hash IN ({placeholders})"
+                    ),
+                    true,
+                ),
+                None => (
+                    format!(
+                        "SELECT norm_hash, scale, vector_blob
+                         FROM symbol_vectors
+                         WHERE model_id = ? AND norm_hash IN ({placeholders})"
+                    ),
+                    false,
+                ),
+            };
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(encoded.len() + 2);
+            params.push(rusqlite::types::Value::Text(model_id.to_string()));
+            if has_dims {
+                params.push(rusqlite::types::Value::Integer(dims.unwrap_or(0) as i64));
+            }
+            for bytes in encoded {
+                params.push(rusqlite::types::Value::Blob(bytes));
+            }
+            let mut rows = stmt.query(params_from_iter(params))?;
+            while let Some(row) = rows.next()? {
+                let raw_nh: Vec<u8> = row.get(0)?;
+                let scale: f64 = row.get(1)?;
+                let vec_bytes: Vec<u8> = row.get(2)?;
+                out.insert_bytes(decode_hex_or_raw(&raw_nh), scale as f32, &vec_bytes);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Persist parsed blobs, their symbols, and their import edges in a single SQLite transaction.
+    pub fn put_parsed_blobs_batch(&mut self, entries: &[BlobWriteEntry]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut ins_blob = tx.prepare_cached(
+                "INSERT OR REPLACE INTO parsed_blobs (blob_oid, language, had_errors) VALUES (?, ?, ?)",
+            )?;
+            let mut ins_sym = tx.prepare_cached(
+                "INSERT OR REPLACE INTO blob_symbols
+                 (blob_oid, symbol_name, kind, start_line, end_line, raw_hash, norm_hash, is_test)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )?;
+            let mut ins_imp = tx.prepare_cached(
+                "INSERT OR REPLACE INTO file_imports (blob_oid, import_target) VALUES (?, ?)",
+            )?;
+
+            for entry in entries {
+                let oid_bytes = encode_hex_or_raw(&entry.blob_oid);
+                ins_blob.execute((
+                    &oid_bytes,
+                    &entry.language,
+                    if entry.had_errors { 1i64 } else { 0i64 },
+                ))?;
+                for sym in &entry.symbols {
+                    let raw_h = encode_hex_or_raw(&sym.raw_hash);
+                    let norm_h = encode_hex_or_raw(&sym.norm_hash);
+                    ins_sym.execute((
+                        &oid_bytes,
+                        &sym.symbol_name,
+                        &sym.kind,
+                        sym.start_line as i64,
+                        sym.end_line as i64,
+                        &raw_h,
+                        &norm_h,
+                        if sym.is_test { 1i64 } else { 0i64 },
+                    ))?;
+                }
+                for imp in &entry.imports {
+                    ins_imp.execute((&oid_bytes, imp))?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Persist `i8`-quantized embedding vectors keyed by `(norm_hash, model_id, dims)` in a single transaction.
+    pub fn put_quantized_vectors_batch(
+        &mut self,
+        model_id: &str,
+        dims: usize,
+        vectors: &[(String, QuantizedVec)],
+    ) -> Result<()> {
+        if vectors.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut ins_vec = tx.prepare_cached(
+                "INSERT OR REPLACE INTO symbol_vectors (norm_hash, model_id, dims, scale, vector_blob)
+                 VALUES (?, ?, ?, ?, ?)",
+            )?;
+            for (norm_hash, qv) in vectors {
+                let nh_bytes = encode_hex_or_raw(norm_hash);
+                let vec_bytes: Vec<u8> = qv.data.iter().map(|&v| v as u8).collect();
+                ins_vec.execute((
+                    &nh_bytes,
+                    model_id,
+                    dims as i64,
+                    qv.scale as f64,
+                    &vec_bytes,
+                ))?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Look up a cached `i8`-quantized query vector keyed by `(query_hash, model_id, dims)`.
+    pub fn get_query_vector(
+        &self,
+        query_hash: &[u8],
+        model_id: &str,
+        dims: Option<usize>,
+    ) -> Result<Option<(usize, QuantizedVec)>> {
+        if let Some(d) = dims {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT dims, scale, vector_blob
+                 FROM query_vectors
+                 WHERE query_hash = ? AND model_id = ? AND dims = ?
+                 LIMIT 1",
+            )?;
+            let mut rows = stmt.query((query_hash, model_id, d as i64))?;
+            if let Some(row) = rows.next()? {
+                let row_dims = row.get::<_, i64>(0)? as usize;
+                let scale = row.get::<_, f64>(1)? as f32;
+                let raw: Vec<u8> = row.get(2)?;
+                let data: Vec<i8> = raw.into_iter().map(|b| b as i8).collect();
+                return Ok(Some((row_dims, QuantizedVec { scale, data })));
+            }
+            return Ok(None);
+        }
+
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT dims, scale, vector_blob
+             FROM query_vectors
+             WHERE query_hash = ? AND model_id = ?
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query((query_hash, model_id))?;
+        if let Some(row) = rows.next()? {
+            let row_dims = row.get::<_, i64>(0)? as usize;
+            let scale = row.get::<_, f64>(1)? as f32;
+            let raw: Vec<u8> = row.get(2)?;
+            let data: Vec<i8> = raw.into_iter().map(|b| b as i8).collect();
+            return Ok(Some((row_dims, QuantizedVec { scale, data })));
+        }
+        Ok(None)
+    }
+
+    /// Persist an `i8`-quantized query vector keyed by `(query_hash, model_id, dims)`.
+    pub fn put_query_vector(
+        &mut self,
+        query_hash: &[u8],
+        model_id: &str,
+        dims: usize,
+        qv: &QuantizedVec,
+    ) -> Result<()> {
+        let vec_bytes: Vec<u8> = qv.data.iter().map(|&v| v as u8).collect();
+        self.conn.execute(
+            "INSERT OR REPLACE INTO query_vectors (query_hash, model_id, dims, scale, vector_blob)
+             VALUES (?, ?, ?, ?, ?)",
+            (query_hash, model_id, dims as i64, qv.scale as f64, &vec_bytes),
+        )?;
+        Ok(())
+    }
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let sql = format!("PRAGMA table_info({table});");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn encode_hex_or_raw(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    if (bytes.len() == 40 || bytes.len() == 64) && bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+        let mut out = Vec::with_capacity(1 + bytes.len() / 2);
+        out.push(1u8);
+        for pair in bytes.chunks_exact(2) {
+            if let (Some(hi), Some(lo)) = (hex_val(pair[0]), hex_val(pair[1])) {
+                out.push((hi << 4) | lo);
+            } else {
+                let mut raw = Vec::with_capacity(1 + bytes.len());
+                raw.push(0u8);
+                raw.extend_from_slice(bytes);
+                return raw;
+            }
+        }
+        return out;
+    }
+    let mut raw = Vec::with_capacity(1 + bytes.len());
+    raw.push(0u8);
+    raw.extend_from_slice(bytes);
+    raw
+}
+
+fn decode_hex_or_raw(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    match bytes.first() {
+        Some(&1u8) => {
+            let payload = &bytes[1..];
+            let mut out = String::with_capacity(payload.len() * 2);
+            for &b in payload {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            out
+        }
+        Some(&0u8) => String::from_utf8_lossy(&bytes[1..]).into_owned(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::embed::quantize_f32_to_i8;
+    use tempfile::TempDir;
+
+    #[test]
+    fn store_auto_migrates_v2_schema_to_v3_and_roundtrips_quantized_vectors() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("index.db");
+
+        // Create a legacy v0.2 database without `is_test` and with `user_version = 2`
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE parsed_blobs (blob_oid BLOB PRIMARY KEY, language TEXT NOT NULL, had_errors INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+                 CREATE TABLE blob_symbols (blob_oid BLOB NOT NULL, symbol_name TEXT NOT NULL, kind TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, raw_hash BLOB NOT NULL, norm_hash BLOB NOT NULL, PRIMARY KEY (blob_oid, symbol_name, kind, start_line)) WITHOUT ROWID;
+                 CREATE TABLE symbol_vectors (norm_hash BLOB NOT NULL, model_id TEXT NOT NULL, dims INTEGER NOT NULL, scale REAL NOT NULL, vector_blob BLOB NOT NULL, PRIMARY KEY (norm_hash, model_id, dims)) WITHOUT ROWID;
+                 CREATE TABLE file_imports (blob_oid BLOB NOT NULL, import_target TEXT NOT NULL, PRIMARY KEY (blob_oid, import_target)) WITHOUT ROWID;
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+
+        let mut store = Store::open(&db_path).unwrap();
+        let qv = quantize_f32_to_i8(&[0.6_f32, -0.8_f32, 0.0_f32, 0.0_f32]);
+        let nh = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+        store
+            .put_quantized_vectors_batch("test-model", 4, &[(nh.clone(), qv.clone())])
+            .unwrap();
+
+        let keys = store
+            .get_vector_key_set(std::slice::from_ref(&nh), "test-model", Some(4))
+            .unwrap();
+        assert!(keys.contains(&nh));
+
+        let loaded = store
+            .get_quantized_vectors(std::slice::from_ref(&nh), "test-model", Some(4))
+            .unwrap();
+        let (scale, slice) = loaded.get(&nh).expect("vector present after migration");
+        assert!((scale - qv.scale).abs() < 1e-6);
+        assert_eq!(slice, qv.data.as_slice());
+
+        // Different dims must remain isolated in symbol_vectors
+        let loaded_other_dim = store
+            .get_quantized_vectors(std::slice::from_ref(&nh), "test-model", Some(8))
+            .unwrap();
+        assert!(loaded_other_dim.get(&nh).is_none());
+    }
+
+    #[test]
+    fn store_migrates_v3_non_destructively_to_v4_and_caches_query_vectors() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("index.db");
+        let nh = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".to_string();
+        let qv = quantize_f32_to_i8(&[0.5_f32, -0.5_f32, 0.5_f32, -0.5_f32]);
+
+        // Seed a v3 DB with existing symbol_vectors
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE parsed_blobs (blob_oid BLOB PRIMARY KEY, language TEXT NOT NULL, had_errors INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+                 CREATE TABLE blob_symbols (blob_oid BLOB NOT NULL, symbol_name TEXT NOT NULL, kind TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, raw_hash BLOB NOT NULL, norm_hash BLOB NOT NULL, is_test INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (blob_oid, symbol_name, kind, start_line)) WITHOUT ROWID;
+                 CREATE TABLE symbol_vectors (norm_hash BLOB NOT NULL, model_id TEXT NOT NULL, dims INTEGER NOT NULL, scale REAL NOT NULL, vector_blob BLOB NOT NULL, PRIMARY KEY (norm_hash, model_id, dims)) WITHOUT ROWID;
+                 CREATE TABLE file_imports (blob_oid BLOB NOT NULL, import_target TEXT NOT NULL, PRIMARY KEY (blob_oid, import_target)) WITHOUT ROWID;
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+            let vec_bytes: Vec<u8> = qv.data.iter().map(|&v| v as u8).collect();
+            conn.execute(
+                "INSERT INTO symbol_vectors (norm_hash, model_id, dims, scale, vector_blob) VALUES (?, ?, ?, ?, ?)",
+                (&encode_hex_or_raw(&nh), "v3-model", 4i64, qv.scale as f64, &vec_bytes),
+            )
+            .unwrap();
+        }
+
+        let mut store = Store::open(&db_path).unwrap();
+        let preserved = store
+            .get_quantized_vectors(std::slice::from_ref(&nh), "v3-model", Some(4))
+            .unwrap();
+        assert!(preserved.get(&nh).is_some(), "v3 symbol_vectors must survive v4 upgrade");
+
+        let qh = blake3::hash(b"auth token handler");
+        assert!(store.get_query_vector(qh.as_bytes(), "v3-model", Some(4)).unwrap().is_none());
+        store.put_query_vector(qh.as_bytes(), "v3-model", 4, &qv).unwrap();
+        let (cached_dims, cached_qv) = store
+            .get_query_vector(qh.as_bytes(), "v3-model", Some(4))
+            .unwrap()
+            .expect("query vector should be cached");
+        assert_eq!(cached_dims, 4);
+        assert_eq!(cached_qv.data, qv.data);
+    }
+}

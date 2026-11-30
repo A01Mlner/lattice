@@ -1,0 +1,109 @@
+[package]
+name = "lattice"
+version = "0.1.0"
+edition = "2021"
+description = "AI-native semantic Git sidecar for AST-level semantic drift and semantic code search"
+
+[lib]
+name = "lattice"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lattice"
+path = "src/main.rs"
+
+[features]
+default = ["lang-rust", "lang-python"]
+
+# Core & Systems
+lang-rust       = ["dep:tree-sitter-rust"]
+lang-python     = ["dep:tree-sitter-python"]
+lang-go         = ["dep:tree-sitter-go"]
+lang-c          = ["dep:tree-sitter-c"]
+lang-cpp        = ["dep:tree-sitter-cpp"]
+
+# Web & Mobile
+lang-typescript = ["dep:tree-sitter-typescript"] # .ts, .tsx, .js, .jsx, .mjs, .cjs
+lang-swift      = ["dep:tree-sitter-swift"]
+lang-kotlin     = ["dep:tree-sitter-kotlin-sg"]
+lang-dart       = ["dep:tree-sitter-dart"]
+
+# Enterprise Backend
+lang-java       = ["dep:tree-sitter-java"]
+lang-csharp     = ["dep:tree-sitter-c-sharp"]
+lang-php        = ["dep:tree-sitter-php"]
+lang-ruby       = ["dep:tree-sitter-ruby"]
+lang-scala      = ["dep:tree-sitter-scala"]
+
+# Data, RPC & Shell
+lang-sql        = ["dep:tree-sitter-sequel"]
+lang-proto      = ["dep:tree-sitter-proto"]
+lang-graphql    = ["dep:tree-sitter-graphql"]
+lang-bash       = ["dep:tree-sitter-bash"]
+
+# Infra, Config & Docs
+lang-terraform  = ["dep:tree-sitter-hcl"]
+lang-yaml       = ["dep:tree-sitter-yaml"] # Includes Helm chart & template support
+lang-json       = ["dep:tree-sitter-json"]
+lang-toml       = ["dep:tree-sitter-toml-ng"]
+lang-dockerfile = ["dep:tree-sitter-dockerfile-updated"]
+lang-markdown   = ["dep:tree-sitter-md"]
+
+# Role Bundles
+lang-infra = ["lang-terraform", "lang-yaml", "lang-json", "lang-toml", "lang-dockerfile", "lang-bash"]
+lang-web   = ["lang-typescript", "lang-json", "lang-yaml", "lang-sql", "lang-proto", "lang-graphql"]
+
+# All Languages
+all-languages = [
+    "lang-rust", "lang-python", "lang-go", "lang-c", "lang-cpp",
+    "lang-typescript", "lang-swift", "lang-kotlin", "lang-dart",
+    "lang-java", "lang-csharp", "lang-php", "lang-ruby", "lang-scala",
+    "lang-sql", "lang-proto", "lang-graphql", "lang-bash",
+    "lang-terraform", "lang-yaml", "lang-json", "lang-toml",
+    "lang-dockerfile", "lang-markdown",
+]
+
+[dependencies]
+anyhow = "1.0"
+blake3 = "1.8"
+clap = { version = "4.6", features = ["derive"] }
+gix = { version = "0.91", default-features = false, features = ["basic", "max-performance", "sha1", "excludes"] }
+llama-cpp-2 = "0.1.161"
+rayon = "1.12"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tree-sitter = "0.27"
+ureq = { version = "3.5", features = ["json"] }
+
+# Optional tree-sitter grammars
+tree-sitter-rust = { version = "0.24", optional = true }
+tree-sitter-python = { version = "0.25", optional = true }
+tree-sitter-go = { version = "0.25", optional = true }
+tree-sitter-c = { version = "0.24", optional = true }
+tree-sitter-cpp = { version = "0.23", optional = true }
+tree-sitter-typescript = { version = "0.23", optional = true }
+tree-sitter-swift = { version = "0.7", optional = true }
+tree-sitter-kotlin-sg = { version = "0.4", optional = true }
+tree-sitter-dart = { version = "0.3", optional = true }
+tree-sitter-java = { version = "0.23", optional = true }
+tree-sitter-c-sharp = { version = "0.24", optional = true }
+tree-sitter-php = { version = "0.25", optional = true }
+tree-sitter-ruby = { version = "0.23", optional = true }
+tree-sitter-scala = { version = "0.26", optional = true }
+tree-sitter-sequel = { version = "0.3", optional = true }
+tree-sitter-proto = { version = "0.6", optional = true }
+tree-sitter-graphql = { version = "0.3", optional = true }
+tree-sitter-bash = { version = "0.25", optional = true }
+tree-sitter-hcl = { version = "1.1", optional = true }
+tree-sitter-yaml = { version = "0.7", optional = true }
+tree-sitter-json = { version = "0.24", optional = true }
+tree-sitter-toml-ng = { version = "0.7", optional = true }
+tree-sitter-dockerfile-updated = { version = "0.2", optional = true }
+tree-sitter-md = { version = "0.5", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+llama-cpp-2 = { version = "0.1.161", features = ["metal"] }
+
+[dev-dependencies]
+tempfile = "3.27"

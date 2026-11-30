@@ -1,0 +1,2002 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+use lattice::drift::{DriftStatus, QueryOptions, run_drift, run_index, run_query};
+use lattice::embed::{DeterministicFeatureHasherEmbedder, OpenAICompatibleEmbedder};
+use lattice::git::GitRepo;
+use lattice::store::Store;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Lattice Test")
+        .env("GIT_AUTHOR_EMAIL", "test@lattice.local")
+        .env("GIT_COMMITTER_NAME", "Lattice Test")
+        .env("GIT_COMMITTER_EMAIL", "test@lattice.local")
+        .output()
+        .expect("git command failed to spawn");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn init_repo() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    git(dir.path(), &["init", "-b", "main"]);
+    git(dir.path(), &["config", "user.name", "Lattice Test"]);
+    git(dir.path(), &["config", "user.email", "test@lattice.local"]);
+    dir
+}
+
+fn commit_file(dir: &Path, rel: &str, content: &[u8], msg: &str) {
+    let p = dir.join(rel);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(&p, content).unwrap();
+    git(dir, &["add", rel]);
+    git(dir, &["commit", "-m", msg]);
+}
+
+#[test]
+fn formatting_only_and_logic_inversion_drift() {
+    let dir = init_repo();
+    commit_file(
+        dir.path(),
+        "src/auth.rs",
+        br#"
+pub fn verify_token(token: i32, expected: i32) -> bool {
+    if token == expected {
+        return true;
+    }
+    false
+}
+
+pub fn format_label(a: i32, b: i32) -> i32 {
+    if a > b { a + b } else { b }
+}
+"#,
+        "initial auth",
+    );
+
+    commit_file(
+        dir.path(),
+        "src/auth.rs",
+        br#"
+pub fn verify_token(token: i32, expected: i32) -> bool {
+    if token != expected {
+        return false;
+    }
+    true
+}
+
+/// Purely reformatted with comments and trailing whitespace
+pub fn format_label(
+    a: i32,
+    b: i32,
+) -> i32 {
+    // unchanged branch
+    if a > b { a + b } else { b }
+}
+"#,
+        "invert verify_token and reformat format_label",
+    );
+
+    let repo = GitRepo::open(dir.path()).unwrap();
+    let db_path = repo.ensure_lattice_dir().unwrap();
+    let mut store = Store::open(&db_path).unwrap();
+    let embedder = DeterministicFeatureHasherEmbedder::new(256);
+
+    let report = run_drift(&repo, &mut store, &embedder, "HEAD~1..HEAD").unwrap();
+    assert_eq!(report.formatting_only_symbols, 1);
+
+    let verify = report
+        .entries
+        .iter()
+        .find(|e| e.symbol_name == "verify_token")
+        .expect("verify_token entry");
+    assert_eq!(verify.status, DriftStatus::Modified);
+    assert!(verify.semantic_drift > 0.0, "logic inversion must have > 0 drift");
+
+    let fmt = report
+        .entries
+        .iter()
+        .find(|e| e.symbol_name == "format_label")
+        .expect("format_label entry");
+    assert_eq!(fmt.status, DriftStatus::FormattingOnly);
+    assert_eq!(fmt.semantic_drift, 0.0);
+
+    //verify ranking: logic inversion strictly above formatting-only
+    let pos_verify = report
+        .entries
+        .iter()
+        .position(|e| e.symbol_name == "verify_token")
+        .unwrap();
+    let pos_fmt = report
+        .entries
+        .iter()
+        .position(|e| e.symbol_name == "format_label")
+        .unwrap();
+    assert!(pos_verify < pos_fmt);
+
+    // Warm run must hit blob_oid cache
+    let warm = run_drift(&repo, &mut store, &embedder, "HEAD~1..HEAD").unwrap();
+    assert_eq!(warm.blobs_parsed, 0);
+    assert!(warm.blobs_cached > 0);
+}
+
+#[test]
+fn cross_file_move_detection_rust_and_python() {
+    let dir = init_repo();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::create_dir_all(dir.path().join("pkg")).unwrap();
+    fs::write(
+        dir.path().join("src/alpha.rs"),
+        r#"
+pub fn helper_keep() -> i32 { 1 }
+
+pub fn migrate_me(x: i32, y: i32) -> i32 {
+    let z = x * 2;
+    z + y
+}
+"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("src/beta.rs"), "pub fn existing_beta() -> i32 { 42 }\n").unwrap();
+    fs::write(
+        dir.path().join("pkg/one.py"),
+        r#"
+def keep_py():
+    return 1
+
+def move_py_fn(items):
+    total = 0
+    for item in items:
+        total += item
+    return total
+"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("pkg/two.py"), "def other_py():\n    return 2\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "before moves"]);
+
+    // Move migrate_me -> src/beta.rs (with formatting changes!) and move_py_fn -> pkg/two.py
+    fs::write(
+        dir.path().join("src/alpha.rs"),
+        "pub fn helper_keep() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/beta.rs"),
+        r#"
+pub fn existing_beta() -> i32 { 42 }
+
+// moved here with comment
+pub fn migrate_me(
+    x: i32,
+    y: i32,
+) -> i32 {
+    let z = x * 2;
+    z + y
+}
+"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("pkg/one.py"), "def keep_py():\n    return 1\n").unwrap();
+    fs::write(
+        dir.path().join("pkg/two.py"),
+        r#"
+def other_py():
+    return 2
+
+def move_py_fn(items):
+    # moved from one.py
+    total = 0
+    for item in items:
+        total += item
+    return total
+"#,
+    )
+    .unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "move functions across files"]);
+
+    let repo = GitRepo::open(dir.path()).unwrap();
+    let db_path = repo.ensure_lattice_dir().unwrap();
+    let mut store = Store::open(&db_path).unwrap();
+    let embedder = DeterministicFeatureHasherEmbedder::new(256);
+
+    let report = run_drift(&repo, &mut store, &embedder, "HEAD~1..HEAD").unwrap();
+    assert_eq!(report.moved_symbols, 2, "expected 2 moved symbols: {:?}", report.entries);
+
+    let moved_rs = report
+        .entries
+        .iter()
+        .find(|e| e.symbol_name == "migrate_me")
+        .unwrap();
+    assert_eq!(moved_rs.status, DriftStatus::Moved);
+    assert_eq!(moved_rs.old_path.as_deref(), Some("src/alpha.rs"));
+    assert_eq!(moved_rs.path, "src/beta.rs");
+    assert_eq!(moved_rs.semantic_drift, 0.0);
+
+    let moved_py = report
+        .entries
+        .iter()
+        .find(|e| e.symbol_name == "move_py_fn")
+        .unwrap();
+    assert_eq!(moved_py.status, DriftStatus::Moved);
+    assert_eq!(moved_py.old_path.as_deref(), Some("pkg/one.py"));
+    assert_eq!(moved_py.path, "pkg/two.py");
+    assert_eq!(moved_py.semantic_drift, 0.0);
+}
+
+#[test]
+fn worktree_exclude_and_query_with_imports() {
+    let dir = init_repo();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("src/tokenizer.rs"),
+        r#"
+pub fn tokenize_expression(input: &str) -> Vec<String> {
+    input.split_whitespace().map(|s| s.to_string()).collect()
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/parser.rs"),
+        r#"
+use crate::tokenizer::tokenize_expression;
+
+pub fn parse_ast_tokens(src: &str) -> usize {
+    tokenize_expression(src).len()
+}
+"#,
+    )
+    .unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "initial parser"]);
+
+    let wt_parent = TempDir::new().unwrap();
+    let wt_dir = wt_parent.path().join("wt1");
+    git(
+        dir.path(),
+        &["worktree", "add", wt_dir.to_str().unwrap(), "-b", "wt-branch"],
+    );
+
+    let repo = GitRepo::open(&wt_dir).unwrap();
+    let db_path = repo.ensure_lattice_dir().unwrap();
+    assert!(db_path.parent().unwrap().exists());
+
+    // Calling ensure_lattice_dir twice should not duplicate `.lattice/` in exclude
+    let _ = repo.ensure_lattice_dir().unwrap();
+    let exclude_path = repo.common_git_dir().join("info/exclude");
+    let exclude_txt = fs::read_to_string(&exclude_path).unwrap();
+    assert_eq!(
+        exclude_txt.lines().filter(|l| l.trim() == ".lattice/").count(),
+        1
+    );
+
+    let mut store = Store::open(&db_path).unwrap();
+    let embedder = DeterministicFeatureHasherEmbedder::new(256);
+    let q = run_query(
+        &repo,
+        &mut store,
+        &embedder,
+        "parse ast tokens",
+        &QueryOptions {
+            top_k: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!q.results.is_empty());
+    assert_eq!(q.results[0].symbol_name, "parse_ast_tokens");
+    assert!(
+        q.results[0]
+            .imports
+            .iter()
+            .any(|i| i.contains("tokenize_expression"))
+    );
+    assert!(
+        q.results[0]
+            .neighbor_files
+            .contains(&"src/tokenizer.rs".to_string())
+    );
+}
+
+#[test]
+fn parse_error_and_non_utf8_resilience() {
+    let dir = init_repo();
+    commit_file(
+        dir.path(),
+        "src/broken.rs",
+        b"pub fn valid_fn() -> i32 { 1 }\npub fn broken_fn( { let x = ;;; }\n",
+        "broken rust",
+    );
+    commit_file(
+        dir.path(),
+        "pkg/binary_nul.py",
+        b"\x00\xff\xfe\x00def fake(): pass\n",
+        "binary nul py",
+    );
+
+    let repo = GitRepo::open(dir.path()).unwrap();
+    let db_path = repo.ensure_lattice_dir().unwrap();
+    let mut store = Store::open(&db_path).unwrap();
+    let embedder = DeterministicFeatureHasherEmbedder::new(256);
+
+    let q = run_query(
+        &repo,
+        &mut store,
+        &embedder,
+        "valid function",
+        &QueryOptions {
+            top_k: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(q.parse_errors >= 2);
+    assert!(q.results.iter().any(|r| r.symbol_name == "valid_fn"));
+}
+
+#[test]
+fn mcp_stdio_json_rpc_roundtrip() {
+    let dir = init_repo();
+    commit_file(
+        dir.path(),
+        "src/lib.rs",
+        b"pub fn encrypt_payload(data: &[u8]) -> usize { data.len() }\n",
+        "v1",
+    );
+    commit_file(
+        dir.path(),
+        "src/lib.rs",
+        b"pub fn encrypt_payload(data: &[u8]) -> usize { if data.is_empty() { return 0; } data.len() * 2 }\n",
+        "v2",
+    );
+
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let mut child = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn lattice mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        json!({
+            "jsonrpc":"2.0",
+            "id":3,
+            "method":"tools/call",
+            "params":{
+                "name":"query_semantic_graph",
+                "arguments":{"query":"encrypt payload","rev":"HEAD","top_k":3}
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0",
+            "id":4,
+            "method":"tools/call",
+            "params":{
+                "name":"get_semantic_drift",
+                "arguments":{"rev_range":"HEAD~1..HEAD"}
+            }
+        }),
+    ];
+
+    for req in &requests {
+        writeln!(stdin, "{}", serde_json::to_string(req).unwrap()).unwrap();
+    }
+    stdin.flush().unwrap();
+    drop(stdin);
+
+    let mut responses = Vec::new();
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        responses.push(v);
+        line.clear();
+    }
+
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    assert_eq!(responses.len(), 4, "notification must not emit response");
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[0]["result"]["serverInfo"]["name"], "lattice");
+
+    let tools = responses[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+
+    let q_text = responses[2]["result"]["content"][0]["text"].as_str().unwrap();
+    let q_json: Value = serde_json::from_str(q_text).unwrap();
+    assert_eq!(q_json["results"][0]["symbol_name"], "encrypt_payload");
+
+    let d_text = responses[3]["result"]["content"][0]["text"].as_str().unwrap();
+    let d_json: Value = serde_json::from_str(d_text).unwrap();
+    assert_eq!(d_json["entries"][0]["symbol_name"], "encrypt_payload");
+    assert_eq!(d_json["entries"][0]["status"], "modified");
+}
+
+#[test]
+fn decorated_python_and_attributed_rust_moves_into_colliding_names() {
+    let dir = init_repo();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::create_dir_all(dir.path().join("pkg")).unwrap();
+
+    fs::write(
+        dir.path().join("pkg/src_mod.py"),
+        r#"
+def keep_src():
+    return 1
+
+@app.command(name="run")
+def main(value: int, scale: int) -> int:
+    total = value * scale
+    if total > 10:
+        return total - 1
+    return total
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("pkg/dst_mod.py"),
+        r#"
+def main():
+    return "existing_destination_main"
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.path().join("src/a.rs"),
+        r#"
+pub fn stay_in_a() -> i32 { 7 }
+
+#[inline]
+#[cfg(not(test))]
+pub fn build(seed: i32, limit: i32) -> i32 {
+    let acc = seed * 3 + 1;
+    if acc > limit { limit } else { acc }
+}
+
+pub fn refactor_and_tweak(alpha: i32, beta: i32, gamma: i32) -> i32 {
+    let step1 = alpha + beta;
+    let step2 = step1 * gamma;
+    if step2 > 100 {
+        return step2 - 10;
+    }
+    step2 + 5
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/b.rs"),
+        r#"
+pub fn build() -> i32 { 999 }
+"#,
+    )
+    .unwrap();
+
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "before colliding moves"]);
+
+    // Move decorated `main` into `dst_mod.py` (which ALREADY has `main`!)
+    // Move attributed `build` into `b.rs` (REPLACING `b.rs`'s old `build`!)
+    // Move & slightly edit `refactor_and_tweak` into `b.rs`
+    fs::write(dir.path().join("pkg/src_mod.py"), "def keep_src():\n    return 1\n").unwrap();
+    fs::write(
+        dir.path().join("pkg/dst_mod.py"),
+        r#"
+def main():
+    return "existing_destination_main"
+
+@app.command(name="run")
+def main(
+    value: int,
+    scale: int,
+) -> int:
+    # moved with formatting & comment
+    total = value * scale
+    if total > 10:
+        return total - 1
+    return total
+"#,
+    )
+    .unwrap();
+
+    fs::write(dir.path().join("src/a.rs"), "pub fn stay_in_a() -> i32 { 7 }\n").unwrap();
+    fs::write(
+        dir.path().join("src/b.rs"),
+        r#"
+#[inline]
+/// moved attributed build
+#[cfg(not(test))]
+pub fn build(seed: i32, limit: i32) -> i32 {
+    let acc = seed * 3 + 1;
+    if acc > limit { limit } else { acc }
+}
+
+pub fn refactor_and_tweak(alpha: i32, beta: i32, gamma: i32) -> i32 {
+    let step1 = alpha + beta;
+    let step2 = step1 * gamma;
+    if step2 > 100 {
+        return step2 - 10;
+    }
+    step2 + 42
+}
+"#,
+    )
+    .unwrap();
+
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "after colliding moves"]);
+
+    let repo = GitRepo::open(dir.path()).unwrap();
+    let db_path = repo.ensure_lattice_dir().unwrap();
+    let mut store = Store::open(&db_path).unwrap();
+    let embedder = DeterministicFeatureHasherEmbedder::new(256);
+
+    let report = run_drift(&repo, &mut store, &embedder, "HEAD~1..HEAD").unwrap();
+
+    let moved_py = report
+        .entries
+        .iter()
+        .find(|e| e.symbol_name == "main" && e.status == DriftStatus::Moved)
+        .expect("decorated Python main must be detected as Moved despite destination collision");
+    assert_eq!(moved_py.old_path.as_deref(), Some("pkg/src_mod.py"));
+    assert_eq!(moved_py.path, "pkg/dst_mod.py");
+    assert_eq!(moved_py.semantic_drift, 0.0);
+
+    let moved_rs = report
+        .entries
+        .iter()
+        .find(|e| e.symbol_name == "build" && e.status == DriftStatus::Moved)
+        .expect("attributed Rust build must be detected as Moved despite destination collision");
+    assert_eq!(moved_rs.old_path.as_deref(), Some("src/a.rs"));
+    assert_eq!(moved_rs.path, "src/b.rs");
+    assert_eq!(moved_rs.semantic_drift, 0.0);
+
+    let moved_mod = report
+        .entries
+        .iter()
+        .find(|e| e.symbol_name == "refactor_and_tweak")
+        .expect("refactor_and_tweak must match across files");
+    assert_eq!(moved_mod.status, DriftStatus::MovedAndModified);
+    assert_eq!(moved_mod.old_path.as_deref(), Some("src/a.rs"));
+    assert_eq!(moved_mod.path, "src/b.rs");
+    assert!(moved_mod.semantic_drift > 0.0 && moved_mod.semantic_drift < 0.25);
+}
+
+#[derive(Default)]
+struct MockEmbedLog {
+    batch_sizes: Vec<usize>,
+    auth_headers: Vec<String>,
+    inputs: Vec<String>,
+}
+
+#[test]
+fn batched_http_neural_embedder_matryoshka_and_model_isolation() {
+    let dir = init_repo();
+    let mut code = String::new();
+    for i in 0..130 {
+        code.push_str(&format!(
+            "pub fn compute_metric_{i}(x: i32) -> i32 {{ x + {i} }}\n"
+        ));
+    }
+    commit_file(dir.path(), "src/lib.rs", code.as_bytes(), "130 functions");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log = Arc::new(Mutex::new(MockEmbedLog::default()));
+    let log_srv = Arc::clone(&log);
+
+    // Serve 5 requests total: 1 query + 3 doc batches (64, 64, 2) for 64-dim, then 1 query + 3 doc batches for 32-dim = 8 requests.
+    let handle = std::thread::spawn(move || {
+        for _ in 0..8 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = stream.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                } else if k.eq_ignore_ascii_case("authorization") {
+                                    log_srv.lock().unwrap().auth_headers.push(v.trim().to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_len {
+                        break;
+                    }
+                }
+            }
+            let he = header_end.unwrap();
+            let body_val: Value = serde_json::from_slice(&buf[he..he + content_len]).unwrap();
+            let inputs = body_val["input"].as_array().unwrap();
+            {
+                let mut g = log_srv.lock().unwrap();
+                g.batch_sizes.push(inputs.len());
+                for item in inputs {
+                    g.inputs.push(item.as_str().unwrap().to_string());
+                }
+            }
+
+            let mut data = Vec::with_capacity(inputs.len());
+            for (idx, item) in inputs.iter().enumerate() {
+                let s = item.as_str().unwrap();
+                let mut vec = vec![0.0_f32; 128];
+                for (b_i, &b) in s.as_bytes().iter().enumerate() {
+                    vec[(b as usize + b_i) % 128] += 1.0;
+                }
+                data.push(json!({ "index": idx, "embedding": vec }));
+            }
+            let resp_body = serde_json::to_string(&json!({ "data": data })).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let url = format!("http://{addr}/v1/embeddings");
+    let repo = GitRepo::open(dir.path()).unwrap();
+    let db_path = repo.ensure_lattice_dir().unwrap();
+    let mut store = Store::open(&db_path).unwrap();
+
+    // First run: nomic-embed-text with Matryoshka truncation to 64 dims
+    let emb64 = OpenAICompatibleEmbedder::new(
+        url.clone(),
+        "nomic-embed-text".to_string(),
+        Some("secret-token".to_string()),
+        Some(64),
+    );
+    let q64 = run_query(
+        &repo,
+        &mut store,
+        &emb64,
+        "compute metric 42",
+        &QueryOptions {
+            top_k: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(q64.total_symbols, 130);
+    assert_eq!(q64.retrieval_mode, "exact_neural");
+    assert_eq!(q64.results.len(), 5);
+
+    // Second run with different target_dims (32) must isolate (model_id, 32) from (model_id, 64)
+    let emb32 = OpenAICompatibleEmbedder::new(
+        url,
+        "nomic-embed-text".to_string(),
+        Some("secret-token".to_string()),
+        Some(32),
+    );
+    let q32 = run_query(
+        &repo,
+        &mut store,
+        &emb32,
+        "compute metric 42",
+        &QueryOptions {
+            top_k: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(q32.total_symbols, 130);
+    assert_eq!(q32.retrieval_mode, "exact_neural");
+    assert_eq!(q32.results.len(), 5);
+
+    handle.join().unwrap();
+
+    let recorded = log.lock().unwrap();
+    // Each run makes 1 query call (len 1) + 3 batched document calls (64, 64, 2)
+    assert_eq!(recorded.batch_sizes, vec![1, 64, 64, 2, 1, 64, 64, 2]);
+    assert!(recorded.auth_headers.iter().all(|h| h == "Bearer secret-token"));
+    assert!(recorded.inputs.iter().any(|s| s.starts_with("search_query: compute metric 42")));
+    assert!(recorded.inputs.iter().any(|s| s.starts_with("search_document: ")));
+}
+
+fn spawn_mock_embed_server(
+    max_requests: usize,
+    fail_on_request_index: Option<usize>,
+) -> (String, Arc<Mutex<MockEmbedLog>>, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log = Arc::new(Mutex::new(MockEmbedLog::default()));
+    let log_srv = Arc::clone(&log);
+
+    let handle = std::thread::spawn(move || {
+        for req_idx in 0..max_requests {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = stream.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_len {
+                        break;
+                    }
+                }
+            }
+            let he = header_end.unwrap();
+            let body_val: Value = serde_json::from_slice(&buf[he..he + content_len]).unwrap();
+            let inputs = body_val["input"].as_array().unwrap();
+            {
+                let mut g = log_srv.lock().unwrap();
+                g.batch_sizes.push(inputs.len());
+                for item in inputs {
+                    g.inputs.push(item.as_str().unwrap().to_string());
+                }
+            }
+
+            if fail_on_request_index == Some(req_idx) {
+                let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror";
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                continue;
+            }
+
+            let mut data = Vec::with_capacity(inputs.len());
+            for (idx, item) in inputs.iter().enumerate() {
+                let s = item.as_str().unwrap();
+                let mut vec = vec![0.0_f32; 64];
+                for (b_i, &b) in s.as_bytes().iter().enumerate() {
+                    vec[(b as usize + b_i) % 64] += 1.0;
+                }
+                data.push(json!({ "index": idx, "embedding": vec }));
+            }
+            let resp_body = serde_json::to_string(&json!({ "data": data })).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    (format!("http://{addr}/v1/embeddings"), log, handle)
+}
+
+#[test]
+fn incremental_batch_persistence_survives_http_500() {
+    let dir = init_repo();
+    let mut code = String::new();
+    for i in 0..150 {
+        code.push_str(&format!(
+            "pub fn batch_worker_{i}(v: i32) -> i32 {{ v + {i} }}\n"
+        ));
+    }
+    commit_file(dir.path(), "src/lib.rs", code.as_bytes(), "150 functions");
+
+    // Batches: req 0 = 64, req 1 = 64, req 2 = 22 -> fail on req 2 (HTTP 500), then retry serves req 3 (22)
+    let (url, log, handle) = spawn_mock_embed_server(4, Some(2));
+    let repo = GitRepo::open(dir.path()).unwrap();
+    let db_path = repo.ensure_lattice_dir().unwrap();
+    let mut store = Store::open(&db_path).unwrap();
+    let emb = OpenAICompatibleEmbedder::new(url, "test-code-emb".to_string(), None, Some(64));
+
+    let err = run_index(&repo, &mut store, &emb, "HEAD", false);
+    assert!(err.is_err(), "expected HTTP 500 error on 3rd batch");
+
+    // Verify 128 vectors were already persisted incrementally before the failure
+    let syms = store
+        .get_symbols_for_blobs(
+            &repo
+                .list_source_blobs("HEAD")
+                .unwrap()
+                .into_iter()
+                .map(|b| b.oid)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    let norms: Vec<String> = syms
+        .values()
+        .flatten()
+        .map(|s| s.norm_hash.clone())
+        .collect();
+    let persisted = store
+        .get_vector_key_set(&norms, "test-code-emb", Some(64))
+        .unwrap();
+    assert_eq!(persisted.len(), 128);
+
+    // Retry must only embed the remaining 22 symbols in 1 HTTP call
+    let report = run_index(&repo, &mut store, &emb, "HEAD", false).unwrap();
+    assert_eq!(report.vectors_cached, 128);
+    assert_eq!(report.vectors_embedded, 22);
+
+    handle.join().unwrap();
+    let recorded = log.lock().unwrap();
+    assert_eq!(recorded.batch_sizes, vec![64, 64, 22, 22]);
+}
+
+#[test]
+fn two_stage_cold_neural_query_and_explicit_index() {
+    let dir = init_repo();
+    let mut code = String::new();
+    for i in 0..320 {
+        code.push_str(&format!(
+            "pub fn symbol_handler_{i}(x: i32) -> i32 {{ x * 2 + {i} }}\n"
+        ));
+    }
+    commit_file(dir.path(), "src/lib.rs", code.as_bytes(), "320 functions");
+
+    // Expected calls:
+    // 1) cold two-stage query: 1 query + 4 doc batches (64*4 = 256) = 5 requests
+    // 2) explicit run_index: 1 doc batch of remaining 64 symbols = 1 request
+    // 3) warm repeat query ("symbol handler 42"): hits `query_vectors` -> 0 requests!
+    // 4) warm novel query ("symbol handler 99"): 1 query + 0 doc batches = 1 request
+    // Total = 7 requests
+    let (url, log, handle) = spawn_mock_embed_server(7, None);
+    let repo = GitRepo::open(dir.path()).unwrap();
+    let db_path = repo.ensure_lattice_dir().unwrap();
+    let mut store = Store::open(&db_path).unwrap();
+    let emb = OpenAICompatibleEmbedder::new(url, "test-code-emb".to_string(), None, Some(64));
+
+    let q_cold = run_query(
+        &repo,
+        &mut store,
+        &emb,
+        "symbol handler 42",
+        &QueryOptions {
+            top_k: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(q_cold.total_symbols, 320);
+    assert_eq!(q_cold.retrieval_mode, "two_stage_neural");
+    assert_eq!(q_cold.results.len(), 5);
+
+    let idx_report = run_index(&repo, &mut store, &emb, "HEAD", false).unwrap();
+    assert_eq!(idx_report.vectors_cached, 256);
+    assert_eq!(idx_report.vectors_embedded, 64);
+
+    // Repeat query must hit `query_vectors` without contacting the HTTP server.
+    let q_cached = run_query(
+        &repo,
+        &mut store,
+        &emb,
+        "symbol handler 42",
+        &QueryOptions {
+            top_k: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(q_cached.retrieval_mode, "exact_neural");
+    assert_eq!(log.lock().unwrap().batch_sizes.len(), 6);
+
+    // Novel query embeds 1 query vector via HTTP against cached symbol_vectors.
+    let q_warm_novel = run_query(
+        &repo,
+        &mut store,
+        &emb,
+        "symbol handler 99",
+        &QueryOptions {
+            top_k: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(q_warm_novel.retrieval_mode, "exact_neural");
+
+    handle.join().unwrap();
+    let recorded = log.lock().unwrap();
+    assert_eq!(recorded.batch_sizes, vec![1, 64, 64, 64, 64, 64, 1]);
+}
+
+#[test]
+fn test_symbol_downweighting_and_flags() {
+    let dir = init_repo();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::create_dir_all(dir.path().join("tests")).unwrap();
+    fs::write(
+        dir.path().join("src/walk.rs"),
+        r#"
+pub fn ignore_hidden_files_walk(ignore_hidden: bool, gitignore: bool) -> bool {
+    ignore_hidden && gitignore
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/tests.rs"),
+        r#"
+#[test]
+fn test_ignore_hidden_files_and_gitignore_rules_during_directory_walk() {
+    let ignore_hidden = true;
+    let gitignore = true;
+    let directory_walk = ignore_hidden && gitignore;
+    assert!(directory_walk);
+}
+"#,
+    )
+    .unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "walk and test"]);
+
+    let repo = GitRepo::open(dir.path()).unwrap();
+    let db_path = repo.ensure_lattice_dir().unwrap();
+    let mut store = Store::open(&db_path).unwrap();
+    let embedder = DeterministicFeatureHasherEmbedder::new(256);
+
+    // First verify raw scores without downweighting: the verbose test wins raw cosine
+    let q_raw = run_query(
+        &repo,
+        &mut store,
+        &embedder,
+        "ignore hidden files and gitignore rules during directory walk",
+        &QueryOptions {
+            top_k: 5,
+            include_tests: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(q_raw.results[0].is_test, "with --include-tests, verbose test ranks first");
+
+    // Default ranking applies 0.85x multiplier to test symbols -> production ranks #1!
+    let q_default = run_query(
+        &repo,
+        &mut store,
+        &embedder,
+        "ignore hidden files and gitignore rules during directory walk",
+        &QueryOptions {
+            top_k: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!q_default.results[0].is_test, "production symbol must rank #1 by default");
+    assert_eq!(q_default.results[0].symbol_name, "ignore_hidden_files_walk");
+
+    // --no-tests excludes test symbols completely
+    let q_no_tests = run_query(
+        &repo,
+        &mut store,
+        &embedder,
+        "ignore hidden files and gitignore rules during directory walk",
+        &QueryOptions {
+            top_k: 5,
+            no_tests: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(q_no_tests.results.len(), 1);
+    assert!(!q_no_tests.results[0].is_test);
+}
+
+#[test]
+fn lazy_llama_embedder_skips_gguf_load_on_warm_drift_and_cached_query() {
+    use lattice::ast::parse_blob_thread_local_with_path;
+    use lattice::embed::quantize_f32_to_i8;
+    use lattice::llama_embed::{LazyLlamaEmbedder, ModelManifest, PoolingStrategy};
+
+    let models_dir = TempDir::new().unwrap();
+    let model_dir = models_dir.path().join("dummy-lazy-4");
+    fs::create_dir_all(&model_dir).unwrap();
+    let manifest = ModelManifest {
+        name: "dummy-lazy-4".to_string(),
+        source: "offline/dummy".to_string(),
+        gguf_file: "model.gguf".to_string(),
+        pooling: PoolingStrategy::Cls,
+        dims: 4,
+        matryoshka_dims: None,
+        max_tokens: 512,
+        query_prefix: String::new(),
+        doc_prefix: String::new(),
+    };
+    fs::write(
+        model_dir.join("lattice_model.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    // Corrupt GGUF ensures ANY attempt to load weights fails loudly!
+    fs::write(model_dir.join("model.gguf"), b"NOT_A_VALID_GGUF_FILE").unwrap();
+    fs::write(models_dir.path().join("active_model"), "dummy-lazy-4\n").unwrap();
+
+    let repo_dir = init_repo();
+    let src_v1 = b"pub fn auth_token(x: i32) -> i32 { return x; }\npub fn parse_walk(y: i32) -> i32 { return y; }\n";
+    let src_v2 = b"pub fn auth_token(x: i32) -> i32 { if x == 0 { return 1; } return x; }\npub fn parse_walk(y: i32) -> i32 { return y; }\n";
+    commit_file(repo_dir.path(), "src/auth.rs", src_v1, "initial");
+    commit_file(repo_dir.path(), "src/auth.rs", src_v2, "update auth_token");
+
+    let repo = GitRepo::open(repo_dir.path()).unwrap();
+    let db_path = repo.ensure_lattice_dir().unwrap();
+    let mut store = Store::open(&db_path).unwrap();
+
+    // Seed symbol_vectors and query_vectors for both commits + the query string
+    let p1 = parse_blob_thread_local_with_path("rust", "src/auth.rs", src_v1).unwrap();
+    let p2 = parse_blob_thread_local_with_path("rust", "src/auth.rs", src_v2).unwrap();
+    let qv_a = quantize_f32_to_i8(&[1.0_f32, 0.0, 0.0, 0.0]);
+    let qv_b = quantize_f32_to_i8(&[0.0_f32, 1.0, 0.0, 0.0]);
+    let mut sym_vecs = Vec::new();
+    for sym in p1.symbols.iter().chain(p2.symbols.iter()) {
+        let vec = if sym.symbol_name == "auth_token" { qv_a.clone() } else { qv_b.clone() };
+        sym_vecs.push((sym.norm_hash.clone(), vec));
+    }
+    store
+        .put_quantized_vectors_batch("dummy-lazy-4", 4, &sym_vecs)
+        .unwrap();
+
+    let query_str = "auth token";
+    let qh = blake3::hash(query_str.as_bytes());
+    store
+        .put_query_vector(qh.as_bytes(), "dummy-lazy-4", 4, &qv_a)
+        .unwrap();
+
+    let lazy = LazyLlamaEmbedder::from_dir(&model_dir).unwrap();
+    assert!(!lazy.is_loaded(), "from_dir must not load GGUF eagerly");
+
+    let q_rep = run_query(
+        &repo,
+        &mut store,
+        &lazy,
+        query_str,
+        &QueryOptions {
+            top_k: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!lazy.is_loaded(), "cached query_vectors + exact_neural must NOT load GGUF");
+    assert_eq!(q_rep.model_id, "dummy-lazy-4");
+    assert_eq!(q_rep.results[0].symbol_name, "auth_token");
+
+    let d_rep = run_drift(&repo, &mut store, &lazy, "HEAD~1..HEAD").unwrap();
+    assert!(!lazy.is_loaded(), "warm drift with 0 missing symbols must NOT load GGUF");
+    assert_eq!(d_rep.model_id, "dummy-lazy-4");
+    assert_eq!(d_rep.entries[0].symbol_name, "auth_token");
+
+    drop(store);
+
+    // Also verify CLI process succeeds without loading the corrupt GGUF!
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    for args in [
+        vec!["--repo", repo_dir.path().to_str().unwrap(), "query", query_str, "--rev", "HEAD", "--top-k", "2", "--json"],
+        vec!["--repo", repo_dir.path().to_str().unwrap(), "drift", "HEAD~1..HEAD", "--json"],
+    ] {
+        let out = Command::new(bin)
+            .args(&args)
+            .env("LATTICE_MODELS_DIR", models_dir.path())
+            .env_remove("EMBEDDING_URL")
+            .env_remove("LATTICE_NO_LOCAL_MODEL")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "CLI {:?} unexpectedly attempted GGUF load or failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn llama_gguf_model_registry_import_use_remove_and_cpu_metal() {
+    let gguf_src = std::env::var("LATTICE_TEST_GGUF")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.exists())
+        .or_else(|| {
+            lattice::model_registry::models_root_dir()
+                .ok()
+                .map(|r| r.join("bge-small").join("model.gguf"))
+                .filter(|p| p.exists())
+        });
+    let Some(gguf_path) = gguf_src else {
+        eprintln!("skipping real-GGUF CLI test (no bge-small/model.gguf installed yet)");
+        return;
+    };
+
+    let models_dir = TempDir::new().unwrap();
+    let repo_dir = init_repo();
+    commit_file(
+        repo_dir.path(),
+        "src/auth.rs",
+        b"pub fn auth_token(x: i32) -> i32 { return x; }\npub fn parse_walk(y: i32) -> i32 { return y; }\n",
+        "initial",
+    );
+    commit_file(
+        repo_dir.path(),
+        "src/auth.rs",
+        b"pub fn auth_token(x: i32) -> i32 { if x == 0 { return 1; } return x; }\npub fn parse_walk(y: i32) -> i32 { return y; }\n",
+        "update auth_token",
+    );
+
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let run_lat = |args: &[&str]| {
+        Command::new(bin)
+            .args(args)
+            .env("LATTICE_MODELS_DIR", models_dir.path())
+            .env_remove("EMBEDDING_URL")
+            .env_remove("LATTICE_NO_LOCAL_MODEL")
+            .output()
+            .expect("spawn lattice")
+    };
+
+    // 1. `lat model import <gguf> --symlink --dims 256`
+    let imp = run_lat(&[
+        "model",
+        "import",
+        gguf_path.to_str().unwrap(),
+        "--name",
+        "test-bge-q8",
+        "--pooling",
+        "cls",
+        "--dims",
+        "256",
+        "--symlink",
+        "--json",
+    ]);
+    assert!(imp.status.success(), "import failed: {}", String::from_utf8_lossy(&imp.stderr));
+    let imp_json: Value = serde_json::from_slice(&imp.stdout).unwrap();
+    assert_eq!(imp_json["name"], "test-bge-q8");
+    assert_eq!(imp_json["matryoshka_dims"], 256);
+    assert_eq!(imp_json["active"], true);
+
+    // 2. `list` & `use`
+    let ls = run_lat(&["model", "list", "--json"]);
+    assert!(ls.status.success());
+    let listed: Vec<Value> = serde_json::from_slice(&ls.stdout).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(run_lat(&["model", "use", "test-bge-q8"]).status.success());
+
+    // 3. `lat --device cpu query` followed by `lat --device metal query` (or warm cache check) & `lat drift`
+    let q_cpu = run_lat(&[
+        "--device",
+        "cpu",
+        "--repo",
+        repo_dir.path().to_str().unwrap(),
+        "query",
+        "auth token",
+        "--rev",
+        "HEAD",
+        "--top-k",
+        "2",
+        "--json",
+    ]);
+    assert!(q_cpu.status.success(), "cpu query failed: {}", String::from_utf8_lossy(&q_cpu.stderr));
+    let qc_json: Value = serde_json::from_slice(&q_cpu.stdout).unwrap();
+    assert_eq!(qc_json["model_id"], "test-bge-q8");
+    assert_eq!(qc_json["retrieval_mode"], "exact_neural");
+
+    #[cfg(target_os = "macos")]
+    {
+        let q_metal = run_lat(&[
+            "--device",
+            "metal",
+            "--repo",
+            repo_dir.path().to_str().unwrap(),
+            "query",
+            "parse walk",
+            "--rev",
+            "HEAD",
+            "--top-k",
+            "2",
+            "--json",
+        ]);
+        assert!(q_metal.status.success(), "metal query failed: {}", String::from_utf8_lossy(&q_metal.stderr));
+    }
+
+    let d_out = run_lat(&[
+        "--repo",
+        repo_dir.path().to_str().unwrap(),
+        "drift",
+        "HEAD~1..HEAD",
+        "--json",
+    ]);
+    assert!(d_out.status.success(), "drift failed: {}", String::from_utf8_lossy(&d_out.stderr));
+    let d_json: Value = serde_json::from_slice(&d_out.stdout).unwrap();
+    assert_eq!(d_json["model_id"], "test-bge-q8");
+    assert_eq!(d_json["entries"][0]["symbol_name"], "auth_token");
+
+    // 4. `remove` falls back cleanly to lexical hashing
+    assert!(run_lat(&["model", "remove", "test-bge-q8"]).status.success());
+    let q_fb = run_lat(&[
+        "--repo",
+        repo_dir.path().to_str().unwrap(),
+        "query",
+        "auth token",
+        "--rev",
+        "HEAD",
+        "--json",
+    ]);
+    assert!(q_fb.status.success());
+    let q_fb_json: Value = serde_json::from_slice(&q_fb.stdout).unwrap();
+    assert_eq!(q_fb_json["model_id"], "det-fhash-v2-256");
+    assert_eq!(q_fb_json["retrieval_mode"], "lexical");
+}
+
+#[cfg(all(
+    feature = "lang-rust",
+    feature = "lang-python",
+    not(feature = "lang-typescript")
+))]
+#[test]
+fn default_build_lists_only_rust_and_python_and_ignores_other_extensions() {
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let out = Command::new(bin).args(["languages", "--json"]).output().unwrap();
+    assert!(out.status.success());
+    let json_val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json_val["mode"], "default");
+    assert_eq!(json_val["language_ids"], json!(["python", "rust"]));
+
+    let dir = init_repo();
+    commit_file(dir.path(), "src/lib.rs", b"pub fn alpha() -> i32 { 1 }\n", "rs");
+    commit_file(dir.path(), "pkg/app.py", b"def beta():\n    return 2\n", "py");
+    commit_file(dir.path(), "web/index.ts", b"export function gamma() { return 3; }\n", "ts");
+    commit_file(dir.path(), "cmd/main.go", b"package main\nfunc delta() int { return 4 }\n", "go");
+    commit_file(dir.path(), "infra/main.tf", b"resource \"null_resource\" \"x\" {}\n", "tf");
+
+    let repo = GitRepo::open(dir.path()).unwrap();
+    let db_path = repo.ensure_lattice_dir().unwrap();
+    let mut store = Store::open(&db_path).unwrap();
+    let embedder = DeterministicFeatureHasherEmbedder::new(256);
+    let idx = run_index(&repo, &mut store, &embedder, "HEAD", false).unwrap();
+    assert_eq!(idx.total_files, 2);
+    assert_eq!(idx.total_symbols, 2);
+}
+
+#[cfg(feature = "all-languages")]
+mod all_languages_tests {
+    use super::*;
+    use lattice::ast::parse_blob_for_path;
+    use std::collections::HashSet;
+
+    fn assert_drift_zero_for_reformat(path: &str, v1: &[u8], v2: &[u8], expected_sym: &str) {
+        let dir = init_repo();
+        commit_file(dir.path(), path, v1, "v1");
+        commit_file(dir.path(), path, v2, "reformat");
+
+        let repo = GitRepo::open(dir.path()).unwrap();
+        let db_path = repo.ensure_lattice_dir().unwrap();
+        let mut store = Store::open(&db_path).unwrap();
+        let embedder = DeterministicFeatureHasherEmbedder::new(256);
+
+        let report = run_drift(&repo, &mut store, &embedder, "HEAD~1..HEAD").unwrap();
+        assert_eq!(
+            report.parse_errors, 0,
+            "unexpected parse error for {path}"
+        );
+        let entry = report
+            .entries
+            .iter()
+            .find(|e| e.symbol_name == expected_sym)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected symbol '{expected_sym}' in drift for {path}; entries={:?}",
+                    report
+                        .entries
+                        .iter()
+                        .map(|e| (&e.symbol_name, &e.status))
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(
+            entry.status,
+            DriftStatus::FormattingOnly,
+            "expected FormattingOnly for {path}:{expected_sym}, got {:?} (drift={})",
+            entry.status,
+            entry.semantic_drift
+        );
+        assert_eq!(entry.semantic_drift, 0.0);
+    }
+
+    #[test]
+    fn cli_languages_reports_all_25_extractors() {
+        let bin = env!("CARGO_BIN_EXE_lattice");
+        let out = Command::new(bin).args(["languages", "--json"]).output().unwrap();
+        assert!(out.status.success());
+        let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(val["mode"], "all-languages");
+        let ids: HashSet<String> = val["language_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        for expected in [
+            "rust", "python", "typescript", "tsx", "go", "c", "cpp", "swift", "kotlin", "dart",
+            "java", "csharp", "php", "ruby", "scala", "sql", "proto", "graphql", "bash",
+            "terraform", "yaml", "json", "toml", "dockerfile", "markdown",
+        ] {
+            assert!(ids.contains(expected), "missing extractor '{expected}'");
+        }
+    }
+
+    #[test]
+    fn typescript_tsx_and_go_extraction_drift_and_tests() {
+        let ts_v1 = br#"
+import { Token } from "./types";
+export interface AuthConfig { secret: string; }
+export type UserId = string;
+export enum Role { Admin = "admin", User = "user" }
+export function* iterTokens(items: Token[]) { yield* items; }
+export const verifyArrow = (a: number, b: number): number => { return a + b; };
+export class AuthService {
+    verify(tok: string): boolean { return tok.length > 0; }
+}
+"#;
+        let ts_v2 = br#"
+import { Token } from "./types";
+export interface AuthConfig { secret: string; }
+export type UserId = string;
+export enum Role { Admin = "admin", User = "user" }
+export function* iterTokens(items: Token[]) { yield* items; }
+// reformatted arrow function
+export const verifyArrow = (
+    a: number,
+    b: number,
+): number => {
+    /* inline comment */
+    return a + b;
+};
+export class AuthService {
+    verify(tok: string): boolean { return tok.length > 0; }
+}
+"#;
+        let parsed = parse_blob_for_path("src/auth.ts", ts_v1).unwrap();
+        assert!(!parsed.had_errors);
+        let names: HashSet<&str> = parsed.symbols.iter().map(|s| s.symbol_name.as_str()).collect();
+        for n in [
+            "AuthConfig",
+            "UserId",
+            "Role",
+            "iterTokens",
+            "verifyArrow",
+            "AuthService",
+            "AuthService.verify",
+        ] {
+            assert!(names.contains(n), "missing TS symbol {n}: {names:?}");
+        }
+        assert!(parsed.imports.contains(&"./types".to_string()));
+        assert_drift_zero_for_reformat("src/auth.ts", ts_v1, ts_v2, "verifyArrow");
+
+        let tsx = br#"
+import React from "react";
+export function UserCard({ name }: { name: string }) {
+    return <div>{name}</div>;
+}
+"#;
+        let tsx_parsed = parse_blob_for_path("src/UserCard.test.tsx", tsx).unwrap();
+        assert!(!tsx_parsed.had_errors);
+        assert!(tsx_parsed.symbols.iter().any(|s| s.symbol_name == "UserCard" && s.is_test));
+
+        let go_v1 = br#"
+package server
+
+import (
+    "context"
+    "myapp/internal/auth"
+)
+
+type Server struct { port int }
+type Handler interface { Serve(ctx context.Context) error }
+
+func NewServer(port int) *Server {
+    return &Server{port: port}
+}
+
+func (s *Server) Start(ctx context.Context) error {
+    return nil
+}
+"#;
+        let go_v2 = br#"
+package server
+
+import (
+    "context"
+    "myapp/internal/auth"
+)
+
+type Server struct { port int }
+type Handler interface { Serve(ctx context.Context) error }
+
+// NewServer constructs a Server
+func NewServer(
+    port int,
+) *Server {
+    // construct
+    return &Server{port: port}
+}
+
+func (s *Server) Start(ctx context.Context) error {
+    return nil
+}
+"#;
+        let go_parsed = parse_blob_for_path("pkg/server.go", go_v1).unwrap();
+        assert!(!go_parsed.had_errors);
+        assert!(go_parsed.imports.contains(&"myapp/internal/auth".to_string()));
+        assert!(go_parsed.symbols.iter().any(|s| s.symbol_name == "Server" && s.kind == "struct"));
+        assert!(go_parsed.symbols.iter().any(|s| s.symbol_name == "Handler" && s.kind == "interface"));
+        assert!(go_parsed.symbols.iter().any(|s| s.symbol_name == "Server.Start" && s.kind == "method"));
+        assert_drift_zero_for_reformat("pkg/server.go", go_v1, go_v2, "NewServer");
+
+        let go_test = parse_blob_for_path("pkg/server_test.go", b"package server\nfunc TestStart(t *testing.T) {}\n").unwrap();
+        assert!(go_test.symbols[0].is_test);
+    }
+
+    #[test]
+    fn enterprise_mobile_and_systems_languages_extract_symbols_and_imports() {
+        // Java
+        let java = br#"
+import java.util.List;
+public class UserRepo {
+    public UserRepo() {}
+    public List<String> findAll() { return List.of(); }
+}
+"#;
+        let jp = parse_blob_for_path("src/test/java/UserRepoTest.java", java).unwrap();
+        assert!(!jp.had_errors);
+        assert!(jp.imports.contains(&"java.util.List".to_string()));
+        assert!(jp.symbols.iter().any(|s| s.symbol_name == "UserRepo" && s.is_test));
+        assert!(jp.symbols.iter().any(|s| s.symbol_name == "UserRepo.findAll" && s.kind == "method"));
+
+        // C#
+        let csharp = br#"
+using System.Collections.Generic;
+namespace App.Auth;
+public record UserDto(string Name);
+public class AuthTests {
+    [Fact]
+    public void CheckLogin() {}
+}
+"#;
+        let csp = parse_blob_for_path("tests/AuthTests.cs", csharp).unwrap();
+        assert!(!csp.had_errors);
+        assert!(csp.imports.contains(&"System.Collections.Generic".to_string()));
+        assert!(csp.symbols.iter().any(|s| s.symbol_name == "App.Auth.UserDto" && s.kind == "record"));
+        assert!(csp.symbols.iter().any(|s| s.symbol_name == "App.Auth.AuthTests.CheckLogin" && s.is_test));
+
+        // Kotlin
+        let kt = br#"
+import kotlinx.coroutines.flow.Flow
+interface TokenStore {
+    fun getToken(): String
+}
+object Registry {
+    fun register() {}
+}
+class AuthTest {
+    @Test
+    fun verify() {}
+}
+"#;
+        let ktp = parse_blob_for_path("src/AuthTest.kt", kt).unwrap();
+        assert!(!ktp.had_errors);
+        assert!(ktp.imports.contains(&"kotlinx.coroutines.flow.Flow".to_string()));
+        assert!(ktp.symbols.iter().any(|s| s.symbol_name == "TokenStore" && s.kind == "interface"));
+        assert!(ktp.symbols.iter().any(|s| s.symbol_name == "Registry" && s.kind == "object"));
+        assert!(ktp.symbols.iter().any(|s| s.symbol_name == "AuthTest.verify" && s.is_test));
+
+        // Swift
+        let swift = br#"
+import Foundation
+protocol Authenticatable { func authenticate() -> Bool }
+struct SessionManager {
+    init() {}
+    func startSession() {}
+}
+"#;
+        let swp = parse_blob_for_path("Sources/Session.swift", swift).unwrap();
+        assert!(!swp.had_errors);
+        assert!(swp.imports.contains(&"Foundation".to_string()));
+        assert!(swp.symbols.iter().any(|s| s.symbol_name == "Authenticatable" && s.kind == "protocol"));
+        assert!(swp.symbols.iter().any(|s| s.symbol_name == "SessionManager.startSession" && s.kind == "method"));
+
+        // Scala
+        let scala = br#"
+import scala.concurrent.Future
+trait Repo { def load(): Future[String] }
+object MainApp { def run(): Unit = () }
+class RepoSpec
+"#;
+        let scp = parse_blob_for_path("src/MainApp.scala", scala).unwrap();
+        assert!(!scp.had_errors);
+        assert!(scp.imports.contains(&"scala.concurrent.Future".to_string()));
+        assert!(scp.symbols.iter().any(|s| s.symbol_name == "Repo" && s.kind == "trait"));
+        assert!(scp.symbols.iter().any(|s| s.symbol_name == "RepoSpec" && s.is_test));
+
+        // PHP
+        let php = br#"<?php
+use App\Services\Hasher;
+interface AuthInterface { public function check(): bool; }
+class Guard implements AuthInterface {
+    public function check(): bool { return true; }
+}
+"#;
+        let phpp = parse_blob_for_path("src/Guard.php", php).unwrap();
+        assert!(!phpp.had_errors);
+        assert!(phpp.imports.contains(&"App\\Services\\Hasher".to_string()));
+        assert!(phpp.symbols.iter().any(|s| s.symbol_name == "AuthInterface" && s.kind == "interface"));
+        assert!(phpp.symbols.iter().any(|s| s.symbol_name == "Guard::check" && s.kind == "method"));
+
+        // Dart
+        let dart = br#"
+import 'package:http/http.dart';
+class ApiClient {
+  ApiClient();
+  Future<void> fetch() async {}
+}
+void main() {}
+"#;
+        let dp = parse_blob_for_path("test/api_client_test.dart", dart).unwrap();
+        assert!(!dp.had_errors);
+        assert!(dp.imports.contains(&"package:http/http.dart".to_string()));
+        assert!(dp.symbols.iter().any(|s| s.symbol_name == "ApiClient" && s.is_test));
+        assert!(dp.symbols.iter().any(|s| s.symbol_name == "ApiClient.fetch" && s.kind == "method"));
+        assert!(dp.symbols.iter().any(|s| s.symbol_name == "main" && s.kind == "function"));
+
+        // C & C++
+        let c_src = br#"
+#include "codec.h"
+struct Packet { int len; };
+int decode_packet(struct Packet *p) { return p->len; }
+"#;
+        let cp = parse_blob_for_path("src/codec.c", c_src).unwrap();
+        assert!(!cp.had_errors);
+        assert!(cp.imports.contains(&"codec.h".to_string()));
+        assert!(cp.symbols.iter().any(|s| s.symbol_name == "Packet" && s.kind == "struct"));
+        assert!(cp.symbols.iter().any(|s| s.symbol_name == "decode_packet"));
+
+        let cpp_v1 = br#"
+#include <vector>
+namespace core {
+enum class Mode { Fast, Safe };
+class Engine {
+public:
+    int step(int x) { return x + 1; }
+};
+}
+"#;
+        let cpp_v2 = br#"
+#include <vector>
+namespace core {
+enum class Mode { Fast, Safe };
+class Engine {
+public:
+    // increment x
+    int step(
+        int x
+    ) {
+        return x + 1;
+    }
+};
+}
+"#;
+        let cppp = parse_blob_for_path("src/engine.cpp", cpp_v1).unwrap();
+        assert!(!cppp.had_errors);
+        assert!(cppp.imports.contains(&"vector".to_string()));
+        assert!(cppp.symbols.iter().any(|s| s.symbol_name == "core::Engine::step"));
+        assert_drift_zero_for_reformat("src/engine.cpp", cpp_v1, cpp_v2, "core::Engine::step");
+
+        // Ruby & Bash
+        let rb = br#"
+require "json"
+require_relative "./helper"
+module Billing
+  class Invoice
+    def self.build(id)
+      id
+    end
+    def total
+      42
+    end
+  end
+end
+"#;
+        let rbp = parse_blob_for_path("spec/invoice_spec.rb", rb).unwrap();
+        assert!(!rbp.had_errors);
+        assert!(rbp.imports.contains(&"json".to_string()));
+        assert!(rbp.imports.contains(&"./helper".to_string()));
+        assert!(rbp.symbols.iter().any(|s| s.symbol_name == "Billing::Invoice::total" && s.is_test));
+        assert!(rbp.symbols.iter().any(|s| s.symbol_name == "Billing::Invoice::self.build"));
+
+        let sh = br#"
+#!/usr/bin/env bash
+source ./common.sh
+. /etc/profile
+deploy_app() {
+    echo "ok"
+}
+"#;
+        let shp = parse_blob_for_path("scripts/deploy.sh", sh).unwrap();
+        assert!(!shp.had_errors);
+        assert!(shp.imports.contains(&"./common.sh".to_string()));
+        assert!(shp.imports.contains(&"/etc/profile".to_string()));
+        assert!(shp.symbols.iter().any(|s| s.symbol_name == "deploy_app"));
+    }
+
+    #[test]
+    fn sql_proto_graphql_extraction_and_drift() {
+        let sql_v1 = br#"
+CREATE TABLE users (id INT PRIMARY KEY, email TEXT);
+CREATE VIEW active_users AS SELECT id FROM users;
+CREATE INDEX idx_users_email ON users (email);
+CREATE FUNCTION count_users() RETURNS INT AS $$ SELECT 1; $$ LANGUAGE SQL;
+"#;
+        let sql_v2 = br#"
+CREATE TABLE users (
+    id INT PRIMARY KEY,
+    email TEXT -- user email
+);
+CREATE VIEW active_users AS SELECT id FROM users;
+CREATE INDEX idx_users_email ON users (email);
+CREATE FUNCTION count_users() RETURNS INT AS $$ SELECT 1; $$ LANGUAGE SQL;
+"#;
+        let sp = parse_blob_for_path("db/schema.sql", sql_v1).unwrap();
+        assert!(!sp.had_errors);
+        assert!(sp.symbols.iter().any(|s| s.symbol_name == "users" && s.kind == "table"));
+        assert!(sp.symbols.iter().any(|s| s.symbol_name == "active_users" && s.kind == "view"));
+        assert!(sp.symbols.iter().any(|s| s.symbol_name == "idx_users_email" && s.kind == "index"));
+        assert!(sp.symbols.iter().any(|s| s.symbol_name == "count_users" && s.kind == "function"));
+        assert_drift_zero_for_reformat("db/schema.sql", sql_v1, sql_v2, "users");
+
+        let proto = br#"
+syntax = "proto3";
+import "google/protobuf/timestamp.proto";
+enum Status { STATUS_UNSPECIFIED = 0; }
+message UserRequest { string id = 1; }
+service UserService {
+    rpc GetUser (UserRequest) returns (UserRequest);
+}
+"#;
+        let pp = parse_blob_for_path("api/user.proto", proto).unwrap();
+        assert!(!pp.had_errors);
+        assert!(pp.imports.contains(&"google/protobuf/timestamp.proto".to_string()));
+        assert!(pp.symbols.iter().any(|s| s.symbol_name == "Status" && s.kind == "enum"));
+        assert!(pp.symbols.iter().any(|s| s.symbol_name == "UserRequest" && s.kind == "message"));
+        assert!(pp.symbols.iter().any(|s| s.symbol_name == "UserService.GetUser" && s.kind == "rpc"));
+
+        let gql = br#"
+enum Role { ADMIN MEMBER }
+interface Node { id: ID! }
+input UserInput { name: String! }
+type User implements Node { id: ID! name: String! }
+query GetUsers { users { id } }
+fragment UserFields on User { id name }
+"#;
+        let gp = parse_blob_for_path("schema/api.graphql", gql).unwrap();
+        assert!(!gp.had_errors);
+        for name in ["Role", "Node", "UserInput", "User", "GetUsers", "UserFields"] {
+            assert!(gp.symbols.iter().any(|s| s.symbol_name == name), "missing gql {name}");
+        }
+    }
+
+    #[test]
+    fn terraform_helm_yaml_json_toml_dockerfile_markdown_and_neighbors() {
+        // Terraform
+        let tf_v1 = br#"
+provider "aws" { region = "us-east-1" }
+variable "instance_type" { default = "t3.micro" }
+output "endpoint" { value = aws_iam_role.worker.arn }
+data "aws_ami" "ubuntu" { most_recent = true }
+resource "aws_iam_role" "worker" { name = "worker" }
+module "vpc" {
+  source = "./modules/vpc"
+  cidr   = "10.0.0.0/16"
+}
+locals { env = "prod" }
+"#;
+        let tf_v2 = br#"
+provider "aws" { region = "us-east-1" }
+variable "instance_type" { default = "t3.micro" }
+output "endpoint" { value = aws_iam_role.worker.arn }
+data "aws_ami" "ubuntu" { most_recent = true }
+# Worker IAM role
+resource "aws_iam_role" "worker" {
+  name = "worker"
+}
+module "vpc" {
+  source = "./modules/vpc"
+  cidr   = "10.0.0.0/16"
+}
+locals { env = "prod" }
+"#;
+        let tfp = parse_blob_for_path("infra/main.tf", tf_v1).unwrap();
+        assert!(!tfp.had_errors);
+        for name in [
+            "provider.aws",
+            "variable.instance_type",
+            "output.endpoint",
+            "data.aws_ami.ubuntu",
+            "resource.aws_iam_role.worker",
+            "module.vpc",
+            "locals",
+        ] {
+            assert!(tfp.symbols.iter().any(|s| s.symbol_name == name), "missing tf {name}");
+        }
+        assert!(tfp.imports.contains(&"./modules/vpc".to_string()));
+        assert_drift_zero_for_reformat("infra/main.tf", tf_v1, tf_v2, "resource.aws_iam_role.worker");
+
+        // Helm Chart.yaml, values.yaml, _helpers.tpl, templates/deployment.yaml
+        let chart_yaml = br#"
+apiVersion: v2
+name: api-service
+version: 1.0.0
+dependencies:
+  - name: postgresql
+    repository: https://charts.bitnami.com/bitnami
+"#;
+        let cp = parse_blob_for_path("charts/api/Chart.yaml", chart_yaml).unwrap();
+        assert!(!cp.had_errors);
+        assert!(cp.imports.contains(&"postgresql".to_string()));
+
+        let values_yaml = br#"
+replicaCount: 2
+image:
+  repository: ghcr.io/acme/api
+  tag: "1.0.0"
+"#;
+        let vp = parse_blob_for_path("charts/api/values.yaml", values_yaml).unwrap();
+        assert!(!vp.had_errors);
+        assert!(vp.symbols.iter().any(|s| s.symbol_name == "image.repository"));
+        assert!(vp.symbols.iter().any(|s| s.symbol_name == "image.tag"));
+
+        let helpers_tpl = br#"
+{{- define "api.fullname" -}}
+{{- printf "%s-%s" .Release.Name .Chart.Name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+"#;
+        let hp = parse_blob_for_path("charts/api/templates/_helpers.tpl", helpers_tpl).unwrap();
+        assert!(!hp.had_errors);
+        assert!(hp.symbols.iter().any(|s| s.symbol_name == "api.fullname" && s.kind == "template"));
+
+        let deploy_v1 = br#"
+{{- if .Values.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "api.fullname" . }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  template:
+    spec:
+      containers:
+        - name: api
+          image: nginx:1.25
+{{- end }}
+"#;
+        let deploy_v2 = br#"
+{{- if .Values.enabled }}
+# Deployment manifest comment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "api.fullname" . }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  template:
+    spec:
+      containers:
+        - name: api
+          # updated whitespace & comment
+          image: nginx:1.25
+{{- end }}
+"#;
+        let dp = parse_blob_for_path("charts/api/templates/deployment.yaml", deploy_v1).unwrap();
+        assert!(!dp.had_errors, "Helm template must parse cleanly without errors");
+        assert!(dp.symbols.iter().any(|s| s.symbol_name == "Deployment/api.fullname" && s.kind == "k8s_resource"));
+        assert!(dp.imports.contains(&"api.fullname".to_string()));
+        assert!(dp.imports.contains(&".Values.enabled".to_string()));
+        assert!(dp.imports.contains(&".Values.replicaCount".to_string()));
+        assert!(dp.imports.contains(&"nginx:1.25".to_string()));
+        assert_drift_zero_for_reformat(
+            "charts/api/templates/deployment.yaml",
+            deploy_v1,
+            deploy_v2,
+            "Deployment/api.fullname",
+        );
+
+        // JSON
+        let pkg_v1 = br#"{
+  "name": "lattice-web",
+  "scripts": { "build": "tsc" },
+  "dependencies": { "zod": "^3.23.0" },
+  "schema": { "$ref": "./schemas/config.json" }
+}"#;
+        let pkg_v2 = br#"{
+  "name": "lattice-web",
+  "scripts": {
+    "build": "tsc"
+  },
+  "dependencies": { "zod": "^3.23.0" },
+  "schema": { "$ref": "./schemas/config.json" }
+}"#;
+        let jsp = parse_blob_for_path("package.json", pkg_v1).unwrap();
+        assert!(!jsp.had_errors);
+        assert!(jsp.symbols.iter().any(|s| s.symbol_name == "scripts.build"));
+        assert!(jsp.symbols.iter().any(|s| s.symbol_name == "dependencies.zod"));
+        assert!(jsp.imports.contains(&"./schemas/config.json".to_string()));
+        assert_drift_zero_for_reformat("package.json", pkg_v1, pkg_v2, "scripts");
+
+        // TOML
+        let toml_v1 = br#"
+edition = "2021"
+[package]
+name = "app"
+[[bin]]
+name = "app-cli"
+"#;
+        let toml_v2 = br#"
+edition = "2021"
+# package metadata
+[package]
+name = "app"
+
+[[bin]]
+name = "app-cli"
+"#;
+        let tp = parse_blob_for_path("Cargo.toml", toml_v1).unwrap();
+        assert!(!tp.had_errors);
+        assert!(tp.symbols.iter().any(|s| s.symbol_name == "edition" && s.kind == "config_key"));
+        assert!(tp.symbols.iter().any(|s| s.symbol_name == "package" && s.kind == "table"));
+        assert!(tp.symbols.iter().any(|s| s.symbol_name == "bin" && s.kind == "table_array"));
+        assert_drift_zero_for_reformat("Cargo.toml", toml_v1, toml_v2, "package");
+
+        // Dockerfile
+        let df_v1 = br#"
+FROM rust:1.82 AS builder
+ARG TARGETPLATFORM
+ENV RUST_LOG=info
+FROM debian:bookworm-slim AS runtime
+COPY --from=builder /app/lat /usr/local/bin/lat
+ENTRYPOINT ["/usr/local/bin/lat"]
+CMD ["--help"]
+"#;
+        let df_v2 = br#"
+FROM rust:1.82 AS builder
+ARG TARGETPLATFORM
+ENV RUST_LOG=info
+FROM debian:bookworm-slim AS runtime
+# copy binary from builder
+COPY --from=builder /app/lat /usr/local/bin/lat
+ENTRYPOINT [  "/usr/local/bin/lat"  ]
+CMD ["--help"]
+"#;
+        let dfp = parse_blob_for_path("docker/Dockerfile.prod", df_v1).unwrap();
+        assert!(!dfp.had_errors);
+        assert!(dfp.imports.contains(&"rust:1.82".to_string()));
+        assert!(dfp.imports.contains(&"debian:bookworm-slim".to_string()));
+        assert!(dfp.imports.contains(&"builder".to_string()));
+        assert!(dfp.symbols.iter().any(|s| s.symbol_name == "builder" && s.kind == "stage"));
+        assert!(dfp.symbols.iter().any(|s| s.symbol_name == "TARGETPLATFORM" && s.kind == "arg"));
+        assert!(dfp.symbols.iter().any(|s| s.symbol_name == "RUST_LOG" && s.kind == "env"));
+        assert!(dfp.symbols.iter().any(|s| s.symbol_name == "ENTRYPOINT" && s.kind == "entrypoint"));
+        assert!(dfp.symbols.iter().any(|s| s.symbol_name == "CMD" && s.kind == "cmd"));
+        assert_drift_zero_for_reformat("docker/Dockerfile.prod", df_v1, df_v2, "ENTRYPOINT");
+
+        // Markdown
+        let long_para = "Architecture documentation paragraph token. ".repeat(60);
+        let md_v1 = format!(
+            "# Overview\n\nSee [Guide](./guide.md#install) and [Ext](https://example.com).\n\n## Details\n\n{long_para}\n"
+        );
+        let md_v2 = format!(
+            "# Overview\n\nSee  [Guide](./guide.md#install)   and [Ext](https://example.com).\n\n## Details\n\n{long_para}\n"
+        );
+        let mdp = parse_blob_for_path("docs/README.md", md_v1.as_bytes()).unwrap();
+        assert!(!mdp.had_errors);
+        assert!(mdp.imports.contains(&"./guide.md".to_string()));
+        assert!(!mdp.imports.iter().any(|i| i.contains("https://")));
+        let details = mdp.symbols.iter().find(|s| s.symbol_name == "Details").unwrap();
+        assert!(details.embed_text.chars().count() <= 1500);
+        assert_drift_zero_for_reformat("docs/README.md", md_v1.as_bytes(), md_v2.as_bytes(), "Overview");
+
+        // Multi-language neighbor resolution via run_query
+        let dir = init_repo();
+        let ts_src = br#"
+import { Token } from "./types";
+export const verifyArrow = (t: Token): boolean => t.id.length > 0;
+export class AuthService {}
+"#;
+        commit_file(dir.path(), "src/types.ts", b"export interface Token { id: string; }\n", "ts types");
+        commit_file(dir.path(), "src/auth.ts", ts_src, "ts auth");
+        commit_file(dir.path(), "infra/modules/vpc/main.tf", b"variable \"cidr\" {}\n", "vpc module");
+        commit_file(dir.path(), "infra/main.tf", tf_v1, "main tf");
+        commit_file(dir.path(), "docs/guide.md", b"# Install Guide\nRun install.\n", "guide");
+        commit_file(dir.path(), "docs/README.md", b"# Overview\nRead [Guide](./guide.md).\n", "readme");
+
+        let repo = GitRepo::open(dir.path()).unwrap();
+        let db_path = repo.ensure_lattice_dir().unwrap();
+        let mut store = Store::open(&db_path).unwrap();
+        let embedder = DeterministicFeatureHasherEmbedder::new(256);
+
+        let q_ts = run_query(
+            &repo,
+            &mut store,
+            &embedder,
+            "verifyArrow AuthService",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        let auth_hit = q_ts.results.iter().find(|h| h.path == "src/auth.ts").unwrap();
+        assert!(auth_hit.neighbor_files.contains(&"src/types.ts".to_string()));
+
+        let q_tf = run_query(
+            &repo,
+            &mut store,
+            &embedder,
+            "module vpc cidr",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        let tf_hit = q_tf.results.iter().find(|h| h.path == "infra/main.tf").unwrap();
+        assert!(tf_hit.neighbor_files.contains(&"infra/modules/vpc/main.tf".to_string()));
+
+        let q_md = run_query(
+            &repo,
+            &mut store,
+            &embedder,
+            "Overview Guide",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        let md_hit = q_md.results.iter().find(|h| h.path == "docs/README.md").unwrap();
+        assert!(md_hit.neighbor_files.contains(&"docs/guide.md".to_string()));
+    }
+}
