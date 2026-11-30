@@ -35,7 +35,7 @@ from pathlib import Path
 WORKSPACE = Path(__file__).resolve().parent.parent
 LAT_BIN = WORKSPACE / "target" / "release" / "lat"
 CLONE_ROOT = Path("/tmp/lattice-bench")
-RESULTS_JSON = WORKSPACE / "precision_metal_results.json"
+RESULTS_JSON = WORKSPACE / "benchmarks" / "archive" / "precision_metal_results.json"
 REPORT_MD = WORKSPACE / "PRECISION_METAL_BENCHMARK.md"
 
 OLLAMA_METAL_BASE = "http://127.0.0.1:11434"
