@@ -1,12 +1,12 @@
 #!/bin/sh
 # Install lattice (`lat`): prebuilt release binary by default, or build from source.
 #
-#   curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USER/lattice/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/A01Mlner/lattice/main/scripts/install.sh | sh
 #   curl -fsSL .../install.sh | sh -s -- --full        # all 25 languages
 #   ./scripts/install.sh --from-source [--full]        # build from a local checkout
 set -eu
 
-REPO="${LAT_REPO:-YOUR_GITHUB_USER/lattice}"
+REPO="${LAT_REPO:-A01Mlner/lattice}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 FULL=0
 MODE=release

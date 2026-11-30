@@ -26,9 +26,9 @@ From [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md), [`SUBAGENT_BENCHMARK.md`](SUB
 Prebuilt binary (macOS arm64, Linux x86_64/arm64):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USER/lattice/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/A01Mlner/lattice/main/scripts/install.sh | sh
 # all 25 languages:
-curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USER/lattice/main/scripts/install.sh | sh -s -- --full
+curl -fsSL https://raw.githubusercontent.com/A01Mlner/lattice/main/scripts/install.sh | sh -s -- --full
 ```
 
 The installer verifies SHA-256 and puts `lattice` and `lat` in `~/.local/bin` (override with `INSTALL_DIR`). Windows `.zip` archives are on the Releases page.
