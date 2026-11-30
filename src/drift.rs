@@ -3856,10 +3856,15 @@ pub fn run_status(
     let snapshot = repo.resolve_snapshot(opts.rev.as_deref(), opts.worktree, opts.no_worktree)?;
     let mut languages: BTreeMap<String, usize> = BTreeMap::new();
     let mut all_oids: Vec<String> = Vec::with_capacity(snapshot.blobs.len());
+    let mut unique_committed_oids: HashSet<&str> = HashSet::with_capacity(snapshot.blobs.len());
     for b in &snapshot.blobs {
         *languages.entry(b.language.to_string()).or_insert(0) += 1;
         all_oids.push(b.oid.clone());
+        if !snapshot.dirty_blobs.contains_key(&b.oid) {
+            unique_committed_oids.insert(b.oid.as_str());
+        }
     }
+    let unique_committed_blobs = unique_committed_oids.len();
 
     let db_path = repo.root_dir().join(".lattice").join("index.db");
     let db_exists = db_path.exists();
@@ -3919,7 +3924,7 @@ pub fn run_status(
 
     let unique_symbols_for_embedding = unique_norms.len();
     let embedding_coverage_pct = if unique_symbols_for_embedding == 0 {
-        if snapshot.blobs.is_empty() || parsed_blobs == snapshot.blobs.len() {
+        if unique_committed_blobs == 0 || parsed_blobs >= unique_committed_blobs {
             100.0
         } else {
             0.0
@@ -3953,12 +3958,20 @@ pub fn run_status(
     let mut tips = Vec::new();
     if !db_exists {
         tips.push("Index not initialized: run `lat init` to warm .lattice/index.db and install Git hooks.".to_string());
-    } else if embedded_symbols < unique_symbols_for_embedding || parsed_blobs < snapshot.blobs.len().saturating_sub(snapshot.dirty_blobs.len()) {
-        tips.push(format!(
-            "{} symbols missing embeddings for '{}': run `lat index` to warm 100% coverage.",
-            unique_symbols_for_embedding.saturating_sub(embedded_symbols),
-            embedder.model_id()
-        ));
+    } else {
+        if embedded_symbols < unique_symbols_for_embedding {
+            tips.push(format!(
+                "{} symbols missing embeddings for '{}': run `lat index` to warm 100% coverage.",
+                unique_symbols_for_embedding.saturating_sub(embedded_symbols),
+                embedder.model_id()
+            ));
+        }
+        if parsed_blobs < unique_committed_blobs {
+            tips.push(format!(
+                "{} committed blobs not yet parsed in cache: run `lat index` to warm cache.",
+                unique_committed_blobs.saturating_sub(parsed_blobs)
+            ));
+        }
     }
     if embedder.backend_name() == "DeterministicFeatureHasherEmbedder" {
         tips.push("Using lexical fallback embedder: run `lat model install bge-small` (or set EMBEDDING_URL) for neural search.".to_string());

@@ -2853,6 +2853,11 @@ pub fn entry_point(v: i32) -> i32 { compute_hash(v) }
     assert!((sj["embedding_coverage_pct"].as_f64().unwrap() - 100.0).abs() < 0.01);
     assert_eq!(sj["embedding_backend"], json!("DeterministicFeatureHasherEmbedder"));
     assert_eq!(sj["ping"]["status"], json!("healthy"));
+    let tips = sj["tips"].as_array().unwrap();
+    assert!(
+        !tips.iter().any(|t| t.as_str().unwrap_or("").contains("0 symbols missing")),
+        "unexpected 0-missing-embeddings tip: {tips:?}"
+    );
 }
 
 #[test]
