@@ -1056,21 +1056,30 @@ fn build_help_document(topic: Option<&str>) -> Result<HelpDocument> {
 fn print_help_human(doc: &HelpDocument) {
     println!("{}", doc.title);
     println!("{}", doc.summary);
+    let mut matrix_printed = false;
     for sec in &doc.sections {
+        if !matrix_printed && !doc.tool_matrix.is_empty() && sec.heading.starts_with("4.") {
+            print_tool_matrix(&doc.tool_matrix);
+            matrix_printed = true;
+        }
         println!("\n{}", sec.heading);
         for item in &sec.items {
             println!("  {item}");
         }
     }
-    if !doc.tool_matrix.is_empty() {
-        println!("\n3. Tool Selection Matrix");
-        println!(
-            "  {:<42} {:<26} {}",
-            "TASK", "COMMAND / TOOL", "NOTES"
-        );
-        for row in &doc.tool_matrix {
-            println!("  {:<42} {:<26} {}", row.task, row.tool, row.notes);
-        }
+    if !matrix_printed && !doc.tool_matrix.is_empty() {
+        print_tool_matrix(&doc.tool_matrix);
+    }
+}
+
+fn print_tool_matrix(tool_matrix: &[ToolMatrixRow]) {
+    println!("\n3. Tool Selection Matrix");
+    println!(
+        "  {:<42} {:<26} {}",
+        "TASK", "COMMAND / TOOL", "NOTES"
+    );
+    for row in tool_matrix {
+        println!("  {:<42} {:<26} {}", row.task, row.tool, row.notes);
     }
 }
 
