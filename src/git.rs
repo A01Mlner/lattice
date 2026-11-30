@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use gix::bstr::ByteSlice;
+use serde::{Deserialize, Serialize};
 
 /// High-level source file change between two Git revisions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +36,14 @@ pub struct TreeBlob {
     pub path: String,
     pub oid: String,
     pub language: &'static str,
+}
+
+/// Result of installing or updating a Git hook for background Lattice indexing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookInstallResult {
+    pub name: String,
+    pub path: String,
+    pub status: String,
 }
 
 /// Pure-Rust Git repository wrapper backed by `gitoxide` (`gix`).
@@ -85,6 +94,13 @@ impl GitRepo {
     /// Lazily create `.lattice/` under the repo root and add `.lattice/` to `<common_git_dir>/info/exclude`
     /// if not already present. Returns the path to `.lattice/index.db`.
     pub fn ensure_lattice_dir(&self) -> Result<PathBuf> {
+        let (db_path, _) = self.ensure_lattice_dir_with_status()?;
+        Ok(db_path)
+    }
+
+    /// Create `.lattice/` under the repo root and ensure `.lattice/` is listed in `<common_git_dir>/info/exclude`.
+    /// Returns `(.lattice/index.db, exclude_updated)`.
+    pub fn ensure_lattice_dir_with_status(&self) -> Result<(PathBuf, bool)> {
         let lattice_dir = self.root_dir.join(".lattice");
         if !lattice_dir.exists() {
             fs::create_dir_all(&lattice_dir).with_context(|| {
@@ -92,11 +108,13 @@ impl GitRepo {
             })?;
         }
 
-        let _ = self.ensure_git_exclude();
-        Ok(lattice_dir.join("index.db"))
+        let updated = self.ensure_git_exclude().unwrap_or(false);
+        Ok((lattice_dir.join("index.db"), updated))
     }
 
-    fn ensure_git_exclude(&self) -> Result<()> {
+    /// Ensure `.lattice/` is listed in `<common_git_dir>/info/exclude`.
+    /// Returns `Ok(true)` if the line was added, or `Ok(false)` if already present.
+    pub fn ensure_git_exclude(&self) -> Result<bool> {
         let info_dir = self.common_git_dir.join("info");
         if !info_dir.exists() {
             fs::create_dir_all(&info_dir)?;
@@ -122,8 +140,63 @@ impl GitRepo {
                 writeln!(file)?;
             }
             writeln!(file, ".lattice/")?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// Install lightweight, idempotent `post-commit` and `post-checkout` hooks in
+    /// `<common_git_dir>/hooks` so background `lat index --quiet` keeps `.lattice/index.db` warm.
+    pub fn install_auto_index_hooks(&self) -> Result<Vec<HookInstallResult>> {
+        const MARKER: &str = "# lattice-auto-index";
+        const HOOK_BODY: &str = "# lattice-auto-index\nif command -v lat >/dev/null 2>&1; then\n  nice -n 15 lat index --quiet >/dev/null 2>&1 &\nfi\n";
+
+        let hooks_dir = self.common_git_dir.join("hooks");
+        if !hooks_dir.exists() {
+            fs::create_dir_all(&hooks_dir).with_context(|| {
+                format!("failed to create git hooks directory {}", hooks_dir.display())
+            })?;
+        }
+
+        let mut results = Vec::new();
+        for name in ["post-commit", "post-checkout"] {
+            let hook_path = hooks_dir.join(name);
+            let status = if !hook_path.exists() {
+                let content = format!("#!/bin/sh\n{HOOK_BODY}");
+                fs::write(&hook_path, content).with_context(|| {
+                    format!("failed to write git hook {}", hook_path.display())
+                })?;
+                ensure_executable(&hook_path)?;
+                "installed".to_string()
+            } else {
+                let existing = fs::read_to_string(&hook_path).with_context(|| {
+                    format!("failed to read existing git hook {}", hook_path.display())
+                })?;
+                if existing.contains(MARKER) {
+                    ensure_executable(&hook_path)?;
+                    "already_installed".to_string()
+                } else {
+                    let mut updated = existing;
+                    if !updated.is_empty() && !updated.ends_with('\n') {
+                        updated.push('\n');
+                    }
+                    updated.push_str(HOOK_BODY);
+                    fs::write(&hook_path, updated).with_context(|| {
+                        format!("failed to append to git hook {}", hook_path.display())
+                    })?;
+                    ensure_executable(&hook_path)?;
+                    "appended".to_string()
+                }
+            };
+
+            results.push(HookInstallResult {
+                name: name.to_string(),
+                path: hook_path.display().to_string(),
+                status,
+            });
+        }
+
+        Ok(results)
     }
 
     /// Parse `<revA>..<revB>` (or `<revA>...<revB>`, or single `<rev>` -> `(<rev>~1, <rev>)`).
@@ -318,4 +391,23 @@ impl GitRepo {
     pub fn read_blob(&self, oid_hex: &str) -> Result<Vec<u8>> {
         Self::read_blob_from(&self.repo, oid_hex)
     }
+}
+
+fn ensure_executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(path)?;
+        let mode = meta.permissions().mode();
+        if (mode & 0o111) != 0o111 {
+            let mut perms = meta.permissions();
+            perms.set_mode(mode | 0o755);
+            fs::set_permissions(path, perms)?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }

@@ -71,6 +71,7 @@ pub fn cosine_similarity_i8(a: &[i8], scale_a: f32, b: &[i8], scale_b: f32) -> f
 
 /// Pluggable embedding backend trait.
 pub trait Embedder: Send + Sync {
+    fn backend_name(&self) -> &'static str;
     fn model_id(&self) -> &str;
     fn dims(&self) -> usize;
     fn configured_dims(&self) -> Option<usize> {
@@ -225,6 +226,10 @@ impl OpenAICompatibleEmbedder {
 }
 
 impl Embedder for OpenAICompatibleEmbedder {
+    fn backend_name(&self) -> &'static str {
+        "OpenAICompatibleEmbedder"
+    }
+
     fn model_id(&self) -> &str {
         &self.model
     }
@@ -586,6 +591,10 @@ impl FastFeatTable {
 }
 
 impl Embedder for DeterministicFeatureHasherEmbedder {
+    fn backend_name(&self) -> &'static str {
+        "DeterministicFeatureHasherEmbedder"
+    }
+
     fn model_id(&self) -> &str {
         &self.model_id
     }

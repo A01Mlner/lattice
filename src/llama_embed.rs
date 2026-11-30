@@ -341,6 +341,10 @@ impl LlamaCppEmbedder {
 }
 
 impl Embedder for LlamaCppEmbedder {
+    fn backend_name(&self) -> &'static str {
+        "LocalLlamaEmbedder"
+    }
+
     fn model_id(&self) -> &str {
         &self.manifest.name
     }
@@ -429,6 +433,10 @@ impl LazyLlamaEmbedder {
 }
 
 impl Embedder for LazyLlamaEmbedder {
+    fn backend_name(&self) -> &'static str {
+        "LocalLlamaEmbedder"
+    }
+
     fn model_id(&self) -> &str {
         &self.manifest.name
     }

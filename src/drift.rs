@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::IsTerminal;
+use std::path::Path;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -12,8 +13,8 @@ use crate::embed::{
     DeterministicFeatureHasherEmbedder, Embedder, QuantizedVec, cosine_similarity_i8,
     quantize_f32_to_i8,
 };
-use crate::git::{GitRepo, SourceChange, TreeBlob};
-use crate::store::{BlobWriteEntry, FlatQuantizedVectors, Store, StoredSymbol};
+use crate::git::{GitRepo, HookInstallResult, SourceChange, TreeBlob};
+use crate::store::{BlobWriteEntry, FlatQuantizedVectors, RawQueryResult, Store, StoredSymbol};
 
 const CROSS_FILE_MOVE_EDIT_THRESHOLD: f32 = 0.75;
 const TWO_STAGE_CANDIDATE_LIMIT: usize = 256;
@@ -134,6 +135,21 @@ pub struct IndexReport {
     pub vectors_embedded: usize,
     pub vectors_cached: usize,
     pub parse_errors: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InitReport {
+    pub repo_root: String,
+    pub db_path: String,
+    pub exclude_path: String,
+    pub exclude_updated: bool,
+    pub embedding_backend: String,
+    pub model_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_tip: Option<String>,
+    pub hooks_installed: bool,
+    pub hooks: Vec<HookInstallResult>,
+    pub index: IndexReport,
 }
 
 #[derive(Debug, Clone)]
@@ -498,6 +514,58 @@ fn build_norm_to_blob(
     norm_to_blob
 }
 
+/// Initialize `.lattice/`, update `<common_git_dir>/info/exclude`, eagerly warm `.lattice/index.db`,
+/// and optionally install non-blocking background auto-index Git hooks.
+pub fn run_init(
+    repo: &GitRepo,
+    embedder: &dyn Embedder,
+    rev: &str,
+    no_hooks: bool,
+    verbose: bool,
+) -> Result<InitReport> {
+    let (db_path, exclude_updated) = repo.ensure_lattice_dir_with_status()?;
+    let exclude_path = repo.common_git_dir().join("info").join("exclude");
+    let mut store = Store::open(&db_path)?;
+    let index = run_index(repo, &mut store, embedder, rev, verbose)?;
+
+    let embedding_backend = embedder.backend_name().to_string();
+    let install_tip = if embedding_backend == "DeterministicFeatureHasherEmbedder" {
+        Some(
+            "No local neural model installed and EMBEDDING_URL is unset. Run `lat model install bge-small` for local neural semantic search."
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    let (hooks_installed, hooks) = if no_hooks {
+        let skipped = ["post-commit", "post-checkout"]
+            .into_iter()
+            .map(|name| HookInstallResult {
+                name: name.to_string(),
+                path: repo.common_git_dir().join("hooks").join(name).display().to_string(),
+                status: "skipped".to_string(),
+            })
+            .collect();
+        (false, skipped)
+    } else {
+        (true, repo.install_auto_index_hooks()?)
+    };
+
+    Ok(InitReport {
+        repo_root: repo.root_dir().display().to_string(),
+        db_path: db_path.display().to_string(),
+        exclude_path: exclude_path.display().to_string(),
+        exclude_updated,
+        embedding_backend,
+        model_id: embedder.model_id().to_string(),
+        install_tip,
+        hooks_installed,
+        hooks,
+        index,
+    })
+}
+
 /// Eagerly parse and embed all symbols in `<rev>` into `.lattice/index.db`.
 pub fn run_index(
     repo: &GitRepo,
@@ -592,6 +660,22 @@ pub fn run_index(
         vectors_cached,
         parse_errors: parsed.parse_errors,
     })
+}
+
+/// Execute a read-only SQL query against `.lattice/index.db` with `TEMP.rev_files`
+/// populated for `<rev>`.
+pub fn run_raw_query(
+    repo: &GitRepo,
+    db_path: &Path,
+    sql: &str,
+    rev: &str,
+) -> Result<RawQueryResult> {
+    let blobs = repo.list_source_blobs(rev)?;
+    let rev_files: Vec<(String, String, &'static str)> = blobs
+        .into_iter()
+        .map(|b| (b.path, b.oid, b.language))
+        .collect();
+    Store::execute_readonly_raw_sql(db_path, &rev_files, sql)
 }
 
 /// Semantically query symbols in `opts.rev` and return top-K matches plus 1-hop `imports` neighbors.

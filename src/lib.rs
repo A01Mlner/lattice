@@ -3,6 +3,7 @@ pub mod cli;
 pub mod drift;
 pub mod embed;
 pub mod git;
+pub mod init_ai;
 pub mod llama_embed;
 pub mod mcp;
 pub mod model_registry;

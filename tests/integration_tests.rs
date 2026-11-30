@@ -2415,3 +2415,330 @@ spec:
             .any(|h| h.symbol_name == "Deployment/app.fullname" && h.edge_kind == "calls")
     );
 }
+
+#[test]
+fn init_creates_index_exclude_and_idempotent_hooks() {
+    let dir = init_repo();
+    commit_file(
+        dir.path(),
+        "src/lib.rs",
+        br#"
+pub fn helper(x: i32) -> i32 { x + 1 }
+pub fn entry(x: i32) -> i32 { helper(x) }
+"#,
+        "initial commit",
+    );
+
+    // Pre-existing post-commit hook should be preserved on append.
+    let hooks_dir = dir.path().join(".git/hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let post_commit = hooks_dir.join("post-commit");
+    fs::write(&post_commit, "#!/bin/sh\necho custom-hook\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let out1 = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "init", "--json"])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .expect("run lat init");
+    assert!(
+        out1.status.success(),
+        "lat init failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let rep1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert!(dir.path().join(".lattice/index.db").exists());
+    assert_eq!(rep1["exclude_updated"], json!(true));
+    assert_eq!(
+        rep1["embedding_backend"],
+        json!("DeterministicFeatureHasherEmbedder")
+    );
+    assert!(rep1["install_tip"]
+        .as_str()
+        .unwrap()
+        .contains("lat model install bge-small"));
+    assert_eq!(rep1["hooks_installed"], json!(true));
+    assert_eq!(rep1["index"]["total_files"], json!(1));
+    assert!(rep1["index"]["total_symbols"].as_u64().unwrap() >= 2);
+
+    let exclude = fs::read_to_string(dir.path().join(".git/info/exclude")).unwrap();
+    assert!(exclude.lines().any(|l| l.trim() == ".lattice/"));
+
+    let pc_body = fs::read_to_string(&post_commit).unwrap();
+    assert!(pc_body.contains("echo custom-hook"));
+    assert!(pc_body.contains("# lattice-auto-index"));
+    assert!(pc_body.contains("lat index --quiet"));
+
+    let post_checkout = hooks_dir.join("post-checkout");
+    assert!(post_checkout.exists());
+    let pco_body = fs::read_to_string(&post_checkout).unwrap();
+    assert!(pco_body.contains("# lattice-auto-index"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(fs::metadata(&post_commit).unwrap().permissions().mode() & 0o111, 0);
+        assert_ne!(fs::metadata(&post_checkout).unwrap().permissions().mode() & 0o111, 0);
+    }
+
+    // Re-running init must be idempotent.
+    let out2 = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "init", "--json"])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    let rep2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(rep2["exclude_updated"], json!(false));
+    assert_eq!(
+        fs::read_to_string(&post_commit)
+            .unwrap()
+            .matches("# lattice-auto-index")
+            .count(),
+        1
+    );
+
+    // --no-hooks skips hook creation on a fresh repo.
+    let dir_no_hooks = init_repo();
+    commit_file(
+        dir_no_hooks.path(),
+        "src/lib.rs",
+        b"pub fn one() -> i32 { 1 }\n",
+        "init",
+    );
+    let out_nh = Command::new(bin)
+        .args([
+            "--repo",
+            dir_no_hooks.path().to_str().unwrap(),
+            "init",
+            "--no-hooks",
+            "--json",
+        ])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .unwrap();
+    assert!(out_nh.status.success());
+    let rep_nh: Value = serde_json::from_slice(&out_nh.stdout).unwrap();
+    assert_eq!(rep_nh["hooks_installed"], json!(false));
+    assert!(!dir_no_hooks.path().join(".git/hooks/post-commit").exists());
+    assert!(!dir_no_hooks.path().join(".git/hooks/post-checkout").exists());
+}
+
+#[test]
+fn help_and_query_long_help_output_docs() {
+    let bin = env!("CARGO_BIN_EXE_lattice");
+
+    let h = Command::new(bin).args(["help"]).output().unwrap();
+    assert!(h.status.success());
+    let h_out = String::from_utf8_lossy(&h.stdout);
+    assert!(h_out.contains("lat init"));
+    assert!(h_out.contains("lat init-ai"));
+    assert!(h_out.contains("lat query --raw"));
+    assert!(h_out.contains("lat blast"));
+    assert!(h_out.contains("Tool Selection Matrix"));
+
+    let h_json = Command::new(bin).args(["help", "--json"]).output().unwrap();
+    assert!(h_json.status.success());
+    let hj: Value = serde_json::from_slice(&h_json.stdout).unwrap();
+    assert_eq!(hj["topic"], json!("overview"));
+    assert!(!hj["tool_matrix"].as_array().unwrap().is_empty());
+
+    for topic in ["query", "raw", "blast", "drift", "init-ai", "init"] {
+        let res = Command::new(bin).args(["help", topic]).output().unwrap();
+        assert!(res.status.success(), "topic {topic} failed");
+    }
+
+    let qh = Command::new(bin).args(["query", "--help"]).output().unwrap();
+    assert!(qh.status.success());
+    let qh_out = String::from_utf8_lossy(&qh.stdout);
+    assert!(qh_out.contains("TEMP.rev_files"));
+    assert!(qh_out.contains("parsed_blobs"));
+    assert!(qh_out.contains("blob_symbols"));
+    assert!(qh_out.contains("blob_edges"));
+    assert!(qh_out.contains("file_imports"));
+    assert!(qh_out.contains("symbol_vectors"));
+    assert!(qh_out.contains("query_vectors"));
+    assert!(qh_out.contains("--raw"));
+}
+
+#[test]
+fn query_raw_joins_rev_files_and_rejects_writes() {
+    let dir = init_repo();
+    commit_file(
+        dir.path(),
+        "src/lib.rs",
+        br#"
+pub fn alpha_core(x: i32) -> i32 { x * 2 }
+pub fn beta_entry(x: i32) -> i32 { alpha_core(x) + 1 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_beta() {
+        assert_eq!(beta_entry(3), 7);
+    }
+}
+"#,
+        "init raw sql repo",
+    );
+
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let init_out = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "init",
+            "--no-hooks",
+        ])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .unwrap();
+    assert!(init_out.status.success());
+
+    // JSON query joining TEMP.rev_files with blob_symbols and checking lowercase hex BLOB formatting
+    let raw_json = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "query",
+            "--raw",
+            "SELECT rf.path, rf.blob_oid, bs.symbol_name, bs.is_test FROM rev_files rf JOIN blob_symbols bs USING(blob_oid) ORDER BY bs.start_line ASC",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        raw_json.status.success(),
+        "raw SQL json failed: {}",
+        String::from_utf8_lossy(&raw_json.stderr)
+    );
+    let rows: Vec<Value> = serde_json::from_slice(&raw_json.stdout).unwrap();
+    assert!(rows.iter().any(|r| r["symbol_name"] == "alpha_core" && r["path"] == "src/lib.rs"));
+    let hex_oid = rows[0]["blob_oid"].as_str().unwrap();
+    assert!(!hex_oid.is_empty());
+    assert!(hex_oid.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+    // ASCII table output joining rev_files + blob_edges
+    let raw_table = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "query",
+            "--raw",
+            "SELECT rf.path, be.src_symbol, be.dst_symbol FROM rev_files rf JOIN blob_edges be USING(blob_oid) WHERE be.edge_kind='calls' ORDER BY be.src_symbol",
+        ])
+        .output()
+        .unwrap();
+    assert!(raw_table.status.success());
+    let table_txt = String::from_utf8_lossy(&raw_table.stdout);
+    assert!(table_txt.contains("src/lib.rs"));
+    assert!(table_txt.contains("beta_entry"));
+    assert!(table_txt.contains("alpha_core"));
+
+    // Mutating SQL & PRAGMA mutations must all be rejected in read-only mode
+    for bad_sql in [
+        "DROP TABLE blob_symbols",
+        "INSERT INTO parsed_blobs (blob_oid, language, had_errors) VALUES (X'00', 'rust', 0)",
+        "UPDATE blob_symbols SET symbol_name = 'hacked'",
+        "DELETE FROM blob_edges",
+        "PRAGMA user_version = 99",
+    ] {
+        let bad = Command::new(bin)
+            .args(["--repo", dir.path().to_str().unwrap(), "query", "--raw", bad_sql])
+            .output()
+            .unwrap();
+        assert!(
+            !bad.status.success(),
+            "mutating SQL '{bad_sql}' should fail in --raw read-only mode"
+        );
+    }
+
+    // Confirm blob_symbols remained intact after rejected writes
+    let check_after = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "query",
+            "--raw",
+            "SELECT COUNT(*) AS cnt FROM blob_symbols",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(check_after.status.success());
+    let cnt_rows: Vec<Value> = serde_json::from_slice(&check_after.stdout).unwrap();
+    assert!(cnt_rows[0]["cnt"].as_i64().unwrap() >= 2);
+}
+
+#[test]
+fn init_ai_generates_skills_merges_mcp_and_updates_docs_idempotently() {
+    let dir = init_repo();
+    commit_file(dir.path(), "src/lib.rs", b"pub fn x() {}\n", "init");
+
+    fs::write(
+        dir.path().join(".mcp.json"),
+        r#"{"mcpServers":{"existing":{"command":"foo","args":["--bar"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("AGENTS.md"),
+        "# Custom Repo Instructions\n\nAlways run unit tests before committing.\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let out1 = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "init-ai", "--json"])
+        .output()
+        .expect("run lat init-ai");
+    assert!(
+        out1.status.success(),
+        "lat init-ai failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let rep1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert!(rep1["actions"].as_array().unwrap().len() >= 7);
+
+    for skill_rel in [
+        ".agents/skills/lattice/SKILL.md",
+        ".claude/skills/lattice/SKILL.md",
+        ".cursor/skills/lattice/SKILL.md",
+    ] {
+        let content = fs::read_to_string(dir.path().join(skill_rel)).unwrap();
+        assert!(content.starts_with("---\nname: lattice\n"));
+        assert!(content.contains("lat query --raw"));
+        assert!(content.contains("lat blast"));
+    }
+
+    for mcp_rel in [".mcp.json", ".cursor/mcp.json"] {
+        let val: Value =
+            serde_json::from_str(&fs::read_to_string(dir.path().join(mcp_rel)).unwrap()).unwrap();
+        assert_eq!(val["mcpServers"]["lattice"]["command"], json!("lat"));
+        assert_eq!(val["mcpServers"]["lattice"]["args"], json!(["mcp"]));
+    }
+    let root_mcp: Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join(".mcp.json")).unwrap()).unwrap();
+    assert_eq!(root_mcp["mcpServers"]["existing"]["command"], json!("foo"));
+
+    let agents_md = fs::read_to_string(dir.path().join("AGENTS.md")).unwrap();
+    assert!(agents_md.contains("Always run unit tests before committing."));
+    assert_eq!(agents_md.matches("<!-- lattice-routing-rules -->").count(), 1);
+    assert!(dir.path().join("CLAUDE.md").exists());
+
+    // Re-running init-ai must be strictly idempotent.
+    let out2 = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "init-ai", "--json"])
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    let rep2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    for action in rep2["actions"].as_array().unwrap() {
+        assert_eq!(action["status"], json!("unchanged"), "action {action:?} should be unchanged");
+    }
+}
+

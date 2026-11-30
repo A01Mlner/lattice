@@ -1,8 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::Instant;
 
-use anyhow::{Context, Result};
-use rusqlite::{Connection, params_from_iter};
+use anyhow::{Context, Result, anyhow};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags, params_from_iter};
+use serde::{Deserialize, Serialize};
 
 use crate::ast::{ExtractedEdge, ExtractedSymbol};
 use crate::embed::QuantizedVec;
@@ -42,6 +45,15 @@ pub struct BlobWriteEntry {
     pub symbols: Vec<ExtractedSymbol>,
     pub imports: Vec<String>,
     pub edges: Vec<ExtractedEdge>,
+}
+
+/// Result of executing a read-only raw SQL query against `.lattice/index.db` + `TEMP.rev_files`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RawQueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub row_count: usize,
+    pub elapsed_ms: f64,
 }
 
 /// Contiguous `i8`-quantized vector slab avoiding per-symbol `Vec` heap allocations.
@@ -845,6 +857,149 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// Execute a read-only SQL query against `db_path` with an attached `TEMP.rev_files(path, blob_oid, language)`
+    /// populated from `rev_files` `(path, oid_hex, language)`.
+    pub fn execute_readonly_raw_sql(
+        db_path: &Path,
+        rev_files: &[(String, String, &'static str)],
+        sql: &str,
+    ) -> Result<RawQueryResult> {
+        if !db_path.exists() {
+            return Err(anyhow!(
+                "lattice index not found at {}; run `lat init` or `lat index` first",
+                db_path.display()
+            ));
+        }
+
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("raw SQL query cannot be empty"));
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("PRAGMA") && trimmed.contains('=') {
+            return Err(anyhow!(
+                "raw SQL query rejected: PRAGMA mutations are disallowed in read-only mode"
+            ));
+        }
+
+        let t0 = Instant::now();
+        let mut conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("failed to open SQLite db read-only at {}", db_path.display()))?;
+
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             CREATE TEMP TABLE rev_files (
+                 path TEXT NOT NULL,
+                 blob_oid BLOB NOT NULL,
+                 language TEXT NOT NULL
+             );",
+        )
+        .context("failed to initialize TEMP.rev_files on read-only SQLite connection")?;
+
+        {
+            let tx = conn.transaction()?;
+            {
+                let mut ins = tx.prepare_cached(
+                    "INSERT INTO temp.rev_files (path, blob_oid, language) VALUES (?, ?, ?)",
+                )?;
+                for (path, oid_hex, lang) in rev_files {
+                    let encoded = encode_hex_or_raw(oid_hex);
+                    ins.execute((path.as_str(), encoded, *lang))?;
+                }
+            }
+            tx.commit()?;
+        }
+
+        conn.execute_batch(
+            "CREATE INDEX temp.idx_rev_files_oid ON rev_files (blob_oid);
+             CREATE INDEX temp.idx_rev_files_path ON rev_files (path);
+             PRAGMA query_only = ON;",
+        )
+        .context("failed to finalize TEMP.rev_files indexes and query_only mode")?;
+
+        let mut stmt = conn
+            .prepare(trimmed)
+            .with_context(|| format!("failed to prepare raw SQL query"))?;
+
+        if !stmt.readonly() {
+            return Err(anyhow!(
+                "raw SQL query rejected: only read-only SELECT/WITH/EXPLAIN queries are allowed"
+            ));
+        }
+
+        let columns: Vec<String> = stmt.column_names().into_iter().map(str::to_string).collect();
+        let col_count = columns.len();
+        let mut rows_out: Vec<Vec<serde_json::Value>> = Vec::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let mut vals = Vec::with_capacity(col_count);
+            for idx in 0..col_count {
+                let v = match row.get_ref(idx)? {
+                    ValueRef::Null => serde_json::Value::Null,
+                    ValueRef::Integer(i) => serde_json::Value::from(i),
+                    ValueRef::Real(f) => serde_json::Number::from_f64(f)
+                        .map(serde_json::Value::Number)
+                        .unwrap_or(serde_json::Value::Null),
+                    ValueRef::Text(b) => {
+                        serde_json::Value::String(String::from_utf8_lossy(b).into_owned())
+                    }
+                    ValueRef::Blob(b) => serde_json::Value::String(bytes_to_lower_hex(b)),
+                };
+                vals.push(v);
+            }
+            rows_out.push(vals);
+        }
+
+        let row_count = rows_out.len();
+        let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+        Ok(RawQueryResult {
+            columns,
+            rows: rows_out,
+            row_count,
+            elapsed_ms,
+        })
+    }
+}
+
+/// Convert tabular `RawQueryResult` rows into a JSON array of key/value objects.
+pub fn rows_as_json_objects(res: &RawQueryResult) -> Vec<serde_json::Value> {
+    let mut keys = Vec::with_capacity(res.columns.len());
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for col in &res.columns {
+        let count = seen.entry(col.clone()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            keys.push(col.clone());
+        } else {
+            keys.push(format!("{col}_{count}"));
+        }
+    }
+
+    res.rows
+        .iter()
+        .map(|row| {
+            let mut obj = serde_json::Map::with_capacity(keys.len());
+            for (k, v) in keys.iter().zip(row.iter()) {
+                obj.insert(k.clone(), v.clone());
+            }
+            serde_json::Value::Object(obj)
+        })
+        .collect()
+}
+
+fn bytes_to_lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
