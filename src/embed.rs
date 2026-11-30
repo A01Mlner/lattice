@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::env;
 
 use anyhow::{Context, Result, anyhow};
@@ -96,11 +97,23 @@ pub trait Embedder: Send + Sync {
     }
 }
 
-/// Select the active embedder by priority:
+/// Explicit configuration for selecting and initializing an embedder without mutating process env.
+#[derive(Debug, Clone, Default)]
+pub struct EmbedConfig {
+    pub device: Option<String>,
+    pub verbose: bool,
+}
+
+/// Select the active embedder using environment defaults.
+pub fn default_embedder() -> Result<Box<dyn Embedder>> {
+    default_embedder_with_config(&EmbedConfig::default())
+}
+
+/// Select the active embedder by priority using `cfg` overrides over environment variables:
 /// 1. `EMBEDDING_URL` env var -> `OpenAICompatibleEmbedder` (HTTP BYOEmbeddings)
 /// 2. Active GGUF model in local registry -> `LazyLlamaEmbedder` (lazy mmap `llama-cpp-2`)
 /// 3. Zero-dependency fallback -> `DeterministicFeatureHasherEmbedder` (`det-fhash-v2-256`)
-pub fn default_embedder() -> Result<Box<dyn Embedder>> {
+pub fn default_embedder_with_config(cfg: &EmbedConfig) -> Result<Box<dyn Embedder>> {
     if let Ok(url) = env::var("EMBEDDING_URL") {
         let trimmed = url.trim();
         if !trimmed.is_empty() {
@@ -116,7 +129,11 @@ pub fn default_embedder() -> Result<Box<dyn Embedder>> {
     if !disable_local {
         if let Some(model_dir) = crate::model_registry::resolve_active_model_dir()? {
             return Ok(Box::new(
-                crate::llama_embed::LazyLlamaEmbedder::from_dir(&model_dir)?,
+                crate::llama_embed::LazyLlamaEmbedder::from_dir_with_config(
+                    &model_dir,
+                    cfg.device.clone(),
+                    cfg.verbose,
+                )?,
             ));
         }
     }
@@ -364,118 +381,121 @@ impl DeterministicFeatureHasherEmbedder {
 
     pub fn embed_text_fast(&self, text: &str) -> Vec<f32> {
         let mut vec = vec![0.0_f32; self.dims];
-        let mut counts = FastFeatTable::new();
-        let mut prev_word_hash: Option<u64> = None;
-        let mut sub_buf = [0u8; 256];
+        FEAT_TABLE.with(|cell| {
+            let mut counts = cell.borrow_mut();
+            counts.clear();
+            let mut prev_word_hash: Option<u64> = None;
+            let mut sub_buf = [0u8; 256];
 
-        let bytes = text.as_bytes();
-        let len = bytes.len();
-        let mut i = 0;
+            let bytes = text.as_bytes();
+            let len = bytes.len();
+            let mut i = 0;
 
-        while i < len {
-            let b = bytes[i];
-            if !b.is_ascii()
-                || b.is_ascii_whitespace()
-                || matches!(b, b'(' | b')' | b'{' | b'}' | b'[' | b']' | b',' | b';' | b':')
-            {
-                if b == b':' && i + 1 < len && bytes[i + 1] == b':' {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-
-            if i + 1 < len {
-                let two = &bytes[i..i + 2];
-                if matches!(
-                    two,
-                    b"==" | b"!=" | b"<=" | b">=" | b"&&" | b"||" | b"->" | b"=>"
-                ) {
-                    let op_h = hash_tagged(b'O', two);
-                    counts.insert(op_h, 1.5);
-                    if let Some(prev) = prev_word_hash {
-                        counts.insert(hash_pair(prev, op_h), 0.55);
+            while i < len {
+                let b = bytes[i];
+                if !b.is_ascii()
+                    || b.is_ascii_whitespace()
+                    || matches!(b, b'(' | b')' | b'{' | b'}' | b'[' | b']' | b',' | b';' | b':')
+                {
+                    if b == b':' && i + 1 < len && bytes[i + 1] == b':' {
+                        i += 2;
+                    } else {
+                        i += 1;
                     }
-                    prev_word_hash = Some(op_h);
-                    i += 2;
-                    continue;
-                }
-            }
-
-            if matches!(
-                b,
-                b'<' | b'>' | b'!' | b'+' | b'-' | b'*' | b'/' | b'%' | b'=' | b'?'
-            ) {
-                let op_slice = &bytes[i..i + 1];
-                let op_h = hash_tagged(b'O', op_slice);
-                counts.insert(op_h, 1.5);
-                if let Some(prev) = prev_word_hash {
-                    counts.insert(hash_pair(prev, op_h), 0.55);
-                }
-                prev_word_hash = Some(op_h);
-                i += 1;
-                continue;
-            }
-
-            if b.is_ascii_alphanumeric() || b == b'_' {
-                let start = i;
-                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                let tok = &bytes[start..i];
-                if is_control_word(tok) {
-                    let op_h = hash_tagged_lower(b'O', tok);
-                    counts.insert(op_h, 1.5);
-                    if let Some(prev) = prev_word_hash {
-                        counts.insert(hash_pair(prev, op_h), 0.55);
-                    }
-                    prev_word_hash = Some(op_h);
                     continue;
                 }
 
-                let id_h = hash_tagged_lower(b'I', tok);
-                counts.insert(id_h, 1.2);
-
-                // Split snake_case / camelCase / PascalCase into subwords without heap allocation.
-                for seg in tok.split(|&c| c == b'_') {
-                    if seg.is_empty() {
+                if i + 1 < len {
+                    let two = &bytes[i..i + 2];
+                    if matches!(
+                        two,
+                        b"==" | b"!=" | b"<=" | b">=" | b"&&" | b"||" | b"->" | b"=>"
+                    ) {
+                        let op_h = hash_tagged(b'O', two);
+                        counts.insert(op_h, 1.5);
+                        if let Some(prev) = prev_word_hash {
+                            counts.insert(hash_pair(prev, op_h), 0.55);
+                        }
+                        prev_word_hash = Some(op_h);
+                        i += 2;
                         continue;
                     }
-                    let mut seg_start = 0usize;
-                    for idx in 1..seg.len() {
-                        let ch = seg[idx];
-                        let is_boundary = ch.is_ascii_uppercase()
-                            && (seg[idx - 1].is_ascii_lowercase()
-                                || (idx + 1 < seg.len() && seg[idx + 1].is_ascii_lowercase()));
-                        if is_boundary && idx > seg_start {
+                }
+
+                if matches!(
+                    b,
+                    b'<' | b'>' | b'!' | b'+' | b'-' | b'*' | b'/' | b'%' | b'=' | b'?'
+                ) {
+                    let op_slice = &bytes[i..i + 1];
+                    let op_h = hash_tagged(b'O', op_slice);
+                    counts.insert(op_h, 1.5);
+                    if let Some(prev) = prev_word_hash {
+                        counts.insert(hash_pair(prev, op_h), 0.55);
+                    }
+                    prev_word_hash = Some(op_h);
+                    i += 1;
+                    continue;
+                }
+
+                if b.is_ascii_alphanumeric() || b == b'_' {
+                    let start = i;
+                    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    let tok = &bytes[start..i];
+                    if is_control_word(tok) {
+                        let op_h = hash_tagged_lower(b'O', tok);
+                        counts.insert(op_h, 1.5);
+                        if let Some(prev) = prev_word_hash {
+                            counts.insert(hash_pair(prev, op_h), 0.55);
+                        }
+                        prev_word_hash = Some(op_h);
+                        continue;
+                    }
+
+                    let id_h = hash_tagged_lower(b'I', tok);
+                    counts.insert(id_h, 1.2);
+
+                    // Split snake_case / camelCase / PascalCase into subwords without heap allocation.
+                    for seg in tok.split(|&c| c == b'_') {
+                        if seg.is_empty() {
+                            continue;
+                        }
+                        let mut seg_start = 0usize;
+                        for idx in 1..seg.len() {
+                            let ch = seg[idx];
+                            let is_boundary = ch.is_ascii_uppercase()
+                                && (seg[idx - 1].is_ascii_lowercase()
+                                    || (idx + 1 < seg.len() && seg[idx + 1].is_ascii_lowercase()));
+                            if is_boundary && idx > seg_start {
+                                self.emit_subword(
+                                    &seg[seg_start..idx],
+                                    &mut sub_buf,
+                                    &mut counts,
+                                    &mut prev_word_hash,
+                                );
+                                seg_start = idx;
+                            }
+                        }
+                        if seg_start < seg.len() {
                             self.emit_subword(
-                                &seg[seg_start..idx],
+                                &seg[seg_start..],
                                 &mut sub_buf,
                                 &mut counts,
                                 &mut prev_word_hash,
                             );
-                            seg_start = idx;
                         }
                     }
-                    if seg_start < seg.len() {
-                        self.emit_subword(
-                            &seg[seg_start..],
-                            &mut sub_buf,
-                            &mut counts,
-                            &mut prev_word_hash,
-                        );
-                    }
+                    continue;
                 }
-                continue;
+
+                i += 1;
             }
 
-            i += 1;
-        }
-
-        counts.for_each(|feat_h, base_w, tf| {
-            let weight = base_w * (1.0 + (tf as f32).ln());
-            self.project_hash(&mut vec, feat_h, weight);
+            counts.for_each(|feat_h, base_w, tf| {
+                let weight = base_w * (1.0 + (tf as f32).ln());
+                self.project_hash(&mut vec, feat_h, weight);
+            });
         });
 
         l2_normalize(&mut vec);
@@ -513,11 +533,20 @@ impl DeterministicFeatureHasherEmbedder {
     }
 }
 
-/// Fast open-addressed feature frequency table using pre-mixed `u64` keys (no SipHash).
+#[derive(Clone, Copy, Default)]
+struct FeatSlot {
+    key: u64,
+    weight: f32,
+    count: u32,
+}
+
+thread_local! {
+    static FEAT_TABLE: RefCell<FastFeatTable> = RefCell::new(FastFeatTable::new());
+}
+
+/// Fast open-addressed AoS feature frequency table using pre-mixed `u64` keys (no SipHash).
 struct FastFeatTable {
-    keys: Vec<u64>,
-    weights: Vec<f32>,
-    counts: Vec<u32>,
+    slots: Vec<FeatSlot>,
     len: usize,
     mask: usize,
 }
@@ -527,12 +556,20 @@ impl FastFeatTable {
     fn new() -> Self {
         let cap = 256;
         Self {
-            keys: vec![0; cap],
-            weights: vec![0.0; cap],
-            counts: vec![0; cap],
+            slots: vec![FeatSlot::default(); cap],
             len: 0,
             mask: cap - 1,
         }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        if self.slots.len() > 2048 {
+            self.slots.resize(256, FeatSlot::default());
+            self.mask = 255;
+        }
+        self.slots.fill(FeatSlot::default());
+        self.len = 0;
     }
 
     #[inline]
@@ -543,16 +580,18 @@ impl FastFeatTable {
         }
         let mut idx = (key as usize) & self.mask;
         loop {
-            let k = self.keys[idx];
-            if k == 0 {
-                self.keys[idx] = key;
-                self.weights[idx] = base_w;
-                self.counts[idx] = 1;
+            let slot = &mut self.slots[idx];
+            if slot.key == 0 {
+                *slot = FeatSlot {
+                    key,
+                    weight: base_w,
+                    count: 1,
+                };
                 self.len += 1;
                 return;
             }
-            if k == key {
-                self.counts[idx] += 1;
+            if slot.key == key {
+                slot.count += 1;
                 return;
             }
             idx = (idx + 1) & self.mask;
@@ -562,34 +601,26 @@ impl FastFeatTable {
     fn grow(&mut self) {
         let new_cap = (self.mask + 1) * 2;
         let new_mask = new_cap - 1;
-        let mut new_keys = vec![0; new_cap];
-        let mut new_weights = vec![0.0; new_cap];
-        let mut new_counts = vec![0; new_cap];
-        for i in 0..self.keys.len() {
-            let k = self.keys[i];
-            if k == 0 {
+        let mut new_slots = vec![FeatSlot::default(); new_cap];
+        for slot in &self.slots {
+            if slot.key == 0 {
                 continue;
             }
-            let mut idx = (k as usize) & new_mask;
-            while new_keys[idx] != 0 {
+            let mut idx = (slot.key as usize) & new_mask;
+            while new_slots[idx].key != 0 {
                 idx = (idx + 1) & new_mask;
             }
-            new_keys[idx] = k;
-            new_weights[idx] = self.weights[i];
-            new_counts[idx] = self.counts[i];
+            new_slots[idx] = *slot;
         }
-        self.keys = new_keys;
-        self.weights = new_weights;
-        self.counts = new_counts;
+        self.slots = new_slots;
         self.mask = new_mask;
     }
 
     #[inline]
     fn for_each<F: FnMut(u64, f32, u32)>(&self, mut f: F) {
-        for i in 0..self.keys.len() {
-            let k = self.keys[i];
-            if k != 0 {
-                f(k, self.weights[i], self.counts[i]);
+        for slot in &self.slots {
+            if slot.key != 0 {
+                f(slot.key, slot.weight, slot.count);
             }
         }
     }

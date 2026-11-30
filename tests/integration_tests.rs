@@ -425,15 +425,16 @@ fn mcp_stdio_json_rpc_roundtrip() {
     assert_eq!(responses.len(), 4, "notification must not emit response");
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(responses[0]["result"]["serverInfo"]["name"], "lattice");
-    assert_eq!(responses[0]["result"]["serverInfo"]["version"], "0.9.0");
+    assert_eq!(responses[0]["result"]["serverInfo"]["version"], "1.0.0");
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     for expected in [
         "get_repo_overview",
         "query_semantic_graph",
         "trace_symbols",
         "get_semantic_drift",
+        "query_structural_sql",
     ] {
         assert!(
             tools.iter().any(|t| t["name"] == expected),
@@ -1044,7 +1045,7 @@ fn test_ignore_hidden_files_and_gitignore_rules_during_directory_walk() {
 
 #[test]
 fn lazy_llama_embedder_skips_gguf_load_on_warm_drift_and_cached_query() {
-    use lattice::ast::parse_blob_thread_local_with_path;
+    use lattice::ast::parse_blob;
     use lattice::embed::quantize_f32_to_i8;
     use lattice::llama_embed::{LazyLlamaEmbedder, ModelManifest, PoolingStrategy};
 
@@ -1082,8 +1083,8 @@ fn lazy_llama_embedder_skips_gguf_load_on_warm_drift_and_cached_query() {
     let mut store = Store::open(&db_path).unwrap();
 
     // Seed symbol_vectors and query_vectors for both commits + the query string
-    let p1 = parse_blob_thread_local_with_path("rust", "src/auth.rs", src_v1).unwrap();
-    let p2 = parse_blob_thread_local_with_path("rust", "src/auth.rs", src_v2).unwrap();
+    let p1 = parse_blob("rust", "src/auth.rs", src_v1).unwrap();
+    let p2 = parse_blob("rust", "src/auth.rs", src_v2).unwrap();
     let qv_a = quantize_f32_to_i8(&[1.0_f32, 0.0, 0.0, 0.0]);
     let qv_b = quantize_f32_to_i8(&[0.0_f32, 1.0, 0.0, 0.0]);
     let mut sym_vecs = Vec::new();
@@ -2015,7 +2016,7 @@ export class AuthService {}
 
 #[test]
 fn blast_multi_hop_rust_and_python_edges_cli_and_mcp() {
-    use lattice::ast::parse_blob_thread_local_with_path;
+    use lattice::ast::parse_blob;
     use lattice::drift::{BlastOptions, run_blast};
 
     let dir = init_repo();
@@ -2104,8 +2105,8 @@ pub fn validate_crc(x: i32) -> i32 {
     x + 1
 }
 "#;
-    let p_a = parse_blob_thread_local_with_path("rust", "src/store.rs", store_rs).unwrap();
-    let p_b = parse_blob_thread_local_with_path("rust", "src/store.rs", store_rs_fmt).unwrap();
+    let p_a = parse_blob("rust", "src/store.rs", store_rs).unwrap();
+    let p_b = parse_blob("rust", "src/store.rs", store_rs_fmt).unwrap();
     let l_a = p_a.symbols.iter().find(|s| s.symbol_name.ends_with("::load")).unwrap();
     let l_b = p_b.symbols.iter().find(|s| s.symbol_name.ends_with("::load")).unwrap();
     assert_eq!(l_a.norm_hash, l_b.norm_hash);
@@ -2782,11 +2783,11 @@ fn version_and_status_reports_git_coverage_and_ping() {
 
     let ver_long = Command::new(bin).args(["--version"]).output().unwrap();
     assert!(ver_long.status.success());
-    assert_eq!(String::from_utf8_lossy(&ver_long.stdout).trim(), "lattice 0.9.0");
+    assert_eq!(String::from_utf8_lossy(&ver_long.stdout).trim(), "lattice 1.0.0");
 
     let ver_short = Command::new(bin).args(["-V"]).output().unwrap();
     assert!(ver_short.status.success());
-    assert_eq!(String::from_utf8_lossy(&ver_short.stdout).trim(), "lattice 0.9.0");
+    assert_eq!(String::from_utf8_lossy(&ver_short.stdout).trim(), "lattice 1.0.0");
 
     let dir = init_repo();
     commit_file(
@@ -3254,5 +3255,416 @@ mod tests {
     assert_eq!(res[0]["symbol_name"], json!("verify_session"));
     assert_eq!(res[0]["path"], json!("src/core/auth.rs"));
     assert!(res[0]["source"].as_str().unwrap().contains("load_user_row"));
+}
+
+#[test]
+fn query_raw_and_mcp_sql_worktree_overlay_without_db_pollution() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let dir = init_repo();
+    commit_file(
+        dir.path(),
+        "src/lib.rs",
+        br#"
+pub fn committed_fn(x: i32) -> i32 { x + 1 }
+"#,
+        "init",
+    );
+
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let init_out = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "init", "--no-hooks"])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .unwrap();
+    assert!(init_out.status.success());
+
+    let db_path = dir.path().join(".lattice").join("index.db");
+    let count_parsed_blobs = || -> i64 {
+        let out = Command::new(bin)
+            .args([
+                "--repo",
+                dir.path().to_str().unwrap(),
+                "query",
+                "--raw",
+                "SELECT COUNT(*) AS cnt FROM parsed_blobs",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+        rows[0]["cnt"].as_i64().unwrap()
+    };
+    let initial_parsed_count = count_parsed_blobs();
+
+    // Modify committed src/lib.rs AND add an untracked src/new_dirty.rs without committing
+    std::fs::write(
+        dir.path().join("src/lib.rs"),
+        br#"
+pub fn committed_fn(x: i32) -> i32 { x + 1 }
+pub fn dirty_modified_fn(x: i32) -> i32 { committed_fn(x) + 10 }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/new_dirty.rs"),
+        br#"
+pub fn dirty_untracked_fn(x: i32) -> i32 { crate::dirty_modified_fn(x) }
+"#,
+    )
+    .unwrap();
+
+    // 1. Default `lat query --raw` sees both dirty modified and untracked symbols/edges via v_symbols/v_edges
+    let syms_out = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "query",
+            "--raw",
+            "SELECT path, symbol_name FROM v_symbols ORDER BY path, start_line",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        syms_out.status.success(),
+        "raw SQL v_symbols failed: {}",
+        String::from_utf8_lossy(&syms_out.stderr)
+    );
+    let sym_rows: Vec<Value> = serde_json::from_slice(&syms_out.stdout).unwrap();
+    assert!(
+        sym_rows
+            .iter()
+            .any(|r| r["path"] == "src/lib.rs" && r["symbol_name"] == "dirty_modified_fn"),
+        "expected dirty_modified_fn in v_symbols: {sym_rows:?}"
+    );
+    assert!(
+        sym_rows
+            .iter()
+            .any(|r| r["path"] == "src/new_dirty.rs" && r["symbol_name"] == "dirty_untracked_fn"),
+        "expected dirty_untracked_fn in v_symbols: {sym_rows:?}"
+    );
+
+    let edges_out = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "query",
+            "--raw",
+            "SELECT path, src_symbol, dst_symbol FROM v_edges WHERE edge_kind='calls'",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(edges_out.status.success());
+    let edge_rows: Vec<Value> = serde_json::from_slice(&edges_out.stdout).unwrap();
+    assert!(
+        edge_rows
+            .iter()
+            .any(|r| r["path"] == "src/new_dirty.rs"
+                && r["src_symbol"] == "dirty_untracked_fn"
+                && r["dst_symbol"] == "dirty_modified_fn"),
+        "expected dirty call edge in v_edges: {edge_rows:?}"
+    );
+
+    // 2. `--no-worktree` excludes uncommitted symbols
+    let no_wt_out = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "query",
+            "--raw",
+            "SELECT path, symbol_name FROM v_symbols",
+            "--no-worktree",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(no_wt_out.status.success());
+    let no_wt_rows: Vec<Value> = serde_json::from_slice(&no_wt_out.stdout).unwrap();
+    assert!(!no_wt_rows.iter().any(|r| r["symbol_name"] == "dirty_modified_fn"));
+    assert!(!no_wt_rows.iter().any(|r| r["symbol_name"] == "dirty_untracked_fn"));
+
+    // 3. MCP `query_structural_sql` sees dirty symbols, supports max_rows truncation, and rejects writes
+    let mut child = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for req in [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "query_structural_sql",
+                    "arguments": {
+                        "sql": "SELECT path, symbol_name FROM v_symbols ORDER BY path, start_line",
+                        "max_rows": 2
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "query_structural_sql",
+                    "arguments": {
+                        "sql": "DELETE FROM blob_symbols"
+                    }
+                }
+            }),
+        ] {
+            writeln!(stdin, "{req}").unwrap();
+        }
+    }
+    let stdout = child.stdout.take().unwrap();
+    let resps: Vec<Value> = BufReader::new(stdout)
+        .lines()
+        .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+        .collect();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(resps.len(), 2);
+
+    assert_eq!(resps[0]["result"]["isError"], json!(false));
+    let sql_payload: Value =
+        serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(sql_payload["row_count"], json!(2));
+    assert_eq!(sql_payload["truncated"], json!(true));
+
+    assert_eq!(resps[1]["result"]["isError"], json!(true));
+
+    // 4. Verify zero DB pollution from dirty worktree queries
+    assert!(db_path.exists());
+    assert_eq!(count_parsed_blobs(), initial_parsed_count);
+}
+
+#[test]
+fn map_two_hop_test_coverage_and_excludes_test_script_noise() {
+    let dir = init_repo();
+    commit_file(
+        dir.path(),
+        "src/core.rs",
+        br#"
+pub fn core_engine(x: i32) -> i32 {
+    let a = x + 1;
+    let b = a * 2;
+    let c = b + 3;
+    let d = c * 4;
+    d - 5
+}
+"#,
+        "add core",
+    );
+    commit_file(
+        dir.path(),
+        "src/service.rs",
+        br#"
+use crate::core::core_engine;
+
+pub fn run_service(x: i32) -> i32 {
+    core_engine(x)
+}
+"#,
+        "add service",
+    );
+    commit_file(
+        dir.path(),
+        "tests/app_test.rs",
+        br#"
+use crate::service::run_service;
+
+fn setup_env() -> i32 { 1 }
+
+#[test]
+fn test_service() {
+    let a = setup_env();
+    let b = setup_env();
+    let c = setup_env();
+    let d = setup_env();
+    let e = setup_env();
+    assert_eq!(run_service(a + b + c + d + e), 21);
+}
+"#,
+        "add tests",
+    );
+    commit_file(
+        dir.path(),
+        "scripts/bench.py",
+        br#"
+def run_cmd(x):
+    return x + 1
+
+def main():
+    total = 0
+    total += run_cmd(1)
+    total += run_cmd(2)
+    total += run_cmd(3)
+    total += run_cmd(4)
+    total += run_cmd(5)
+    return total
+"#,
+        "add script",
+    );
+
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let map_default = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "map", "--json"])
+        .output()
+        .unwrap();
+    assert!(map_default.status.success());
+    let mj: Value = serde_json::from_slice(&map_default.stdout).unwrap();
+
+    // `core_engine` is covered at hop 2 (`test_service` -> `run_service` -> `core_engine`)
+    assert!(
+        !mj["largest_untested"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["symbol_name"] == "core_engine"),
+        "core_engine should be marked covered at 2 hops: {:?}",
+        mj["largest_untested"]
+    );
+
+    // Default `hub_symbols` and `entrypoints` exclude test helpers and scripts/
+    let hubs = mj["hub_symbols"].as_array().unwrap();
+    assert!(!hubs.iter().any(|h| h["symbol_name"] == "setup_env"));
+    assert!(!hubs.iter().any(|h| h["symbol_name"] == "run_cmd"));
+    let entries = mj["entrypoints"].as_array().unwrap();
+    assert!(!entries.iter().any(|e| e["path"] == "scripts/bench.py"));
+
+    // `--include-tests` surfaces test helpers and scripts/
+    let map_inc = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "map",
+            "--include-tests",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(map_inc.status.success());
+    let mij: Value = serde_json::from_slice(&map_inc.stdout).unwrap();
+    assert!(
+        mij["hub_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["symbol_name"] == "setup_env" || h["symbol_name"] == "run_cmd"),
+        "expected test/script hubs when --include-tests is set: {:?}",
+        mij["hub_symbols"]
+    );
+    assert!(
+        mij["entrypoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"] == "scripts/bench.py")
+    );
+}
+
+#[test]
+fn trace_ignores_stdlib_and_unimported_bare_method_collisions() {
+    let dir = init_repo();
+    commit_file(
+        dir.path(),
+        "src/slab.rs",
+        br#"
+pub struct MySlab;
+
+impl MySlab {
+    pub fn contains_key(&self, k: &str) -> bool {
+        !k.is_empty()
+    }
+
+    pub fn lookup_custom(&self) -> i32 {
+        1
+    }
+}
+"#,
+        "add slab",
+    );
+    commit_file(
+        dir.path(),
+        "src/other.rs",
+        br#"
+use std::collections::HashMap;
+
+pub struct LocalBag;
+impl LocalBag {
+    pub fn lookup_custom(&self) -> i32 { 2 }
+}
+
+pub fn check_map(m: &HashMap<String, i32>, x: &LocalBag) -> i32 {
+    if m.contains_key("a") {
+        x.lookup_custom()
+    } else {
+        0
+    }
+}
+"#,
+        "add other without importing slab",
+    );
+
+    let bin = env!("CARGO_BIN_EXE_lattice");
+
+    let trace_check = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "trace",
+            "check_map",
+            "--hops",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(trace_check.status.success());
+    let cj: Value = serde_json::from_slice(&trace_check.stdout).unwrap();
+    let callees = cj["downstream_callees"].as_array().unwrap();
+    assert!(
+        !callees.iter().any(|c| c["symbol_name"] == "MySlab::contains_key"),
+        "HashMap::contains_key must not link to MySlab::contains_key: {callees:?}"
+    );
+    assert!(
+        !callees.iter().any(|c| c["symbol_name"] == "MySlab::lookup_custom"),
+        "unimported cross-file MySlab::lookup_custom must be below min_confidence=0.7: {callees:?}"
+    );
+
+    // Lowering `--min-confidence 0.4` still surfaces the downgraded 0.45 candidate on `MySlab::lookup_custom`
+    let trace_low = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "trace",
+            "MySlab::lookup_custom",
+            "--hops",
+            "1",
+            "--min-confidence",
+            "0.4",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(trace_low.status.success());
+    let lj: Value = serde_json::from_slice(&trace_low.stdout).unwrap();
+    assert!(
+        lj["upstream_callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["symbol_name"] == "check_map" && u["confidence"].as_f64().unwrap() < 0.5),
+        "expected downgraded 0.45 collision candidate at min_confidence=0.4: {:?}",
+        lj["upstream_callers"]
+    );
 }
 

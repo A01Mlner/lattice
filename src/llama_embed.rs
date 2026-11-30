@@ -21,11 +21,12 @@ const MAX_SEQS_PER_BATCH: u32 = 128;
 
 static LLAMA_BACKEND: OnceLock<std::result::Result<LlamaBackend, String>> = OnceLock::new();
 
-fn get_llama_backend() -> Result<&'static LlamaBackend> {
+fn get_llama_backend(verbose_override: bool) -> Result<&'static LlamaBackend> {
     let res = LLAMA_BACKEND.get_or_init(|| {
-        let verbose = std::env::var("LATTICE_VERBOSE")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let verbose = verbose_override
+            || std::env::var("LATTICE_VERBOSE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
         if !verbose {
             llama_cpp_2::send_logs_to_tracing(llama_cpp_2::LogOptions::default());
         }
@@ -85,8 +86,14 @@ fn default_max_tokens() -> usize {
     DEFAULT_MAX_TOKENS
 }
 
-fn select_n_gpu_layers() -> Result<u32> {
-    if let Ok(raw) = std::env::var("LATTICE_DEVICE") {
+fn resolve_device_override(device_override: Option<&str>) -> Option<String> {
+    device_override
+        .map(str::to_string)
+        .or_else(|| std::env::var("LATTICE_DEVICE").ok())
+}
+
+fn select_n_gpu_layers(device_override: Option<&str>) -> Result<u32> {
+    if let Some(raw) = resolve_device_override(device_override) {
         let norm = raw.trim().to_ascii_lowercase();
         if norm == "cpu" {
             return Ok(0);
@@ -117,8 +124,8 @@ fn select_n_gpu_layers() -> Result<u32> {
     }
 }
 
-fn active_device_label() -> &'static str {
-    if let Ok(raw) = std::env::var("LATTICE_DEVICE") {
+fn active_device_label(device_override: Option<&str>) -> &'static str {
+    if let Some(raw) = resolve_device_override(device_override) {
         let norm = raw.trim().to_ascii_lowercase();
         if norm == "cpu" {
             return "cpu";
@@ -142,9 +149,9 @@ pub struct LlamaCppEmbedder {
     manifest: ModelManifest,
     backend: &'static LlamaBackend,
     model: LlamaModel,
-    n_gpu_layers: u32,
     max_tokens: usize,
     n_ubatch: u32,
+    device: Option<String>,
 }
 
 impl LlamaCppEmbedder {
@@ -182,7 +189,7 @@ impl LlamaCppEmbedder {
         }
 
         // Fallback: load CPU model header without vocab_only
-        let backend = get_llama_backend()?;
+        let backend = get_llama_backend(false)?;
         let params = LlamaModelParams::default().with_n_gpu_layers(0);
         let model = LlamaModel::load_from_file(backend, gguf_path, &params)
             .with_context(|| format!("failed to inspect GGUF metadata at {}", gguf_path.display()))?;
@@ -198,6 +205,15 @@ impl LlamaCppEmbedder {
 
     /// Load a GGUF model directory containing `lattice_model.json` and `manifest.gguf_file`.
     pub fn from_dir(model_dir: &Path) -> Result<Self> {
+        Self::from_dir_with_config(model_dir, None, false)
+    }
+
+    /// Load a GGUF model directory with explicit device/verbose configuration.
+    pub fn from_dir_with_config(
+        model_dir: &Path,
+        device: Option<&str>,
+        verbose: bool,
+    ) -> Result<Self> {
         let manifest_path = model_dir.join("lattice_model.json");
         let manifest_str = std::fs::read_to_string(&manifest_path)
             .with_context(|| format!("failed to read {}", manifest_path.display()))?;
@@ -212,8 +228,8 @@ impl LlamaCppEmbedder {
             ));
         }
 
-        let backend = get_llama_backend()?;
-        let n_gpu_layers = select_n_gpu_layers()?;
+        let backend = get_llama_backend(verbose)?;
+        let n_gpu_layers = select_n_gpu_layers(device)?;
         let params = LlamaModelParams::default()
             .with_n_gpu_layers(n_gpu_layers)
             .with_use_mmap(true);
@@ -227,14 +243,10 @@ impl LlamaCppEmbedder {
             manifest,
             backend,
             model,
-            n_gpu_layers,
             max_tokens,
             n_ubatch,
+            device: device.map(str::to_string),
         })
-    }
-
-    pub fn device_name(&self) -> &'static str {
-        if self.n_gpu_layers > 0 { "metal" } else { "cpu" }
     }
 
     pub fn manifest(&self) -> &ModelManifest {
@@ -242,6 +254,7 @@ impl LlamaCppEmbedder {
     }
 
     /// Count exact `llama.cpp` tokens for a single `embed_text` payload (untruncated, with special tokens).
+    #[cfg(feature = "bench-tools")]
     pub fn count_tokens(&self, text: &str) -> Result<usize> {
         let vocab = self.model.vocab();
         Ok(vocab.tokenize(text.as_bytes(), true, false).len())
@@ -366,7 +379,11 @@ impl Embedder for LlamaCppEmbedder {
     }
 
     fn backend_detail(&self) -> String {
-        format!("{} ({})", active_device_label(), self.manifest.gguf_file)
+        format!(
+            "{} ({})",
+            active_device_label(self.device.as_deref()),
+            self.manifest.gguf_file
+        )
     }
 
     fn model_id(&self) -> &str {
@@ -420,11 +437,21 @@ impl Embedder for LlamaCppEmbedder {
 pub struct LazyLlamaEmbedder {
     model_dir: PathBuf,
     manifest: ModelManifest,
+    device: Option<String>,
+    verbose: bool,
     inner: OnceLock<std::result::Result<LlamaCppEmbedder, String>>,
 }
 
 impl LazyLlamaEmbedder {
     pub fn from_dir(model_dir: &Path) -> Result<Self> {
+        Self::from_dir_with_config(model_dir, None, false)
+    }
+
+    pub fn from_dir_with_config(
+        model_dir: &Path,
+        device: Option<String>,
+        verbose: bool,
+    ) -> Result<Self> {
         let manifest_path = model_dir.join("lattice_model.json");
         let manifest_str = std::fs::read_to_string(&manifest_path)
             .with_context(|| format!("failed to read {}", manifest_path.display()))?;
@@ -433,6 +460,8 @@ impl LazyLlamaEmbedder {
         Ok(Self {
             model_dir: model_dir.to_path_buf(),
             manifest,
+            device,
+            verbose,
             inner: OnceLock::new(),
         })
     }
@@ -443,7 +472,12 @@ impl LazyLlamaEmbedder {
 
     pub fn get_or_load(&self) -> Result<&LlamaCppEmbedder> {
         let res = self.inner.get_or_init(|| {
-            LlamaCppEmbedder::from_dir(&self.model_dir).map_err(|e| format!("{e:#}"))
+            LlamaCppEmbedder::from_dir_with_config(
+                &self.model_dir,
+                self.device.as_deref(),
+                self.verbose,
+            )
+            .map_err(|e| format!("{e:#}"))
         });
         match res {
             Ok(emb) => Ok(emb),
@@ -451,6 +485,7 @@ impl LazyLlamaEmbedder {
         }
     }
 
+    #[cfg(feature = "bench-tools")]
     pub fn count_tokens(&self, text: &str) -> Result<usize> {
         self.get_or_load()?.count_tokens(text)
     }
@@ -462,7 +497,11 @@ impl Embedder for LazyLlamaEmbedder {
     }
 
     fn backend_detail(&self) -> String {
-        format!("{} ({})", active_device_label(), self.manifest.gguf_file)
+        format!(
+            "{} ({})",
+            active_device_label(self.device.as_deref()),
+            self.manifest.gguf_file
+        )
     }
 
     fn model_id(&self) -> &str {

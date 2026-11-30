@@ -1,53 +1,40 @@
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use super::common::{
     NormOptions, build_standard_symbol, is_comment_kind, is_noise_callee, node_text,
     qualify_colons, unquote_string,
 };
-use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
 
-pub struct CExtractor;
+define_extractor!(
+    CExtractor,
+    C_EXTRACTOR,
+    id: "c",
+    patterns: &["*.c", "*.h"],
+    language: tree_sitter_c::LANGUAGE.into(),
+    extract: extract_c,
+);
 
-pub static C_EXTRACTOR: CExtractor = CExtractor;
-
-impl LanguageExtractor for CExtractor {
-    fn id(&self) -> &'static str {
-        "c"
-    }
-
-    fn matches_path(&self, path: &str) -> bool {
-        path.ends_with(".c") || path.ends_with(".h")
-    }
-
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["*.c", "*.h"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_c::LANGUAGE.into()
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        let mut symbols = Vec::new();
-        let mut imports = Vec::new();
-        let mut edges = Vec::new();
-        let path_is_test = is_test_path(path);
-        walk_c(
-            tree.root_node(),
-            path,
-            src,
-            &[],
-            path_is_test,
-            &mut symbols,
-            &mut imports,
-            &mut edges,
-        );
-        ExtractedFile {
-            symbols,
-            imports,
-            edges,
-            had_errors: tree.root_node().has_error(),
-        }
+fn extract_c(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
+    let mut symbols = Vec::new();
+    let mut imports = Vec::new();
+    let mut edges = Vec::new();
+    let path_is_test = is_test_path(path);
+    walk_c(
+        tree.root_node(),
+        path,
+        src,
+        &[],
+        path_is_test,
+        &mut symbols,
+        &mut imports,
+        &mut edges,
+    );
+    ExtractedFile {
+        symbols,
+        imports,
+        edges,
+        had_errors: tree.root_node().has_error(),
     }
 }
 
@@ -142,7 +129,7 @@ fn collect_c_calls(
                         src_symbol: src_symbol.to_string(),
                         src_start_line,
                         dst_symbol: d,
-                        edge_kind: "calls".to_string(),
+                        edge_kind: EdgeKind::Calls,
                         confidence: 1.0,
                     });
                 }

@@ -1,13 +1,18 @@
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use super::common::{
     NormOptions, build_standard_symbol, is_comment_kind, node_text, unquote_string,
 };
-use super::{ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{ExtractedFile, ExtractedSymbol, is_test_path};
 
-pub struct JsonExtractor;
-
-pub static JSON_EXTRACTOR: JsonExtractor = JsonExtractor;
+define_extractor!(
+    JsonExtractor,
+    JSON_EXTRACTOR,
+    id: "json",
+    patterns: &["*.json", "*.jsonc"],
+    language: tree_sitter_json::LANGUAGE.into(),
+    extract: extract_json,
+);
 
 const MANIFEST_DEPTH2_SECTIONS: &[&str] = &[
     "scripts",
@@ -22,51 +27,29 @@ const MANIFEST_DEPTH2_SECTIONS: &[&str] = &[
     "$defs",
 ];
 
-impl LanguageExtractor for JsonExtractor {
-    fn id(&self) -> &'static str {
-        "json"
+fn extract_json(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
+    let mut symbols = Vec::new();
+    let mut imports = Vec::new();
+    let path_is_test = is_test_path(path);
+    let root = tree.root_node();
+
+    collect_json_refs(root, src, &mut imports);
+    if let Some(top_obj) = find_top_object(root) {
+        extract_json_object(top_obj, path, src, None, 1, path_is_test, &mut symbols);
     }
 
-    fn matches_path(&self, path: &str) -> bool {
-        path.ends_with(".json") || path.ends_with(".jsonc")
-    }
-
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["*.json", "*.jsonc"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_json::LANGUAGE.into()
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        let mut symbols = Vec::new();
-        let mut imports = Vec::new();
-        let path_is_test = is_test_path(path);
-        let root = tree.root_node();
-
-        collect_json_refs(root, src, &mut imports);
-        if let Some(top_obj) = find_top_object(root) {
-            extract_json_object(top_obj, path, src, None, 1, path_is_test, &mut symbols);
-        }
-
-        ExtractedFile {
-            symbols,
-            imports,
-            edges: Vec::new(),
-            had_errors: root.has_error(),
-        }
+    ExtractedFile {
+        symbols,
+        imports,
+        edges: Vec::new(),
+        had_errors: root.has_error(),
     }
 }
 
 fn find_top_object(node: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if child.kind() == "object" {
-            return Some(child);
-        }
-    }
-    None
+    let res = node.named_children(&mut cursor).find(|&child| child.kind() == "object");
+    res
 }
 
 fn extract_json_object(

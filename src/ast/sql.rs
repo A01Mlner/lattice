@@ -1,86 +1,43 @@
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::Node;
 
-use super::common::{NormOptions, build_standard_symbol, compact_ws, is_comment_kind, node_text};
-use super::{ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::common::{
+    DeclarativeSpec, LeafRule, WalkCtx, compact_ws, node_text, walk_declarative,
+};
 
-pub struct SqlExtractor;
+define_extractor!(
+    SqlExtractor,
+    SQL_EXTRACTOR,
+    id: "sql",
+    patterns: &["*.sql"],
+    language: tree_sitter_sequel::LANGUAGE.into(),
+    extract: |tree, src, path| walk_declarative(tree, src, path, &SQL_SPEC),
+);
 
-pub static SQL_EXTRACTOR: SqlExtractor = SqlExtractor;
+const SQL_LEAVES: &[LeafRule] = &[
+    LeafRule { node_kinds: &["create_table"], symbol_kind: "table", method_when_scoped: false, name_field: None, fallback_prefix: "table" },
+    LeafRule { node_kinds: &["create_view"], symbol_kind: "view", method_when_scoped: false, name_field: None, fallback_prefix: "view" },
+    LeafRule { node_kinds: &["create_materialized_view"], symbol_kind: "materialized_view", method_when_scoped: false, name_field: None, fallback_prefix: "materialized_view" },
+    LeafRule { node_kinds: &["create_function"], symbol_kind: "function", method_when_scoped: false, name_field: None, fallback_prefix: "function" },
+    LeafRule { node_kinds: &["create_procedure"], symbol_kind: "procedure", method_when_scoped: false, name_field: None, fallback_prefix: "procedure" },
+    LeafRule { node_kinds: &["create_trigger"], symbol_kind: "trigger", method_when_scoped: false, name_field: None, fallback_prefix: "trigger" },
+    LeafRule { node_kinds: &["create_index"], symbol_kind: "index", method_when_scoped: false, name_field: None, fallback_prefix: "index" },
+];
 
-impl LanguageExtractor for SqlExtractor {
-    fn id(&self) -> &'static str {
-        "sql"
-    }
+static SQL_SPEC: DeclarativeSpec = DeclarativeSpec {
+    leaves: SQL_LEAVES,
+    resolve_name: Some(find_sql_object_name),
+    ..DeclarativeSpec::DEFAULT
+};
 
-    fn matches_path(&self, path: &str) -> bool {
-        path.ends_with(".sql")
-    }
-
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["*.sql"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_sequel::LANGUAGE.into()
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        let mut symbols = Vec::new();
-        let path_is_test = is_test_path(path);
-        walk_sql(tree.root_node(), path, src, path_is_test, &mut symbols);
-        ExtractedFile {
-            symbols,
-            imports: Vec::new(),
-            edges: Vec::new(),
-            had_errors: tree.root_node().has_error(),
-        }
-    }
-}
-
-fn find_sql_object_name(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+fn find_sql_object_name(ctx: &WalkCtx<'_>, node: Node<'_>) -> Option<String> {
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if child.kind() == "object_reference" {
-            return Some(compact_ws(&node_text(child, bytes)));
+            return Some(compact_ws(&node_text(child, ctx.bytes)));
         }
         if child.kind() == "identifier" {
-            return Some(node_text(child, bytes));
+            return Some(node_text(child, ctx.bytes));
         }
     }
     None
-}
-
-fn walk_sql(
-    node: Node<'_>,
-    path: &str,
-    bytes: &[u8],
-    in_test: bool,
-    symbols: &mut Vec<ExtractedSymbol>,
-) {
-    let opts = NormOptions::default();
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.is_extra() || is_comment_kind(child.kind()) {
-            continue;
-        }
-        let kind_label = match child.kind() {
-            "create_table" => Some("table"),
-            "create_view" => Some("view"),
-            "create_materialized_view" => Some("materialized_view"),
-            "create_function" => Some("function"),
-            "create_procedure" => Some("procedure"),
-            "create_trigger" => Some("trigger"),
-            "create_index" => Some("index"),
-            _ => None,
-        };
-        if let Some(kind) = kind_label {
-            let name = find_sql_object_name(child, bytes)
-                .unwrap_or_else(|| format!("{kind}_{}", child.start_position().row + 1));
-            symbols.push(build_standard_symbol(
-                path, child, bytes, name, kind, in_test, opts, None,
-            ));
-        } else if child.named_child_count() > 0 {
-            walk_sql(child, path, bytes, in_test, symbols);
-        }
-    }
 }

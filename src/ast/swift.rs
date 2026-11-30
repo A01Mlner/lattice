@@ -1,53 +1,41 @@
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use super::common::{
     NormOptions, build_standard_symbol, compact_ws, is_comment_kind, node_text, qualify_dot,
     strip_generic_args, summarize_brace_container,
 };
-use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
 
-pub struct SwiftExtractor;
+define_extractor!(
+    SwiftExtractor,
+    SWIFT_EXTRACTOR,
+    id: "swift",
+    patterns: &["*.swift"],
+    language: tree_sitter_swift::LANGUAGE.into(),
+    extract: extract_swift,
+);
 
-pub static SWIFT_EXTRACTOR: SwiftExtractor = SwiftExtractor;
-
-impl LanguageExtractor for SwiftExtractor {
-    fn id(&self) -> &'static str {
-        "swift"
-    }
-
-    fn matches_path(&self, path: &str) -> bool {
-        path.ends_with(".swift")
-    }
-
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["*.swift"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_swift::LANGUAGE.into()
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        let mut symbols = Vec::new();
-        let mut imports = Vec::new();
-        let mut edges = Vec::new();
-        let path_is_test = is_test_path(path);
-        walk_swift(
-            tree.root_node(),
-            path,
-            src,
-            &[],
-            path_is_test,
-            &mut symbols,
-            &mut imports,
-            &mut edges,
-        );
-        ExtractedFile {
-            symbols,
-            imports,
-            edges,
-            had_errors: tree.root_node().has_error(),
-        }
+fn extract_swift(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
+    let mut symbols = Vec::new();
+    let mut imports = Vec::new();
+    let mut edges = Vec::new();
+    let mut scope = Vec::new();
+    let path_is_test = is_test_path(path);
+    walk_swift(
+        tree.root_node(),
+        path,
+        src,
+        &mut scope,
+        path_is_test,
+        &mut symbols,
+        &mut imports,
+        &mut edges,
+    );
+    ExtractedFile {
+        symbols,
+        imports,
+        edges,
+        had_errors: tree.root_node().has_error(),
     }
 }
 
@@ -56,7 +44,7 @@ fn walk_swift(
     node: Node<'_>,
     path: &str,
     bytes: &[u8],
-    scope: &[String],
+    scope: &mut Vec<String>,
     in_test: bool,
     symbols: &mut Vec<ExtractedSymbol>,
     imports: &mut Vec<String>,
@@ -117,18 +105,18 @@ fn walk_swift(
                 collect_swift_inheritance(child, bytes, &sym.symbol_name, sym.start_line, edges);
                 symbols.push(sym);
                 if let Some(body) = child.child_by_field_name("body") {
-                    let mut next_scope = scope.to_vec();
-                    next_scope.push(name);
+                    scope.push(name);
                     walk_swift(
                         body,
                         path,
                         bytes,
-                        &next_scope,
+                        scope,
                         is_test,
                         symbols,
                         imports,
                         edges,
                     );
+                    scope.pop();
                 }
             }
             "function_declaration" | "protocol_function_declaration" | "init_declaration" => {
@@ -181,7 +169,7 @@ fn collect_swift_inheritance(
                     src_symbol: src_symbol.to_string(),
                     src_start_line,
                     dst_symbol: base,
-                    edge_kind: "implements".to_string(),
+                    edge_kind: EdgeKind::Implements,
                     confidence: 1.0,
                 });
             }

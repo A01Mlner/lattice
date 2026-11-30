@@ -1,53 +1,41 @@
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use super::common::{
     MAX_EMBED_CHARS, NormOptions, cap_embed_text, compact_ws, is_comment_kind, is_noise_callee,
     node_text, push_header_and_docs, qualify_colons, serialize_normalized_ast, strip_generic_args,
 };
-use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
 
-pub struct RustExtractor;
+define_extractor!(
+    RustExtractor,
+    RUST_EXTRACTOR,
+    id: "rust",
+    patterns: &["*.rs"],
+    language: tree_sitter_rust::LANGUAGE.into(),
+    extract: extract_rust,
+);
 
-pub static RUST_EXTRACTOR: RustExtractor = RustExtractor;
-
-impl LanguageExtractor for RustExtractor {
-    fn id(&self) -> &'static str {
-        "rust"
-    }
-
-    fn matches_path(&self, path: &str) -> bool {
-        path.ends_with(".rs")
-    }
-
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["*.rs"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_rust::LANGUAGE.into()
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        let mut symbols = Vec::new();
-        let mut imports = Vec::new();
-        let mut edges = Vec::new();
-        let path_is_test = is_test_path(path);
-        extract_rust_node(
-            tree.root_node(),
-            path,
-            src,
-            &[],
-            path_is_test,
-            &mut symbols,
-            &mut imports,
-            &mut edges,
-        );
-        ExtractedFile {
-            symbols,
-            imports,
-            edges,
-            had_errors: tree.root_node().has_error(),
-        }
+fn extract_rust(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
+    let mut symbols = Vec::new();
+    let mut imports = Vec::new();
+    let mut edges = Vec::new();
+    let mut scope = Vec::new();
+    let path_is_test = is_test_path(path);
+    extract_rust_node(
+        tree.root_node(),
+        path,
+        src,
+        &mut scope,
+        path_is_test,
+        &mut symbols,
+        &mut imports,
+        &mut edges,
+    );
+    ExtractedFile {
+        symbols,
+        imports,
+        edges,
+        had_errors: tree.root_node().has_error(),
     }
 }
 
@@ -68,7 +56,7 @@ fn extract_rust_node(
     node: Node<'_>,
     path: &str,
     bytes: &[u8],
-    scope: &[String],
+    scope: &mut Vec<String>,
     in_test_scope: bool,
     symbols: &mut Vec<ExtractedSymbol>,
     imports: &mut Vec<String>,
@@ -113,18 +101,18 @@ fn extract_rust_node(
                         || name == "tests"
                         || name == "test"
                         || rust_attrs_indicate_test(&attrs, bytes);
-                    let mut next_scope = scope.to_vec();
-                    next_scope.push(name);
+                    scope.push(name);
                     extract_rust_node(
                         body,
                         path,
                         bytes,
-                        &next_scope,
+                        scope,
                         mod_is_test,
                         symbols,
                         imports,
                         edges,
                     );
+                    scope.pop();
                 } else {
                     imports.push(name);
                 }
@@ -232,7 +220,7 @@ fn extract_rust_node(
                         src_symbol: clean_ty_bare,
                         src_start_line: sym.start_line,
                         dst_symbol: clean_tr_bare,
-                        edge_kind: "implements".to_string(),
+                        edge_kind: EdgeKind::Implements,
                         confidence: 1.0,
                     });
                 }
@@ -353,7 +341,7 @@ fn collect_rust_calls(
                             src_symbol: src_symbol.to_string(),
                             src_start_line,
                             dst_symbol: dst,
-                            edge_kind: "calls".to_string(),
+                            edge_kind: EdgeKind::Calls,
                             confidence: 1.0,
                         });
                     }
@@ -369,7 +357,7 @@ fn collect_rust_calls(
                         src_symbol: src_symbol.to_string(),
                         src_start_line,
                         dst_symbol: bare,
-                        edge_kind: "calls".to_string(),
+                        edge_kind: EdgeKind::Calls,
                         confidence: 1.0,
                     });
                 }
@@ -398,7 +386,7 @@ fn collect_rust_token_tree_calls(
     bytes: &[u8],
     src_symbol: &str,
     src_start_line: usize,
-    owner_bare: Option<&str>,
+    _owner_bare: Option<&str>,
     edges: &mut Vec<ExtractedEdge>,
 ) {
     let mut cursor = node.walk();
@@ -406,7 +394,7 @@ fn collect_rust_token_tree_calls(
     for i in 0..children.len() {
         let cur = children[i];
         if cur.kind() == "token_tree" {
-            collect_rust_token_tree_calls(cur, bytes, src_symbol, src_start_line, owner_bare, edges);
+            collect_rust_token_tree_calls(cur, bytes, src_symbol, src_start_line, _owner_bare, edges);
         }
         if i + 1 < children.len() {
             let next = children[i + 1];
@@ -419,7 +407,7 @@ fn collect_rust_token_tree_calls(
                         src_symbol: src_symbol.to_string(),
                         src_start_line,
                         dst_symbol: name,
-                        edge_kind: "calls".to_string(),
+                        edge_kind: EdgeKind::Calls,
                         confidence: 1.0,
                     });
                 }

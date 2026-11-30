@@ -261,17 +261,7 @@ pub fn install_model(
         };
 
         let gguf_url = format!("https://huggingface.co/{repo_id}/resolve/main/{remote_file}");
-        let local_gguf = tmp_dir.join("model.gguf");
-        download_hf_file(&agent, &gguf_url, &local_gguf, hf_token.as_deref())?;
-
-        let native_dims = LlamaCppEmbedder::inspect_gguf_dims(&local_gguf)?;
-        if let Some(d) = matryoshka_dims {
-            if d == 0 || d > native_dims {
-                return Err(anyhow!(
-                    "requested --dims {d} exceeds model native n_embd {native_dims}"
-                ));
-            }
-        }
+        download_hf_file(&agent, &gguf_url, &tmp_dir.join("model.gguf"), hf_token.as_deref())?;
 
         let (default_pooling, query_prefix, doc_prefix) = match alias {
             Some(ref a) => (
@@ -281,49 +271,87 @@ pub fn install_model(
             ),
             None => infer_defaults_from_hint(&format!("{repo_id}/{remote_file}")),
         };
-        let pooling = pooling_override.unwrap_or(default_pooling);
-
-        let manifest = ModelManifest {
-            name: slug.clone(),
-            source: format!("{repo_id}:{remote_file}"),
-            gguf_file: "model.gguf".to_string(),
-            pooling,
-            dims: native_dims,
-            matryoshka_dims,
-            max_tokens,
-            query_prefix,
-            doc_prefix,
-        };
-        fs::write(
-            tmp_dir.join("lattice_model.json"),
-            serde_json::to_string_pretty(&manifest)?,
-        )?;
-
-        smoke_test_model(&tmp_dir, manifest.matryoshka_dims.unwrap_or(manifest.dims))?;
-
-        if model_dir.exists() {
-            fs::remove_dir_all(&model_dir)?;
-        }
-        fs::rename(&tmp_dir, &model_dir)?;
-        set_active_model(&slug)?;
-
-        Ok(ModelListEntry {
-            name: manifest.name,
-            active: true,
-            gguf_file: manifest.gguf_file,
-            pooling: manifest.pooling,
-            dims: manifest.dims,
-            matryoshka_dims: manifest.matryoshka_dims,
-            max_tokens: manifest.max_tokens,
-            source: manifest.source,
-            path: model_dir.display().to_string(),
-        })
+        finalize_staged_model(
+            &tmp_dir,
+            &model_dir,
+            StagedModelMeta {
+                slug: &slug,
+                source: format!("{repo_id}:{remote_file}"),
+                pooling: pooling_override.unwrap_or(default_pooling),
+                matryoshka_dims,
+                max_tokens,
+                query_prefix,
+                doc_prefix,
+            },
+        )
     })();
 
     if install_res.is_err() && tmp_dir.exists() {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
     install_res
+}
+
+struct StagedModelMeta<'a> {
+    slug: &'a str,
+    source: String,
+    pooling: PoolingStrategy,
+    matryoshka_dims: Option<usize>,
+    max_tokens: usize,
+    query_prefix: String,
+    doc_prefix: String,
+}
+
+fn finalize_staged_model(
+    tmp_dir: &Path,
+    model_dir: &Path,
+    meta: StagedModelMeta<'_>,
+) -> Result<ModelListEntry> {
+    let gguf_path = tmp_dir.join("model.gguf");
+    let native_dims = LlamaCppEmbedder::inspect_gguf_dims(&gguf_path)?;
+    if let Some(d) = meta.matryoshka_dims {
+        if d == 0 || d > native_dims {
+            return Err(anyhow!(
+                "requested --dims {d} exceeds model native n_embd {native_dims}"
+            ));
+        }
+    }
+
+    let manifest = ModelManifest {
+        name: meta.slug.to_string(),
+        source: meta.source,
+        gguf_file: "model.gguf".to_string(),
+        pooling: meta.pooling,
+        dims: native_dims,
+        matryoshka_dims: meta.matryoshka_dims,
+        max_tokens: meta.max_tokens,
+        query_prefix: meta.query_prefix,
+        doc_prefix: meta.doc_prefix,
+    };
+    fs::write(
+        tmp_dir.join("lattice_model.json"),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
+
+    smoke_test_model(tmp_dir, manifest.matryoshka_dims.unwrap_or(manifest.dims))?;
+
+    if model_dir.exists() {
+        fs::remove_dir_all(model_dir)?;
+    }
+    fs::rename(tmp_dir, model_dir)?;
+    set_active_model(meta.slug)?;
+
+    Ok(ModelListEntry {
+        name: manifest.name,
+        active: true,
+        gguf_file: manifest.gguf_file,
+        pooling: manifest.pooling,
+        dims: manifest.dims,
+        matryoshka_dims: manifest.matryoshka_dims,
+        max_tokens: manifest.max_tokens,
+        source: manifest.source,
+        path: model_dir.display().to_string(),
+    })
 }
 
 fn find_gguf_in_path(path: &Path) -> Result<PathBuf> {
@@ -385,57 +413,25 @@ pub fn import_model(local_path: &Path, opts: &ImportModelOptions) -> Result<Mode
             fs::copy(&src_gguf, &dst_gguf)?;
         }
 
-        let native_dims = LlamaCppEmbedder::inspect_gguf_dims(&dst_gguf)?;
-        if let Some(d) = opts.dims {
-            if d == 0 || d > native_dims {
-                return Err(anyhow!(
-                    "requested --dims {d} exceeds model native n_embd {native_dims}"
-                ));
-            }
-        }
-
         let hint = format!(
             "{} {}",
             slug,
             src_gguf.file_name().and_then(|s| s.to_str()).unwrap_or("")
         );
         let (default_pooling, default_q_pref, default_d_pref) = infer_defaults_from_hint(&hint);
-
-        let manifest = ModelManifest {
-            name: slug.clone(),
-            source: fs::canonicalize(&src_gguf)?.display().to_string(),
-            gguf_file: "model.gguf".to_string(),
-            pooling: opts.pooling.unwrap_or(default_pooling),
-            dims: native_dims,
-            matryoshka_dims: opts.dims,
-            max_tokens: opts.max_tokens,
-            query_prefix: opts.query_prefix.clone().unwrap_or(default_q_pref),
-            doc_prefix: opts.doc_prefix.clone().unwrap_or(default_d_pref),
-        };
-        fs::write(
-            tmp_dir.join("lattice_model.json"),
-            serde_json::to_string_pretty(&manifest)?,
-        )?;
-
-        smoke_test_model(&tmp_dir, manifest.matryoshka_dims.unwrap_or(manifest.dims))?;
-
-        if model_dir.exists() {
-            fs::remove_dir_all(&model_dir)?;
-        }
-        fs::rename(&tmp_dir, &model_dir)?;
-        set_active_model(&slug)?;
-
-        Ok(ModelListEntry {
-            name: manifest.name,
-            active: true,
-            gguf_file: manifest.gguf_file,
-            pooling: manifest.pooling,
-            dims: manifest.dims,
-            matryoshka_dims: manifest.matryoshka_dims,
-            max_tokens: manifest.max_tokens,
-            source: manifest.source,
-            path: model_dir.display().to_string(),
-        })
+        finalize_staged_model(
+            &tmp_dir,
+            &model_dir,
+            StagedModelMeta {
+                slug: &slug,
+                source: fs::canonicalize(&src_gguf)?.display().to_string(),
+                pooling: opts.pooling.unwrap_or(default_pooling),
+                matryoshka_dims: opts.dims,
+                max_tokens: opts.max_tokens,
+                query_prefix: opts.query_prefix.clone().unwrap_or(default_q_pref),
+                doc_prefix: opts.doc_prefix.clone().unwrap_or(default_d_pref),
+            },
+        )
     })();
 
     if res.is_err() && tmp_dir.exists() {

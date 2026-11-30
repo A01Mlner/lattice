@@ -1,53 +1,41 @@
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use super::common::{
     MAX_EMBED_CHARS, NormOptions, cap_embed_text, compact_ws, is_comment_kind, is_noise_callee,
     node_text, push_header_and_docs, qualify_dot, serialize_normalized_ast, strip_generic_args,
 };
-use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
 
-pub struct PythonExtractor;
+define_extractor!(
+    PythonExtractor,
+    PYTHON_EXTRACTOR,
+    id: "python",
+    patterns: &["*.py", "*.pyi"],
+    language: tree_sitter_python::LANGUAGE.into(),
+    extract: extract_python,
+);
 
-pub static PYTHON_EXTRACTOR: PythonExtractor = PythonExtractor;
-
-impl LanguageExtractor for PythonExtractor {
-    fn id(&self) -> &'static str {
-        "python"
-    }
-
-    fn matches_path(&self, path: &str) -> bool {
-        path.ends_with(".py") || path.ends_with(".pyi")
-    }
-
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["*.py", "*.pyi"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_python::LANGUAGE.into()
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        let mut symbols = Vec::new();
-        let mut imports = Vec::new();
-        let mut edges = Vec::new();
-        let path_is_test = is_test_path(path);
-        extract_python_node(
-            tree.root_node(),
-            path,
-            src,
-            &[],
-            path_is_test,
-            &mut symbols,
-            &mut imports,
-            &mut edges,
-        );
-        ExtractedFile {
-            symbols,
-            imports,
-            edges,
-            had_errors: tree.root_node().has_error(),
-        }
+fn extract_python(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
+    let mut symbols = Vec::new();
+    let mut imports = Vec::new();
+    let mut edges = Vec::new();
+    let mut scope = Vec::new();
+    let path_is_test = is_test_path(path);
+    extract_python_node(
+        tree.root_node(),
+        path,
+        src,
+        &mut scope,
+        path_is_test,
+        &mut symbols,
+        &mut imports,
+        &mut edges,
+    );
+    ExtractedFile {
+        symbols,
+        imports,
+        edges,
+        had_errors: tree.root_node().has_error(),
     }
 }
 
@@ -56,7 +44,7 @@ fn extract_python_node(
     node: Node<'_>,
     path: &str,
     bytes: &[u8],
-    class_scope: &[String],
+    class_scope: &mut Vec<String>,
     in_test_scope: bool,
     symbols: &mut Vec<ExtractedSymbol>,
     imports: &mut Vec<String>,
@@ -151,7 +139,7 @@ fn handle_python_definition(
     hash_node: Node<'_>,
     def_node: Node<'_>,
     bytes: &[u8],
-    class_scope: &[String],
+    class_scope: &mut Vec<String>,
     in_test_scope: bool,
     symbols: &mut Vec<ExtractedSymbol>,
     imports: &mut Vec<String>,
@@ -187,7 +175,7 @@ fn handle_python_definition(
                                 src_symbol: sym.symbol_name.clone(),
                                 src_start_line: sym.start_line,
                                 dst_symbol: base,
-                                edge_kind: "implements".to_string(),
+                                edge_kind: EdgeKind::Implements,
                                 confidence: 1.0,
                             });
                         }
@@ -196,18 +184,18 @@ fn handle_python_definition(
             }
             symbols.push(sym);
             if let Some(body) = def_node.child_by_field_name("body") {
-                let mut next_scope = class_scope.to_vec();
-                next_scope.push(name);
+                class_scope.push(name);
                 extract_python_node(
                     body,
                     path,
                     bytes,
-                    &next_scope,
+                    class_scope,
                     is_test,
                     symbols,
                     imports,
                     edges,
                 );
+                class_scope.pop();
             }
         }
         "function_definition" => {
@@ -265,7 +253,7 @@ fn collect_python_calls(
                         src_symbol: src_symbol.to_string(),
                         src_start_line,
                         dst_symbol: d,
-                        edge_kind: "calls".to_string(),
+                        edge_kind: EdgeKind::Calls,
                         confidence: 1.0,
                     });
                 }

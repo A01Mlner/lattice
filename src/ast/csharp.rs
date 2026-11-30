@@ -1,53 +1,107 @@
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::Node;
 
 use super::common::{
-    NormOptions, build_standard_symbol, compact_ws, is_comment_kind, is_noise_callee, node_text,
-    qualify_dot, strip_generic_args, summarize_brace_container,
+    ContainerRule, DeclarativeSpec, LeafRule, VisitAction, WalkCtx, compact_ws, is_noise_callee,
+    node_text, strip_generic_args, walk_declarative, walk_declarative_node,
 };
-use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{EdgeKind, ExtractedEdge, ExtractedSymbol};
 
-pub struct CSharpExtractor;
+define_extractor!(
+    CSharpExtractor,
+    CSHARP_EXTRACTOR,
+    id: "csharp",
+    patterns: &["*.cs"],
+    language: tree_sitter_c_sharp::LANGUAGE.into(),
+    extract: |tree, src, path| walk_declarative(tree, src, path, &CSHARP_SPEC),
+);
 
-pub static CSHARP_EXTRACTOR: CSharpExtractor = CSharpExtractor;
+const CS_MEMBERS: &[&str] = &[
+    "method_declaration",
+    "constructor_declaration",
+    "property_declaration",
+    "field_declaration",
+];
 
-impl LanguageExtractor for CSharpExtractor {
-    fn id(&self) -> &'static str {
-        "csharp"
-    }
+const CS_CONTAINERS: &[ContainerRule] = &[
+    ContainerRule { node_kinds: &["class_declaration"], symbol_kind: "class", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: CS_MEMBERS, fallback_prefix: "AnonType" },
+    ContainerRule { node_kinds: &["struct_declaration"], symbol_kind: "struct", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: CS_MEMBERS, fallback_prefix: "AnonType" },
+    ContainerRule { node_kinds: &["interface_declaration"], symbol_kind: "interface", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: CS_MEMBERS, fallback_prefix: "AnonType" },
+    ContainerRule { node_kinds: &["enum_declaration"], symbol_kind: "enum", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: CS_MEMBERS, fallback_prefix: "AnonType" },
+    ContainerRule { node_kinds: &["record_declaration"], symbol_kind: "record", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: CS_MEMBERS, fallback_prefix: "AnonType" },
+];
 
-    fn matches_path(&self, path: &str) -> bool {
-        path.ends_with(".cs")
-    }
+const CS_LEAVES: &[LeafRule] = &[
+    LeafRule { node_kinds: &["method_declaration"], symbol_kind: "method", method_when_scoped: false, name_field: Some("name"), fallback_prefix: "anon_method" },
+    LeafRule { node_kinds: &["constructor_declaration"], symbol_kind: "constructor", method_when_scoped: false, name_field: Some("name"), fallback_prefix: "anon_method" },
+];
 
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["*.cs"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_c_sharp::LANGUAGE.into()
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        let mut symbols = Vec::new();
-        let mut imports = Vec::new();
-        let mut edges = Vec::new();
-        let path_is_test = is_test_path(path);
-        walk_csharp(
-            tree.root_node(),
-            path,
-            src,
-            &[],
-            path_is_test,
-            &mut symbols,
-            &mut imports,
-            &mut edges,
-        );
-        ExtractedFile {
-            symbols,
-            imports,
-            edges,
-            had_errors: tree.root_node().has_error(),
+static CSHARP_SPEC: DeclarativeSpec = DeclarativeSpec {
+    containers: CS_CONTAINERS,
+    leaves: CS_LEAVES,
+    custom_node: Some(cs_custom_node),
+    is_test_node: Some(|ctx: &WalkCtx<'_>, node: Node<'_>, name: &str| {
+        let is_container = !matches!(node.kind(), "method_declaration" | "constructor_declaration");
+        (is_container && (name.ends_with("Test") || name.ends_with("Tests")))
+            || cs_has_test_attr(node, ctx.bytes)
+    }),
+    on_container: Some(|ctx: &mut WalkCtx<'_>, node: Node<'_>, sym: &ExtractedSymbol| {
+        collect_cs_base_list(node, ctx.bytes, &sym.symbol_name, sym.start_line, &mut ctx.edges);
+    }),
+    on_leaf: Some(|ctx: &mut WalkCtx<'_>, node: Node<'_>, sym: &ExtractedSymbol| {
+        if let Some(body) = node.child_by_field_name("body") {
+            collect_cs_calls(body, ctx.bytes, &sym.symbol_name, sym.start_line, &mut ctx.edges);
         }
+    }),
+    ..DeclarativeSpec::DEFAULT
+};
+
+fn cs_custom_node(ctx: &mut WalkCtx<'_>, child: Node<'_>, in_test: bool) -> VisitAction {
+    match child.kind() {
+        "using_directive" => {
+            if let Some(name_node) = child.child_by_field_name("name") {
+                let target = compact_ws(&node_text(name_node, ctx.bytes));
+                if !target.is_empty() {
+                    ctx.imports.push(target);
+                }
+            } else {
+                let raw = node_text(child, ctx.bytes);
+                let cleaned = raw
+                    .trim()
+                    .trim_start_matches("global")
+                    .trim()
+                    .trim_start_matches("using")
+                    .trim()
+                    .trim_start_matches("static")
+                    .trim()
+                    .trim_end_matches(';')
+                    .trim()
+                    .to_string();
+                if !cleaned.is_empty() {
+                    ctx.imports.push(cleaned);
+                }
+            }
+            VisitAction::Done
+        }
+        "file_scoped_namespace_declaration" => {
+            if let Some(ns_node) = child.child_by_field_name("name") {
+                let ns_name = compact_ws(&node_text(ns_node, ctx.bytes));
+                if !ns_name.is_empty() {
+                    ctx.scope.push(ns_name);
+                }
+            }
+            walk_declarative_node(child, ctx, in_test, &CSHARP_SPEC);
+            VisitAction::Done
+        }
+        "namespace_declaration" => {
+            let ns_name = child
+                .child_by_field_name("name")
+                .map(|n| compact_ws(&node_text(n, ctx.bytes)))
+                .unwrap_or_default();
+            let target = child.child_by_field_name("body").unwrap_or(child);
+            ctx.with_scope(ns_name, |c| walk_declarative_node(target, c, in_test, &CSHARP_SPEC));
+            VisitAction::Done
+        }
+        _ => VisitAction::Continue,
     }
 }
 
@@ -66,196 +120,6 @@ fn cs_has_test_attr(node: Node<'_>, bytes: &[u8]) -> bool {
         }
     }
     false
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk_csharp(
-    node: Node<'_>,
-    path: &str,
-    bytes: &[u8],
-    scope: &[String],
-    in_test: bool,
-    symbols: &mut Vec<ExtractedSymbol>,
-    imports: &mut Vec<String>,
-    edges: &mut Vec<ExtractedEdge>,
-) {
-    let opts = NormOptions::default();
-    let mut active_scope = scope.to_vec();
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.is_extra() || is_comment_kind(child.kind()) {
-            continue;
-        }
-        match child.kind() {
-            "using_directive" => {
-                if let Some(name_node) = child.child_by_field_name("name") {
-                    let target = compact_ws(&node_text(name_node, bytes));
-                    if !target.is_empty() {
-                        imports.push(target);
-                    }
-                } else {
-                    let raw = node_text(child, bytes);
-                    let cleaned = raw
-                        .trim()
-                        .trim_start_matches("global")
-                        .trim()
-                        .trim_start_matches("using")
-                        .trim()
-                        .trim_start_matches("static")
-                        .trim()
-                        .trim_end_matches(';')
-                        .trim()
-                        .to_string();
-                    if !cleaned.is_empty() {
-                        imports.push(cleaned);
-                    }
-                }
-            }
-            "file_scoped_namespace_declaration" => {
-                if let Some(ns_node) = child.child_by_field_name("name") {
-                    let ns_name = compact_ws(&node_text(ns_node, bytes));
-                    if !ns_name.is_empty() {
-                        active_scope = scope.to_vec();
-                        active_scope.push(ns_name);
-                    }
-                }
-                walk_csharp(
-                    child,
-                    path,
-                    bytes,
-                    &active_scope,
-                    in_test,
-                    symbols,
-                    imports,
-                    edges,
-                );
-            }
-            "namespace_declaration" => {
-                let ns_name = child
-                    .child_by_field_name("name")
-                    .map(|n| compact_ws(&node_text(n, bytes)))
-                    .unwrap_or_default();
-                let mut next_scope = active_scope.clone();
-                if !ns_name.is_empty() {
-                    next_scope.push(ns_name);
-                }
-                if let Some(body) = child.child_by_field_name("body") {
-                    walk_csharp(
-                        body,
-                        path,
-                        bytes,
-                        &next_scope,
-                        in_test,
-                        symbols,
-                        imports,
-                        edges,
-                    );
-                } else {
-                    walk_csharp(
-                        child,
-                        path,
-                        bytes,
-                        &next_scope,
-                        in_test,
-                        symbols,
-                        imports,
-                        edges,
-                    );
-                }
-            }
-            "class_declaration"
-            | "struct_declaration"
-            | "interface_declaration"
-            | "enum_declaration"
-            | "record_declaration" => {
-                let kind = match child.kind() {
-                    "struct_declaration" => "struct",
-                    "interface_declaration" => "interface",
-                    "enum_declaration" => "enum",
-                    "record_declaration" => "record",
-                    _ => "class",
-                };
-                let name = child
-                    .child_by_field_name("name")
-                    .map(|n| node_text(n, bytes))
-                    .unwrap_or_else(|| format!("AnonType_{}", child.start_position().row + 1));
-                let full_name = qualify_dot(&active_scope, &name);
-                let is_test = in_test
-                    || name.ends_with("Test")
-                    || name.ends_with("Tests")
-                    || cs_has_test_attr(child, bytes);
-                let summary = child.child_by_field_name("body").map(|body| {
-                    summarize_brace_container(
-                        path,
-                        &full_name,
-                        child,
-                        body,
-                        &[
-                            "method_declaration",
-                            "constructor_declaration",
-                            "property_declaration",
-                            "field_declaration",
-                        ],
-                        "body",
-                        bytes,
-                    )
-                });
-                let sym = build_standard_symbol(
-                    path, child, bytes, full_name, kind, is_test, opts, summary,
-                );
-                collect_cs_base_list(child, bytes, &sym.symbol_name, sym.start_line, edges);
-                symbols.push(sym);
-                if let Some(body) = child.child_by_field_name("body") {
-                    let mut next_scope = active_scope.clone();
-                    next_scope.push(name);
-                    walk_csharp(
-                        body,
-                        path,
-                        bytes,
-                        &next_scope,
-                        is_test,
-                        symbols,
-                        imports,
-                        edges,
-                    );
-                }
-            }
-            "method_declaration" | "constructor_declaration" => {
-                let kind = if child.kind() == "constructor_declaration" {
-                    "constructor"
-                } else {
-                    "method"
-                };
-                let name = child
-                    .child_by_field_name("name")
-                    .map(|n| node_text(n, bytes))
-                    .unwrap_or_else(|| format!("anon_method_{}", child.start_position().row + 1));
-                let full_name = qualify_dot(&active_scope, &name);
-                let is_test = in_test || cs_has_test_attr(child, bytes);
-                let sym = build_standard_symbol(
-                    path, child, bytes, full_name, kind, is_test, opts, None,
-                );
-                if let Some(body) = child.child_by_field_name("body") {
-                    collect_cs_calls(body, bytes, &sym.symbol_name, sym.start_line, edges);
-                }
-                symbols.push(sym);
-            }
-            _ => {
-                if child.named_child_count() > 0 {
-                    walk_csharp(
-                        child,
-                        path,
-                        bytes,
-                        &active_scope,
-                        in_test,
-                        symbols,
-                        imports,
-                        edges,
-                    );
-                }
-            }
-        }
-    }
 }
 
 fn collect_cs_base_list(
@@ -285,7 +149,7 @@ fn collect_cs_base_list(
                         src_symbol: src_symbol.to_string(),
                         src_start_line,
                         dst_symbol: clean,
-                        edge_kind: "implements".to_string(),
+                        edge_kind: EdgeKind::Implements,
                         confidence: 1.0,
                     });
                 }
@@ -317,7 +181,7 @@ fn collect_cs_calls(
                             src_symbol: src_symbol.to_string(),
                             src_start_line,
                             dst_symbol: d,
-                            edge_kind: "calls".to_string(),
+                            edge_kind: EdgeKind::Calls,
                             confidence: 1.0,
                         });
                     }
@@ -333,7 +197,7 @@ fn collect_cs_calls(
                         src_symbol: src_symbol.to_string(),
                         src_start_line,
                         dst_symbol: clean,
-                        edge_kind: "calls".to_string(),
+                        edge_kind: EdgeKind::Calls,
                         confidence: 1.0,
                     });
                 }

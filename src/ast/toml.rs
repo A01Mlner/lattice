@@ -1,41 +1,28 @@
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use super::common::{
     NormOptions, build_standard_symbol, is_comment_kind, node_text, unquote_string,
 };
-use super::{ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{ExtractedFile, ExtractedSymbol, is_test_path};
 
-pub struct TomlExtractor;
+define_extractor!(
+    TomlExtractor,
+    TOML_EXTRACTOR,
+    id: "toml",
+    patterns: &["*.toml"],
+    language: tree_sitter_toml_ng::LANGUAGE.into(),
+    extract: extract_toml,
+);
 
-pub static TOML_EXTRACTOR: TomlExtractor = TomlExtractor;
-
-impl LanguageExtractor for TomlExtractor {
-    fn id(&self) -> &'static str {
-        "toml"
-    }
-
-    fn matches_path(&self, path: &str) -> bool {
-        path.ends_with(".toml")
-    }
-
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["*.toml"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_toml_ng::LANGUAGE.into()
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        let mut symbols = Vec::new();
-        let path_is_test = is_test_path(path);
-        walk_toml(tree.root_node(), path, src, path_is_test, &mut symbols);
-        ExtractedFile {
-            symbols,
-            imports: Vec::new(),
-            edges: Vec::new(),
-            had_errors: tree.root_node().has_error(),
-        }
+fn extract_toml(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
+    let mut symbols = Vec::new();
+    let path_is_test = is_test_path(path);
+    walk_toml(tree.root_node(), path, src, path_is_test, &mut symbols);
+    ExtractedFile {
+        symbols,
+        imports: Vec::new(),
+        edges: Vec::new(),
+        had_errors: tree.root_node().has_error(),
     }
 }
 

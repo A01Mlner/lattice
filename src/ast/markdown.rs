@@ -1,47 +1,34 @@
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use super::common::{build_span_symbol, compact_ws, node_text};
-use super::{ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{ExtractedFile, ExtractedSymbol, is_test_path};
 
-pub struct MarkdownExtractor;
+define_extractor!(
+    MarkdownExtractor,
+    MARKDOWN_EXTRACTOR,
+    id: "markdown",
+    patterns: &["*.md", "*.mdx", "*.markdown"],
+    language: tree_sitter_md::LANGUAGE.into(),
+    extract: extract_markdown,
+);
 
-pub static MARKDOWN_EXTRACTOR: MarkdownExtractor = MarkdownExtractor;
-
-impl LanguageExtractor for MarkdownExtractor {
-    fn id(&self) -> &'static str {
-        "markdown"
-    }
-
-    fn matches_path(&self, path: &str) -> bool {
-        path.ends_with(".md") || path.ends_with(".mdx") || path.ends_with(".markdown")
-    }
-
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["*.md", "*.mdx", "*.markdown"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_md::LANGUAGE.into()
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        let mut symbols = Vec::new();
-        let mut imports = Vec::new();
-        let path_is_test = is_test_path(path);
-        walk_markdown(
-            tree.root_node(),
-            path,
-            src,
-            path_is_test,
-            &mut symbols,
-        );
-        extract_relative_md_links(src, &mut imports);
-        ExtractedFile {
-            symbols,
-            imports,
-            edges: Vec::new(),
-            had_errors: tree.root_node().has_error(),
-        }
+fn extract_markdown(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
+    let mut symbols = Vec::new();
+    let mut imports = Vec::new();
+    let path_is_test = is_test_path(path);
+    walk_markdown(
+        tree.root_node(),
+        path,
+        src,
+        path_is_test,
+        &mut symbols,
+    );
+    extract_relative_md_links(src, &mut imports);
+    ExtractedFile {
+        symbols,
+        imports,
+        edges: Vec::new(),
+        had_errors: tree.root_node().has_error(),
     }
 }
 

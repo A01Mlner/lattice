@@ -1,64 +1,48 @@
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use super::common::{
     NormOptions, build_standard_symbol, compact_ws, is_comment_kind, node_text, qualify_dot,
     strip_generic_args, summarize_brace_container,
 };
-use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
 
-pub struct KotlinExtractor;
+define_extractor!(
+    KotlinExtractor,
+    KOTLIN_EXTRACTOR,
+    id: "kotlin",
+    patterns: &["*.kt", "*.kts"],
+    language: tree_sitter_kotlin_sg::LANGUAGE.into(),
+    extract: extract_kotlin,
+);
 
-pub static KOTLIN_EXTRACTOR: KotlinExtractor = KotlinExtractor;
-
-impl LanguageExtractor for KotlinExtractor {
-    fn id(&self) -> &'static str {
-        "kotlin"
-    }
-
-    fn matches_path(&self, path: &str) -> bool {
-        path.ends_with(".kt") || path.ends_with(".kts")
-    }
-
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["*.kt", "*.kts"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_kotlin_sg::LANGUAGE.into()
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        let mut symbols = Vec::new();
-        let mut imports = Vec::new();
-        let mut edges = Vec::new();
-        let path_is_test = is_test_path(path);
-        walk_kotlin(
-            tree.root_node(),
-            path,
-            src,
-            &[],
-            path_is_test,
-            &mut symbols,
-            &mut imports,
-            &mut edges,
-        );
-        ExtractedFile {
-            symbols,
-            imports,
-            edges,
-            had_errors: tree.root_node().has_error(),
-        }
+fn extract_kotlin(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
+    let mut symbols = Vec::new();
+    let mut imports = Vec::new();
+    let mut edges = Vec::new();
+    let mut scope = Vec::new();
+    let path_is_test = is_test_path(path);
+    walk_kotlin(
+        tree.root_node(),
+        path,
+        src,
+        &mut scope,
+        path_is_test,
+        &mut symbols,
+        &mut imports,
+        &mut edges,
+    );
+    ExtractedFile {
+        symbols,
+        imports,
+        edges,
+        had_errors: tree.root_node().has_error(),
     }
 }
 
 fn first_child_of_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.kind() == kind {
-            return Some(child);
-        }
-    }
-    None
+    let res = node.children(&mut cursor).find(|&child| child.kind() == kind);
+    res
 }
 
 fn kt_has_test_annotation(node: Node<'_>, bytes: &[u8]) -> bool {
@@ -74,7 +58,7 @@ fn walk_kotlin(
     node: Node<'_>,
     path: &str,
     bytes: &[u8],
-    scope: &[String],
+    scope: &mut Vec<String>,
     in_test: bool,
     symbols: &mut Vec<ExtractedSymbol>,
     imports: &mut Vec<String>,
@@ -135,18 +119,18 @@ fn walk_kotlin(
                 collect_kotlin_delegation(child, bytes, &sym.symbol_name, sym.start_line, edges);
                 symbols.push(sym);
                 if let Some(b) = body {
-                    let mut next_scope = scope.to_vec();
-                    next_scope.push(name);
+                    scope.push(name);
                     walk_kotlin(
                         b,
                         path,
                         bytes,
-                        &next_scope,
+                        scope,
                         is_test,
                         symbols,
                         imports,
                         edges,
                     );
+                    scope.pop();
                 }
             }
             "function_declaration" => {
@@ -214,7 +198,7 @@ fn collect_kotlin_delegation(
                     src_symbol: src_symbol.to_string(),
                     src_start_line,
                     dst_symbol: base,
-                    edge_kind: "implements".to_string(),
+                    edge_kind: EdgeKind::Implements,
                     confidence: 1.0,
                 });
             }

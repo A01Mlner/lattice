@@ -4,13 +4,11 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags, params_from_iter};
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
-use crate::ast::{ExtractedEdge, ExtractedSymbol};
+use crate::ast::{EdgeKind, ExtractedEdge, ExtractedSymbol};
 use crate::embed::QuantizedVec;
-
-const SQLITE_PARAM_CHUNK: usize = 490;
 
 /// Symbol record persisted in `.lattice/index.db` keyed by `blob_oid`.
 #[derive(Debug, Clone)]
@@ -32,7 +30,7 @@ pub struct StoredEdge {
     pub src_symbol: String,
     pub src_start_line: usize,
     pub dst_symbol: String,
-    pub edge_kind: String,
+    pub edge_kind: EdgeKind,
     pub confidence: f32,
 }
 
@@ -53,6 +51,8 @@ pub struct RawQueryResult {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<serde_json::Value>>,
     pub row_count: usize,
+    #[serde(default)]
+    pub truncated: bool,
     pub elapsed_ms: f64,
 }
 
@@ -126,6 +126,10 @@ impl FlatQuantizedVectors {
     pub fn len(&self) -> usize {
         self.scales.len()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.scales.is_empty()
+    }
 }
 
 /// SQLite WAL-backed index store at `.lattice/index.db`.
@@ -155,7 +159,7 @@ impl Store {
 
         let mut needs_recreate = user_version < 3;
 
-        if !needs_recreate {
+        if !needs_recreate && user_version < 5 {
             let has_scale = column_exists(&conn, "symbol_vectors", "scale")?;
             let has_is_test = column_exists(&conn, "blob_symbols", "is_test")?;
             if !has_scale || !has_is_test {
@@ -229,6 +233,12 @@ impl Store {
             CREATE TABLE IF NOT EXISTS edge_indexed_blobs (
                 blob_oid BLOB PRIMARY KEY
             ) WITHOUT ROWID;
+            CREATE TEMP TABLE IF NOT EXISTS _lat_keys (
+                k BLOB PRIMARY KEY
+            ) WITHOUT ROWID;
+            CREATE TEMP TABLE IF NOT EXISTS _lat_text_keys (
+                k TEXT PRIMARY KEY
+            ) WITHOUT ROWID;
             PRAGMA user_version = 5;",
         )
         .context("failed to initialize lattice v0.7 SQLite schema")?;
@@ -241,38 +251,71 @@ impl Store {
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
-    /// Return the subset of `oids` that have already been parsed and stored.
-    pub fn get_parsed_blob_set(&self, oids: &[String]) -> Result<HashSet<String>> {
-        let mut found = HashSet::new();
-        if oids.is_empty() {
-            return Ok(found);
-        }
-
-        if oids.len() > 1500 {
-            let wanted: HashSet<Vec<u8>> = oids.iter().map(|s| encode_hex_or_raw(s)).collect();
-            let mut stmt = self.conn.prepare_cached("SELECT blob_oid FROM parsed_blobs")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let raw: Vec<u8> = row.get(0)?;
-                if wanted.contains(&raw) {
-                    found.insert(decode_hex_or_raw(&raw));
+    fn with_temp_blob_keys<T>(
+        &self,
+        keys: impl IntoIterator<Item = impl AsRef<str>>,
+        f: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        self.conn
+            .execute_batch("SAVEPOINT _lat_keys_sp; DELETE FROM temp._lat_keys;")?;
+        let res = (|| {
+            {
+                let mut ins = self
+                    .conn
+                    .prepare_cached("INSERT OR IGNORE INTO temp._lat_keys (k) VALUES (?)")?;
+                for key in keys {
+                    let raw = encode_hex_or_raw(key.as_ref());
+                    ins.execute([raw.as_slice()])?;
                 }
             }
-            return Ok(found);
-        }
+            f(&self.conn)
+        })();
+        let _ = self
+            .conn
+            .execute_batch("ROLLBACK TO SAVEPOINT _lat_keys_sp; RELEASE SAVEPOINT _lat_keys_sp;");
+        res
+    }
 
-        for chunk in oids.chunks(SQLITE_PARAM_CHUNK) {
-            let encoded: Vec<Vec<u8>> = chunk.iter().map(|s| encode_hex_or_raw(s)).collect();
-            let placeholders = vec!["?"; encoded.len()].join(",");
-            let sql = format!("SELECT blob_oid FROM parsed_blobs WHERE blob_oid IN ({placeholders})");
-            let mut stmt = self.conn.prepare(&sql)?;
-            let mut rows = stmt.query(params_from_iter(encoded.iter()))?;
-            while let Some(row) = rows.next()? {
-                let raw: Vec<u8> = row.get(0)?;
-                found.insert(decode_hex_or_raw(&raw));
+    fn with_temp_text_keys<T>(
+        &self,
+        keys: &[String],
+        f: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        self.conn
+            .execute_batch("SAVEPOINT _lat_tkeys_sp; DELETE FROM temp._lat_text_keys;")?;
+        let res = (|| {
+            {
+                let mut ins = self
+                    .conn
+                    .prepare_cached("INSERT OR IGNORE INTO temp._lat_text_keys (k) VALUES (?)")?;
+                for key in keys {
+                    ins.execute([key.as_str()])?;
+                }
             }
+            f(&self.conn)
+        })();
+        let _ = self
+            .conn
+            .execute_batch("ROLLBACK TO SAVEPOINT _lat_tkeys_sp; RELEASE SAVEPOINT _lat_tkeys_sp;");
+        res
+    }
+
+    /// Return the subset of `oids` that have already been parsed and stored.
+    pub fn get_parsed_blob_set(&self, oids: &[String]) -> Result<HashSet<String>> {
+        if oids.is_empty() {
+            return Ok(HashSet::new());
         }
-        Ok(found)
+        self.with_temp_blob_keys(oids, |conn| {
+            let mut found = HashSet::new();
+            let mut stmt = conn.prepare_cached(
+                "SELECT p.blob_oid FROM parsed_blobs p JOIN temp._lat_keys k ON p.blob_oid = k.k",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                found.insert(decode_hex_or_raw(row.get_ref(0)?.as_blob()?));
+            }
+            Ok(found)
+        })
     }
 
     /// Fetch cached `blob_symbols` rows grouped by `blob_oid`.
@@ -280,72 +323,35 @@ impl Store {
         &self,
         oids: &[String],
     ) -> Result<HashMap<String, Vec<StoredSymbol>>> {
-        let mut map: HashMap<String, Vec<StoredSymbol>> = HashMap::new();
         if oids.is_empty() {
-            return Ok(map);
+            return Ok(HashMap::new());
         }
-
-        if oids.len() > 1500 {
-            let wanted: HashSet<Vec<u8>> = oids.iter().map(|s| encode_hex_or_raw(s)).collect();
-            let mut stmt = self.conn.prepare_cached(
-                "SELECT blob_oid, symbol_name, kind, start_line, end_line, raw_hash, norm_hash, is_test
-                 FROM blob_symbols
-                 ORDER BY blob_oid, start_line ASC",
+        self.with_temp_blob_keys(oids, |conn| {
+            let mut map: HashMap<String, Vec<StoredSymbol>> = HashMap::new();
+            let mut stmt = conn.prepare_cached(
+                "SELECT s.blob_oid, s.symbol_name, s.kind, s.start_line, s.end_line,
+                        s.raw_hash, s.norm_hash, s.is_test
+                 FROM blob_symbols s
+                 JOIN temp._lat_keys k ON s.blob_oid = k.k
+                 ORDER BY s.blob_oid, s.start_line ASC",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                let raw_oid: Vec<u8> = row.get(0)?;
-                if !wanted.contains(&raw_oid) {
-                    continue;
-                }
-                let oid = decode_hex_or_raw(&raw_oid);
-                let raw_h: Vec<u8> = row.get(5)?;
-                let norm_h: Vec<u8> = row.get(6)?;
+                let oid = decode_hex_or_raw(row.get_ref(0)?.as_blob()?);
                 let sym = StoredSymbol {
                     blob_oid: oid.clone(),
                     symbol_name: row.get(1)?,
                     kind: row.get(2)?,
                     start_line: row.get::<_, i64>(3)? as usize,
                     end_line: row.get::<_, i64>(4)? as usize,
-                    raw_hash: decode_hex_or_raw(&raw_h),
-                    norm_hash: decode_hex_or_raw(&norm_h),
+                    raw_hash: decode_hex_or_raw(row.get_ref(5)?.as_blob()?),
+                    norm_hash: decode_hex_or_raw(row.get_ref(6)?.as_blob()?),
                     is_test: row.get::<_, i64>(7)? != 0,
                 };
                 map.entry(oid).or_default().push(sym);
             }
-            return Ok(map);
-        }
-
-        for chunk in oids.chunks(SQLITE_PARAM_CHUNK) {
-            let encoded: Vec<Vec<u8>> = chunk.iter().map(|s| encode_hex_or_raw(s)).collect();
-            let placeholders = vec!["?"; encoded.len()].join(",");
-            let sql = format!(
-                "SELECT blob_oid, symbol_name, kind, start_line, end_line, raw_hash, norm_hash, is_test
-                 FROM blob_symbols
-                 WHERE blob_oid IN ({placeholders})
-                 ORDER BY start_line ASC"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let mut rows = stmt.query(params_from_iter(encoded.iter()))?;
-            while let Some(row) = rows.next()? {
-                let raw_oid: Vec<u8> = row.get(0)?;
-                let oid = decode_hex_or_raw(&raw_oid);
-                let raw_h: Vec<u8> = row.get(5)?;
-                let norm_h: Vec<u8> = row.get(6)?;
-                let sym = StoredSymbol {
-                    blob_oid: oid.clone(),
-                    symbol_name: row.get(1)?,
-                    kind: row.get(2)?,
-                    start_line: row.get::<_, i64>(3)? as usize,
-                    end_line: row.get::<_, i64>(4)? as usize,
-                    raw_hash: decode_hex_or_raw(&raw_h),
-                    norm_hash: decode_hex_or_raw(&norm_h),
-                    is_test: row.get::<_, i64>(7)? != 0,
-                };
-                map.entry(oid).or_default().push(sym);
-            }
-        }
-        Ok(map)
+            Ok(map)
+        })
     }
 
     /// Fetch cached `file_imports` rows grouped by `blob_oid`.
@@ -353,28 +359,24 @@ impl Store {
         &self,
         oids: &[String],
     ) -> Result<HashMap<String, Vec<String>>> {
-        let mut map: HashMap<String, Vec<String>> = HashMap::new();
-        for chunk in oids.chunks(SQLITE_PARAM_CHUNK) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let encoded: Vec<Vec<u8>> = chunk.iter().map(|s| encode_hex_or_raw(s)).collect();
-            let placeholders = vec!["?"; encoded.len()].join(",");
-            let sql = format!(
-                "SELECT blob_oid, import_target
-                 FROM file_imports
-                 WHERE blob_oid IN ({placeholders})"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let mut rows = stmt.query(params_from_iter(encoded.iter()))?;
+        if oids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.with_temp_blob_keys(oids, |conn| {
+            let mut map: HashMap<String, Vec<String>> = HashMap::new();
+            let mut stmt = conn.prepare_cached(
+                "SELECT f.blob_oid, f.import_target
+                 FROM file_imports f
+                 JOIN temp._lat_keys k ON f.blob_oid = k.k",
+            )?;
+            let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                let raw_oid: Vec<u8> = row.get(0)?;
-                let oid = decode_hex_or_raw(&raw_oid);
+                let oid = decode_hex_or_raw(row.get_ref(0)?.as_blob()?);
                 let target: String = row.get(1)?;
                 map.entry(oid).or_default().push(target);
             }
-        }
-        Ok(map)
+            Ok(map)
+        })
     }
 
     /// Lightweight check returning which `norm_hashes` already have stored vectors for `(model_id, dims)`.
@@ -384,75 +386,24 @@ impl Store {
         model_id: &str,
         dims: Option<usize>,
     ) -> Result<HashSet<String>> {
-        let mut found = HashSet::new();
         if norm_hashes.is_empty() {
-            return Ok(found);
+            return Ok(HashSet::new());
         }
-
-        if norm_hashes.len() > 1500 {
-            let wanted: HashSet<Vec<u8>> =
-                norm_hashes.iter().map(|s| encode_hex_or_raw(s)).collect();
-            if let Some(d) = dims {
-                let mut stmt = self.conn.prepare_cached(
-                    "SELECT norm_hash FROM symbol_vectors WHERE model_id = ? AND dims = ?",
-                )?;
-                let mut rows = stmt.query((model_id, d as i64))?;
-                while let Some(row) = rows.next()? {
-                    let raw_nh: Vec<u8> = row.get(0)?;
-                    if wanted.contains(&raw_nh) {
-                        found.insert(decode_hex_or_raw(&raw_nh));
-                    }
-                }
-            } else {
-                let mut stmt = self
-                    .conn
-                    .prepare_cached("SELECT norm_hash FROM symbol_vectors WHERE model_id = ?")?;
-                let mut rows = stmt.query([model_id])?;
-                while let Some(row) = rows.next()? {
-                    let raw_nh: Vec<u8> = row.get(0)?;
-                    if wanted.contains(&raw_nh) {
-                        found.insert(decode_hex_or_raw(&raw_nh));
-                    }
-                }
-            }
-            return Ok(found);
-        }
-
-        for chunk in norm_hashes.chunks(SQLITE_PARAM_CHUNK - 2) {
-            let encoded: Vec<Vec<u8>> = chunk.iter().map(|s| encode_hex_or_raw(s)).collect();
-            let placeholders = vec!["?"; encoded.len()].join(",");
-            let (sql, has_dims) = match dims {
-                Some(_) => (
-                    format!(
-                        "SELECT norm_hash FROM symbol_vectors
-                         WHERE model_id = ? AND dims = ? AND norm_hash IN ({placeholders})"
-                    ),
-                    true,
-                ),
-                None => (
-                    format!(
-                        "SELECT norm_hash FROM symbol_vectors
-                         WHERE model_id = ? AND norm_hash IN ({placeholders})"
-                    ),
-                    false,
-                ),
-            };
-            let mut stmt = self.conn.prepare(&sql)?;
-            let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(encoded.len() + 2);
-            params.push(rusqlite::types::Value::Text(model_id.to_string()));
-            if has_dims {
-                params.push(rusqlite::types::Value::Integer(dims.unwrap_or(0) as i64));
-            }
-            for bytes in encoded {
-                params.push(rusqlite::types::Value::Blob(bytes));
-            }
-            let mut rows = stmt.query(params_from_iter(params))?;
+        let dims_arg = dims.map(|d| d as i64);
+        self.with_temp_blob_keys(norm_hashes, |conn| {
+            let mut found = HashSet::new();
+            let mut stmt = conn.prepare_cached(
+                "SELECT v.norm_hash
+                 FROM temp._lat_keys k
+                 JOIN symbol_vectors v ON v.norm_hash = k.k AND v.model_id = ?1
+                 WHERE (?2 IS NULL OR v.dims = ?2)",
+            )?;
+            let mut rows = stmt.query((model_id, dims_arg))?;
             while let Some(row) = rows.next()? {
-                let raw_nh: Vec<u8> = row.get(0)?;
-                found.insert(decode_hex_or_raw(&raw_nh));
+                found.insert(decode_hex_or_raw(row.get_ref(0)?.as_blob()?));
             }
-        }
-        Ok(found)
+            Ok(found)
+        })
     }
 
     /// Fetch cached quantized `i8` vectors into a contiguous `FlatQuantizedVectors` slab.
@@ -466,121 +417,43 @@ impl Store {
         if norm_hashes.is_empty() {
             return Ok(out);
         }
-
-        if norm_hashes.len() > 1500 {
-            let wanted: HashSet<Vec<u8>> =
-                norm_hashes.iter().map(|s| encode_hex_or_raw(s)).collect();
-            if let Some(d) = dims {
-                let mut stmt = self.conn.prepare_cached(
-                    "SELECT norm_hash, scale, vector_blob
-                     FROM symbol_vectors
-                     WHERE model_id = ? AND dims = ?",
-                )?;
-                let mut rows = stmt.query((model_id, d as i64))?;
-                while let Some(row) = rows.next()? {
-                    let raw_nh: Vec<u8> = row.get(0)?;
-                    if !wanted.contains(&raw_nh) {
-                        continue;
-                    }
-                    let scale: f64 = row.get(1)?;
-                    let vec_bytes: Vec<u8> = row.get(2)?;
-                    out.insert_bytes(decode_hex_or_raw(&raw_nh), scale as f32, &vec_bytes);
-                }
-            } else {
-                let mut stmt = self.conn.prepare_cached(
-                    "SELECT norm_hash, scale, vector_blob
-                     FROM symbol_vectors
-                     WHERE model_id = ?",
-                )?;
-                let mut rows = stmt.query([model_id])?;
-                while let Some(row) = rows.next()? {
-                    let raw_nh: Vec<u8> = row.get(0)?;
-                    if !wanted.contains(&raw_nh) {
-                        continue;
-                    }
-                    let scale: f64 = row.get(1)?;
-                    let vec_bytes: Vec<u8> = row.get(2)?;
-                    out.insert_bytes(decode_hex_or_raw(&raw_nh), scale as f32, &vec_bytes);
-                }
-            }
-            return Ok(out);
-        }
-
-        for chunk in norm_hashes.chunks(SQLITE_PARAM_CHUNK - 2) {
-            let encoded: Vec<Vec<u8>> = chunk.iter().map(|s| encode_hex_or_raw(s)).collect();
-            let placeholders = vec!["?"; encoded.len()].join(",");
-            let (sql, has_dims) = match dims {
-                Some(_) => (
-                    format!(
-                        "SELECT norm_hash, scale, vector_blob
-                         FROM symbol_vectors
-                         WHERE model_id = ? AND dims = ? AND norm_hash IN ({placeholders})"
-                    ),
-                    true,
-                ),
-                None => (
-                    format!(
-                        "SELECT norm_hash, scale, vector_blob
-                         FROM symbol_vectors
-                         WHERE model_id = ? AND norm_hash IN ({placeholders})"
-                    ),
-                    false,
-                ),
-            };
-            let mut stmt = self.conn.prepare(&sql)?;
-            let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(encoded.len() + 2);
-            params.push(rusqlite::types::Value::Text(model_id.to_string()));
-            if has_dims {
-                params.push(rusqlite::types::Value::Integer(dims.unwrap_or(0) as i64));
-            }
-            for bytes in encoded {
-                params.push(rusqlite::types::Value::Blob(bytes));
-            }
-            let mut rows = stmt.query(params_from_iter(params))?;
+        let dims_arg = dims.map(|d| d as i64);
+        self.with_temp_blob_keys(norm_hashes, |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT v.norm_hash, v.scale, v.vector_blob
+                 FROM temp._lat_keys k
+                 JOIN symbol_vectors v ON v.norm_hash = k.k AND v.model_id = ?1
+                 WHERE (?2 IS NULL OR v.dims = ?2)",
+            )?;
+            let mut rows = stmt.query((model_id, dims_arg))?;
             while let Some(row) = rows.next()? {
-                let raw_nh: Vec<u8> = row.get(0)?;
+                let nh = decode_hex_or_raw(row.get_ref(0)?.as_blob()?);
                 let scale: f64 = row.get(1)?;
-                let vec_bytes: Vec<u8> = row.get(2)?;
-                out.insert_bytes(decode_hex_or_raw(&raw_nh), scale as f32, &vec_bytes);
+                let vec_bytes = row.get_ref(2)?.as_blob()?;
+                out.insert_bytes(nh, scale as f32, vec_bytes);
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Return the subset of `oids` that already have `blob_edges` indexed.
     pub fn get_edge_indexed_blob_set(&self, oids: &[String]) -> Result<HashSet<String>> {
-        let mut found = HashSet::new();
         if oids.is_empty() {
-            return Ok(found);
+            return Ok(HashSet::new());
         }
-        if oids.len() > 1500 {
-            let wanted: HashSet<Vec<u8>> = oids.iter().map(|s| encode_hex_or_raw(s)).collect();
-            let mut stmt = self
-                .conn
-                .prepare_cached("SELECT blob_oid FROM edge_indexed_blobs")?;
+        self.with_temp_blob_keys(oids, |conn| {
+            let mut found = HashSet::new();
+            let mut stmt = conn.prepare_cached(
+                "SELECT e.blob_oid
+                 FROM edge_indexed_blobs e
+                 JOIN temp._lat_keys k ON e.blob_oid = k.k",
+            )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                let raw: Vec<u8> = row.get(0)?;
-                if wanted.contains(&raw) {
-                    found.insert(decode_hex_or_raw(&raw));
-                }
+                found.insert(decode_hex_or_raw(row.get_ref(0)?.as_blob()?));
             }
-            return Ok(found);
-        }
-        for chunk in oids.chunks(SQLITE_PARAM_CHUNK) {
-            let encoded: Vec<Vec<u8>> = chunk.iter().map(|s| encode_hex_or_raw(s)).collect();
-            let placeholders = vec!["?"; encoded.len()].join(",");
-            let sql = format!(
-                "SELECT blob_oid FROM edge_indexed_blobs WHERE blob_oid IN ({placeholders})"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let mut rows = stmt.query(params_from_iter(encoded.iter()))?;
-            while let Some(row) = rows.next()? {
-                let raw: Vec<u8> = row.get(0)?;
-                found.insert(decode_hex_or_raw(&raw));
-            }
-        }
-        Ok(found)
+            Ok(found)
+        })
     }
 
     /// Backfill `blob_edges` for blobs that were parsed prior to v0.7 schema migration.
@@ -607,7 +480,7 @@ impl Store {
                         &e.src_symbol,
                         e.src_start_line as i64,
                         &e.dst_symbol,
-                        &e.edge_kind,
+                        e.edge_kind.as_str(),
                         e.confidence as f64,
                     ))?;
                 }
@@ -623,62 +496,47 @@ impl Store {
         dst_symbols: &[String],
         allowed_oids: &HashSet<String>,
     ) -> Result<Vec<StoredEdge>> {
-        let mut out = Vec::new();
         if dst_symbols.is_empty() || allowed_oids.is_empty() {
-            return Ok(out);
+            return Ok(Vec::new());
         }
-        for chunk in dst_symbols.chunks(SQLITE_PARAM_CHUNK) {
-            let placeholders = vec!["?"; chunk.len()].join(",");
-            let sql = format!(
-                "SELECT blob_oid, src_symbol, src_start_line, dst_symbol, edge_kind, confidence
-                 FROM blob_edges
-                 WHERE dst_symbol IN ({placeholders})"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
+        self.with_temp_text_keys(dst_symbols, |conn| {
+            let mut out = Vec::new();
+            let mut stmt = conn.prepare_cached(
+                "SELECT e.blob_oid, e.src_symbol, e.src_start_line, e.dst_symbol, e.edge_kind, e.confidence
+                 FROM blob_edges e
+                 JOIN temp._lat_text_keys k ON e.dst_symbol = k.k",
+            )?;
+            let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                let raw_oid: Vec<u8> = row.get(0)?;
-                let oid = decode_hex_or_raw(&raw_oid);
+                let oid = decode_hex_or_raw(row.get_ref(0)?.as_blob()?);
                 if !allowed_oids.contains(&oid) {
                     continue;
                 }
-                out.push(StoredEdge {
-                    blob_oid: oid,
-                    src_symbol: row.get(1)?,
-                    src_start_line: row.get::<_, i64>(2)? as usize,
-                    dst_symbol: row.get(3)?,
-                    edge_kind: row.get(4)?,
-                    confidence: row.get::<_, f64>(5)? as f32,
-                });
+                out.push(read_stored_edge(row, oid, row.get(1)?)?);
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Query `blob_edges` by source `(blob_oid, src_symbol)` pairs using the primary key index.
     pub fn get_edges_by_src(&self, src_keys: &[(String, String)]) -> Result<Vec<StoredEdge>> {
-        let mut out = Vec::new();
         if src_keys.is_empty() {
-            return Ok(out);
+            return Ok(Vec::new());
         }
         let mut by_oid: HashMap<&str, HashSet<&str>> = HashMap::new();
         for (oid, sym) in src_keys {
             by_oid.entry(oid.as_str()).or_default().insert(sym.as_str());
         }
-        let unique_oids: Vec<String> = by_oid.keys().map(|s| (*s).to_string()).collect();
-        for chunk in unique_oids.chunks(SQLITE_PARAM_CHUNK) {
-            let encoded: Vec<Vec<u8>> = chunk.iter().map(|s| encode_hex_or_raw(s)).collect();
-            let placeholders = vec!["?"; encoded.len()].join(",");
-            let sql = format!(
-                "SELECT blob_oid, src_symbol, src_start_line, dst_symbol, edge_kind, confidence
-                 FROM blob_edges
-                 WHERE blob_oid IN ({placeholders})"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let mut rows = stmt.query(params_from_iter(encoded.iter()))?;
+        self.with_temp_blob_keys(by_oid.keys().copied(), |conn| {
+            let mut out = Vec::new();
+            let mut stmt = conn.prepare_cached(
+                "SELECT e.blob_oid, e.src_symbol, e.src_start_line, e.dst_symbol, e.edge_kind, e.confidence
+                 FROM blob_edges e
+                 JOIN temp._lat_keys k ON e.blob_oid = k.k",
+            )?;
+            let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                let raw_oid: Vec<u8> = row.get(0)?;
-                let oid = decode_hex_or_raw(&raw_oid);
+                let oid = decode_hex_or_raw(row.get_ref(0)?.as_blob()?);
                 let src_symbol: String = row.get(1)?;
                 let keep = by_oid
                     .get(oid.as_str())
@@ -686,71 +544,31 @@ impl Store {
                 if !keep {
                     continue;
                 }
-                out.push(StoredEdge {
-                    blob_oid: oid,
-                    src_symbol,
-                    src_start_line: row.get::<_, i64>(2)? as usize,
-                    dst_symbol: row.get(3)?,
-                    edge_kind: row.get(4)?,
-                    confidence: row.get::<_, f64>(5)? as f32,
-                });
+                out.push(read_stored_edge(row, oid, src_symbol)?);
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Fetch all `blob_edges` rows for `oids` (used by `lat map`, `lat trace` path BFS, and `lat status`).
     pub fn get_edges_for_blobs(&self, oids: &[String]) -> Result<Vec<StoredEdge>> {
-        let mut out = Vec::new();
         if oids.is_empty() {
-            return Ok(out);
+            return Ok(Vec::new());
         }
-        if oids.len() > 1500 {
-            let wanted: HashSet<Vec<u8>> = oids.iter().map(|s| encode_hex_or_raw(s)).collect();
-            let mut stmt = self.conn.prepare_cached(
-                "SELECT blob_oid, src_symbol, src_start_line, dst_symbol, edge_kind, confidence
-                 FROM blob_edges",
+        self.with_temp_blob_keys(oids, |conn| {
+            let mut out = Vec::new();
+            let mut stmt = conn.prepare_cached(
+                "SELECT e.blob_oid, e.src_symbol, e.src_start_line, e.dst_symbol, e.edge_kind, e.confidence
+                 FROM blob_edges e
+                 JOIN temp._lat_keys k ON e.blob_oid = k.k",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                let raw_oid: Vec<u8> = row.get(0)?;
-                if !wanted.contains(&raw_oid) {
-                    continue;
-                }
-                out.push(StoredEdge {
-                    blob_oid: decode_hex_or_raw(&raw_oid),
-                    src_symbol: row.get(1)?,
-                    src_start_line: row.get::<_, i64>(2)? as usize,
-                    dst_symbol: row.get(3)?,
-                    edge_kind: row.get(4)?,
-                    confidence: row.get::<_, f64>(5)? as f32,
-                });
+                let oid = decode_hex_or_raw(row.get_ref(0)?.as_blob()?);
+                out.push(read_stored_edge(row, oid, row.get(1)?)?);
             }
-            return Ok(out);
-        }
-        for chunk in oids.chunks(SQLITE_PARAM_CHUNK) {
-            let encoded: Vec<Vec<u8>> = chunk.iter().map(|s| encode_hex_or_raw(s)).collect();
-            let placeholders = vec!["?"; encoded.len()].join(",");
-            let sql = format!(
-                "SELECT blob_oid, src_symbol, src_start_line, dst_symbol, edge_kind, confidence
-                 FROM blob_edges
-                 WHERE blob_oid IN ({placeholders})"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let mut rows = stmt.query(params_from_iter(encoded.iter()))?;
-            while let Some(row) = rows.next()? {
-                let raw_oid: Vec<u8> = row.get(0)?;
-                out.push(StoredEdge {
-                    blob_oid: decode_hex_or_raw(&raw_oid),
-                    src_symbol: row.get(1)?,
-                    src_start_line: row.get::<_, i64>(2)? as usize,
-                    dst_symbol: row.get(3)?,
-                    edge_kind: row.get(4)?,
-                    confidence: row.get::<_, f64>(5)? as f32,
-                });
-            }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Count `blob_edges` rows across the supplied `oids`.
@@ -758,31 +576,13 @@ impl Store {
         if oids.is_empty() {
             return Ok(0);
         }
-        if oids.len() > 1500 {
-            let wanted: HashSet<Vec<u8>> = oids.iter().map(|s| encode_hex_or_raw(s)).collect();
-            let mut count = 0usize;
-            let mut stmt = self.conn.prepare_cached("SELECT blob_oid FROM blob_edges")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let raw_oid: Vec<u8> = row.get(0)?;
-                if wanted.contains(&raw_oid) {
-                    count += 1;
-                }
-            }
-            return Ok(count);
-        }
-        let mut count = 0usize;
-        for chunk in oids.chunks(SQLITE_PARAM_CHUNK) {
-            let encoded: Vec<Vec<u8>> = chunk.iter().map(|s| encode_hex_or_raw(s)).collect();
-            let placeholders = vec!["?"; encoded.len()].join(",");
-            let sql = format!(
-                "SELECT COUNT(*) FROM blob_edges WHERE blob_oid IN ({placeholders})"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let c: i64 = stmt.query_row(params_from_iter(encoded.iter()), |r| r.get(0))?;
-            count += c.max(0) as usize;
-        }
-        Ok(count)
+        self.with_temp_blob_keys(oids, |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT COUNT(*) FROM blob_edges e JOIN temp._lat_keys k ON e.blob_oid = k.k",
+            )?;
+            let c: i64 = stmt.query_row([], |r| r.get(0))?;
+            Ok(c.max(0) as usize)
+        })
     }
 
     /// Persist parsed blobs, their symbols, import edges, and typed symbol edges in a single SQLite transaction.
@@ -843,7 +643,7 @@ impl Store {
                         &edge.src_symbol,
                         edge.src_start_line as i64,
                         &edge.dst_symbol,
-                        &edge.edge_kind,
+                        edge.edge_kind.as_str(),
                         edge.confidence as f64,
                     ))?;
                 }
@@ -859,6 +659,18 @@ impl Store {
         model_id: &str,
         dims: usize,
         vectors: &[(String, QuantizedVec)],
+    ) -> Result<()> {
+        let refs: Vec<(&str, &QuantizedVec)> =
+            vectors.iter().map(|(nh, qv)| (nh.as_str(), qv)).collect();
+        self.put_quantized_vectors_refs(model_id, dims, &refs)
+    }
+
+    /// Persist borrowed `i8`-quantized embedding vectors without cloning `QuantizedVec` payloads.
+    pub fn put_quantized_vectors_refs(
+        &mut self,
+        model_id: &str,
+        dims: usize,
+        vectors: &[(&str, &QuantizedVec)],
     ) -> Result<()> {
         if vectors.is_empty() {
             return Ok(());
@@ -892,36 +704,19 @@ impl Store {
         model_id: &str,
         dims: Option<usize>,
     ) -> Result<Option<(usize, QuantizedVec)>> {
-        if let Some(d) = dims {
-            let mut stmt = self.conn.prepare_cached(
-                "SELECT dims, scale, vector_blob
-                 FROM query_vectors
-                 WHERE query_hash = ? AND model_id = ? AND dims = ?
-                 LIMIT 1",
-            )?;
-            let mut rows = stmt.query((query_hash, model_id, d as i64))?;
-            if let Some(row) = rows.next()? {
-                let row_dims = row.get::<_, i64>(0)? as usize;
-                let scale = row.get::<_, f64>(1)? as f32;
-                let raw: Vec<u8> = row.get(2)?;
-                let data: Vec<i8> = raw.into_iter().map(|b| b as i8).collect();
-                return Ok(Some((row_dims, QuantizedVec { scale, data })));
-            }
-            return Ok(None);
-        }
-
         let mut stmt = self.conn.prepare_cached(
             "SELECT dims, scale, vector_blob
              FROM query_vectors
-             WHERE query_hash = ? AND model_id = ?
+             WHERE query_hash = ?1 AND model_id = ?2 AND (?3 IS NULL OR dims = ?3)
              LIMIT 1",
         )?;
-        let mut rows = stmt.query((query_hash, model_id))?;
+        let dims_arg = dims.map(|d| d as i64);
+        let mut rows = stmt.query((query_hash, model_id, dims_arg))?;
         if let Some(row) = rows.next()? {
             let row_dims = row.get::<_, i64>(0)? as usize;
             let scale = row.get::<_, f64>(1)? as f32;
-            let raw: Vec<u8> = row.get(2)?;
-            let data: Vec<i8> = raw.into_iter().map(|b| b as i8).collect();
+            let raw = row.get_ref(2)?.as_blob()?;
+            let data: Vec<i8> = raw.iter().map(|&b| b as i8).collect();
             return Ok(Some((row_dims, QuantizedVec { scale, data })));
         }
         Ok(None)
@@ -944,12 +739,14 @@ impl Store {
         Ok(())
     }
 
-    /// Execute a read-only SQL query against `db_path` with an attached `TEMP.rev_files(path, blob_oid, language)`
-    /// populated from `rev_files` `(path, oid_hex, language)`.
+    /// Execute a read-only SQL query against `db_path` with `TEMP.rev_files` and ephemeral dirty-worktree
+    /// `TEMP` overlay tables/views (`v_parsed_blobs`, `v_symbols`, `v_edges`, `v_imports`).
     pub fn execute_readonly_raw_sql(
         db_path: &Path,
         rev_files: &[(String, String, &'static str)],
+        dirty_entries: &[BlobWriteEntry],
         sql: &str,
+        max_rows: usize,
     ) -> Result<RawQueryResult> {
         if !db_path.exists() {
             return Err(anyhow!(
@@ -983,19 +780,99 @@ impl Store {
                  path TEXT NOT NULL,
                  blob_oid BLOB NOT NULL,
                  language TEXT NOT NULL
+             );
+             CREATE TEMP TABLE dirty_parsed_blobs (
+                 blob_oid BLOB PRIMARY KEY,
+                 language TEXT NOT NULL,
+                 had_errors INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TEMP TABLE dirty_symbols (
+                 blob_oid BLOB NOT NULL,
+                 symbol_name TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 start_line INTEGER NOT NULL,
+                 end_line INTEGER NOT NULL,
+                 raw_hash BLOB NOT NULL,
+                 norm_hash BLOB NOT NULL,
+                 is_test INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TEMP TABLE dirty_edges (
+                 blob_oid BLOB NOT NULL,
+                 src_symbol TEXT NOT NULL,
+                 src_start_line INTEGER NOT NULL,
+                 dst_symbol TEXT NOT NULL,
+                 edge_kind TEXT NOT NULL,
+                 confidence REAL NOT NULL
+             );
+             CREATE TEMP TABLE dirty_imports (
+                 blob_oid BLOB NOT NULL,
+                 import_target TEXT NOT NULL
              );",
         )
-        .context("failed to initialize TEMP.rev_files on read-only SQLite connection")?;
+        .context("failed to initialize TEMP overlay tables on read-only SQLite connection")?;
 
         {
             let tx = conn.transaction()?;
             {
-                let mut ins = tx.prepare_cached(
+                let mut ins_rf = tx.prepare_cached(
                     "INSERT INTO temp.rev_files (path, blob_oid, language) VALUES (?, ?, ?)",
                 )?;
                 for (path, oid_hex, lang) in rev_files {
                     let encoded = encode_hex_or_raw(oid_hex);
-                    ins.execute((path.as_str(), encoded, *lang))?;
+                    ins_rf.execute((path.as_str(), encoded, *lang))?;
+                }
+
+                let mut ins_blob = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO temp.dirty_parsed_blobs (blob_oid, language, had_errors) VALUES (?, ?, ?)",
+                )?;
+                let mut ins_sym = tx.prepare_cached(
+                    "INSERT INTO temp.dirty_symbols
+                     (blob_oid, symbol_name, kind, start_line, end_line, raw_hash, norm_hash, is_test)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                )?;
+                let mut ins_edge = tx.prepare_cached(
+                    "INSERT INTO temp.dirty_edges
+                     (blob_oid, src_symbol, src_start_line, dst_symbol, edge_kind, confidence)
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                )?;
+                let mut ins_imp = tx.prepare_cached(
+                    "INSERT INTO temp.dirty_imports (blob_oid, import_target) VALUES (?, ?)",
+                )?;
+
+                for entry in dirty_entries {
+                    let oid_bytes = encode_hex_or_raw(&entry.blob_oid);
+                    ins_blob.execute((
+                        &oid_bytes,
+                        &entry.language,
+                        if entry.had_errors { 1i64 } else { 0i64 },
+                    ))?;
+                    for sym in &entry.symbols {
+                        let raw_h = encode_hex_or_raw(&sym.raw_hash);
+                        let norm_h = encode_hex_or_raw(&sym.norm_hash);
+                        ins_sym.execute((
+                            &oid_bytes,
+                            &sym.symbol_name,
+                            &sym.kind,
+                            sym.start_line as i64,
+                            sym.end_line as i64,
+                            &raw_h,
+                            &norm_h,
+                            if sym.is_test { 1i64 } else { 0i64 },
+                        ))?;
+                    }
+                    for imp in &entry.imports {
+                        ins_imp.execute((&oid_bytes, imp))?;
+                    }
+                    for edge in &entry.edges {
+                        ins_edge.execute((
+                            &oid_bytes,
+                            &edge.src_symbol,
+                            edge.src_start_line as i64,
+                            &edge.dst_symbol,
+                            edge.edge_kind.as_str(),
+                            edge.confidence as f64,
+                        ))?;
+                    }
                 }
             }
             tx.commit()?;
@@ -1004,13 +881,59 @@ impl Store {
         conn.execute_batch(
             "CREATE INDEX temp.idx_rev_files_oid ON rev_files (blob_oid);
              CREATE INDEX temp.idx_rev_files_path ON rev_files (path);
+             CREATE INDEX temp.idx_dirty_sym_oid ON dirty_symbols (blob_oid);
+             CREATE INDEX temp.idx_dirty_edge_oid ON dirty_edges (blob_oid);
+             CREATE INDEX temp.idx_dirty_edge_dst ON dirty_edges (dst_symbol, edge_kind);
+             CREATE INDEX temp.idx_dirty_imp_oid ON dirty_imports (blob_oid);
+             CREATE TEMP VIEW v_parsed_blobs AS
+               SELECT rf.path, pb.language, pb.blob_oid, pb.had_errors
+               FROM temp.rev_files rf
+               JOIN main.parsed_blobs pb ON pb.blob_oid = rf.blob_oid
+               WHERE rf.blob_oid NOT IN (SELECT blob_oid FROM temp.dirty_parsed_blobs)
+               UNION ALL
+               SELECT rf.path, dp.language, dp.blob_oid, dp.had_errors
+               FROM temp.rev_files rf
+               JOIN temp.dirty_parsed_blobs dp ON dp.blob_oid = rf.blob_oid;
+             CREATE TEMP VIEW v_symbols AS
+               SELECT rf.path, rf.language, bs.blob_oid, bs.symbol_name, bs.kind,
+                      bs.start_line, bs.end_line, (bs.end_line - bs.start_line + 1) AS lines,
+                      bs.raw_hash, bs.norm_hash, bs.is_test
+               FROM temp.rev_files rf
+               JOIN main.blob_symbols bs ON bs.blob_oid = rf.blob_oid
+               WHERE rf.blob_oid NOT IN (SELECT blob_oid FROM temp.dirty_parsed_blobs)
+               UNION ALL
+               SELECT rf.path, rf.language, ds.blob_oid, ds.symbol_name, ds.kind,
+                      ds.start_line, ds.end_line, (ds.end_line - ds.start_line + 1) AS lines,
+                      ds.raw_hash, ds.norm_hash, ds.is_test
+               FROM temp.rev_files rf
+               JOIN temp.dirty_symbols ds ON ds.blob_oid = rf.blob_oid;
+             CREATE TEMP VIEW v_edges AS
+               SELECT rf.path, rf.language, be.blob_oid, be.src_symbol, be.src_start_line,
+                      be.dst_symbol, be.edge_kind, be.confidence
+               FROM temp.rev_files rf
+               JOIN main.blob_edges be ON be.blob_oid = rf.blob_oid
+               WHERE rf.blob_oid NOT IN (SELECT blob_oid FROM temp.dirty_parsed_blobs)
+               UNION ALL
+               SELECT rf.path, rf.language, de.blob_oid, de.src_symbol, de.src_start_line,
+                      de.dst_symbol, de.edge_kind, de.confidence
+               FROM temp.rev_files rf
+               JOIN temp.dirty_edges de ON de.blob_oid = rf.blob_oid;
+             CREATE TEMP VIEW v_imports AS
+               SELECT rf.path, rf.language, fi.blob_oid, fi.import_target
+               FROM temp.rev_files rf
+               JOIN main.file_imports fi ON fi.blob_oid = rf.blob_oid
+               WHERE rf.blob_oid NOT IN (SELECT blob_oid FROM temp.dirty_parsed_blobs)
+               UNION ALL
+               SELECT rf.path, rf.language, di.blob_oid, di.import_target
+               FROM temp.rev_files rf
+               JOIN temp.dirty_imports di ON di.blob_oid = rf.blob_oid;
              PRAGMA query_only = ON;",
         )
-        .context("failed to finalize TEMP.rev_files indexes and query_only mode")?;
+        .context("failed to finalize TEMP overlay views and query_only mode")?;
 
         let mut stmt = conn
             .prepare(trimmed)
-            .with_context(|| format!("failed to prepare raw SQL query"))?;
+            .context("failed to prepare raw SQL query")?;
 
         if !stmt.readonly() {
             return Err(anyhow!(
@@ -1018,11 +941,17 @@ impl Store {
             ));
         }
 
-        let columns: Vec<String> = stmt.column_names().into_iter().map(str::to_string).collect();
+        let cap = if max_rows == 0 { 1000 } else { max_rows };
+        let columns: Vec<String> = stmt.column_names().map(str::to_string).collect();
         let col_count = columns.len();
         let mut rows_out: Vec<Vec<serde_json::Value>> = Vec::new();
+        let mut truncated = false;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
+            if rows_out.len() >= cap {
+                truncated = true;
+                break;
+            }
             let mut vals = Vec::with_capacity(col_count);
             for idx in 0..col_count {
                 let v = match row.get_ref(idx)? {
@@ -1047,6 +976,7 @@ impl Store {
             columns,
             rows: rows_out,
             row_count,
+            truncated,
             elapsed_ms,
         })
     }
@@ -1088,6 +1018,22 @@ fn bytes_to_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn read_stored_edge(
+    row: &rusqlite::Row<'_>,
+    blob_oid: String,
+    src_symbol: String,
+) -> rusqlite::Result<StoredEdge> {
+    let kind_str = row.get_ref(4)?.as_str()?;
+    Ok(StoredEdge {
+        blob_oid,
+        src_symbol,
+        src_start_line: row.get::<_, i64>(2)? as usize,
+        dst_symbol: row.get(3)?,
+        edge_kind: EdgeKind::from_str_opt(kind_str).unwrap_or(EdgeKind::Calls),
+        confidence: row.get::<_, f64>(5)? as f32,
+    })
+}
+
 fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     let sql = format!("PRAGMA table_info({table});");
     let mut stmt = conn.prepare(&sql)?;
@@ -1106,15 +1052,10 @@ fn encode_hex_or_raw(s: &str) -> Vec<u8> {
     if (bytes.len() == 40 || bytes.len() == 64) && bytes.iter().all(|b| b.is_ascii_hexdigit()) {
         let mut out = Vec::with_capacity(1 + bytes.len() / 2);
         out.push(1u8);
-        for pair in bytes.chunks_exact(2) {
-            if let (Some(hi), Some(lo)) = (hex_val(pair[0]), hex_val(pair[1])) {
-                out.push((hi << 4) | lo);
-            } else {
-                let mut raw = Vec::with_capacity(1 + bytes.len());
-                raw.push(0u8);
-                raw.extend_from_slice(bytes);
-                return raw;
-            }
+        for &[hi_b, lo_b] in bytes.as_chunks::<2>().0 {
+            let hi = hex_val(hi_b).expect("ascii hex");
+            let lo = hex_val(lo_b).expect("ascii hex");
+            out.push((hi << 4) | lo);
         }
         return out;
     }
@@ -1324,7 +1265,7 @@ mod tests {
                     src_symbol: "caller_fn".to_string(),
                     src_start_line: 10,
                     dst_symbol: "target_fn".to_string(),
-                    edge_kind: "calls".to_string(),
+                    edge_kind: EdgeKind::Calls,
                     confidence: 1.0,
                 }],
             )])

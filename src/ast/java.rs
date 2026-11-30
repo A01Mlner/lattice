@@ -1,55 +1,78 @@
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::Node;
 
 use super::common::{
-    NormOptions, build_standard_symbol, compact_ws, is_comment_kind, is_noise_callee, node_text,
-    qualify_dot, strip_generic_args, summarize_brace_container,
+    ContainerRule, DeclarativeSpec, LeafRule, VisitAction, WalkCtx, compact_ws, is_noise_callee,
+    node_text, strip_generic_args, walk_declarative,
 };
-use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{EdgeKind, ExtractedEdge, ExtractedSymbol};
 
-pub struct JavaExtractor;
+define_extractor!(
+    JavaExtractor,
+    JAVA_EXTRACTOR,
+    id: "java",
+    patterns: &["*.java"],
+    language: tree_sitter_java::LANGUAGE.into(),
+    extract: |tree, src, path| walk_declarative(tree, src, path, &JAVA_SPEC),
+);
 
-pub static JAVA_EXTRACTOR: JavaExtractor = JavaExtractor;
+const JAVA_MEMBERS: &[&str] = &[
+    "method_declaration",
+    "constructor_declaration",
+    "field_declaration",
+];
 
-impl LanguageExtractor for JavaExtractor {
-    fn id(&self) -> &'static str {
-        "java"
-    }
+const JAVA_CONTAINERS: &[ContainerRule] = &[
+    ContainerRule { node_kinds: &["class_declaration"], symbol_kind: "class", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: JAVA_MEMBERS, fallback_prefix: "AnonType" },
+    ContainerRule { node_kinds: &["interface_declaration"], symbol_kind: "interface", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: JAVA_MEMBERS, fallback_prefix: "AnonType" },
+    ContainerRule { node_kinds: &["enum_declaration"], symbol_kind: "enum", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: JAVA_MEMBERS, fallback_prefix: "AnonType" },
+    ContainerRule { node_kinds: &["record_declaration"], symbol_kind: "record", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: JAVA_MEMBERS, fallback_prefix: "AnonType" },
+];
 
-    fn matches_path(&self, path: &str) -> bool {
-        path.ends_with(".java")
-    }
+const JAVA_LEAVES: &[LeafRule] = &[
+    LeafRule { node_kinds: &["method_declaration"], symbol_kind: "method", method_when_scoped: false, name_field: Some("name"), fallback_prefix: "anon_method" },
+    LeafRule { node_kinds: &["constructor_declaration"], symbol_kind: "constructor", method_when_scoped: false, name_field: Some("name"), fallback_prefix: "anon_method" },
+];
 
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["*.java"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_java::LANGUAGE.into()
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        let mut symbols = Vec::new();
-        let mut imports = Vec::new();
-        let mut edges = Vec::new();
-        let path_is_test = is_test_path(path);
-        walk_java(
-            tree.root_node(),
-            path,
-            src,
-            &[],
-            path_is_test,
-            &mut symbols,
-            &mut imports,
-            &mut edges,
-        );
-        ExtractedFile {
-            symbols,
-            imports,
-            edges,
-            had_errors: tree.root_node().has_error(),
+static JAVA_SPEC: DeclarativeSpec = DeclarativeSpec {
+    containers: JAVA_CONTAINERS,
+    leaves: JAVA_LEAVES,
+    custom_node: Some(|ctx: &mut WalkCtx<'_>, child: Node<'_>, _in_test: bool| {
+        if child.kind() != "import_declaration" {
+            return VisitAction::Continue;
         }
-    }
-}
+        let raw = node_text(child, ctx.bytes);
+        let cleaned = raw
+            .trim()
+            .trim_start_matches("import")
+            .trim()
+            .trim_start_matches("static")
+            .trim()
+            .trim_end_matches(';')
+            .trim()
+            .to_string();
+        if !cleaned.is_empty() {
+            ctx.imports.push(cleaned);
+        }
+        VisitAction::Done
+    }),
+    is_test_node: Some(|ctx: &WalkCtx<'_>, node: Node<'_>, name: &str| {
+        if matches!(node.kind(), "method_declaration" | "constructor_declaration") {
+            java_has_test_annotation(node, ctx.bytes)
+        } else {
+            name.ends_with("Test") || name.ends_with("Tests")
+        }
+    }),
+    on_container: Some(|ctx: &mut WalkCtx<'_>, node: Node<'_>, sym: &ExtractedSymbol| {
+        collect_java_implements(node, ctx.bytes, &sym.symbol_name, sym.start_line, &mut ctx.edges);
+    }),
+    on_leaf: Some(|ctx: &mut WalkCtx<'_>, node: Node<'_>, sym: &ExtractedSymbol| {
+        if let Some(body) = node.child_by_field_name("body") {
+            let owner = ctx.scope.last().map(String::as_str);
+            collect_java_calls(body, ctx.bytes, &sym.symbol_name, sym.start_line, owner, &mut ctx.edges);
+        }
+    }),
+    ..DeclarativeSpec::DEFAULT
+};
 
 fn java_has_test_annotation(node: Node<'_>, bytes: &[u8]) -> bool {
     let mut cursor = node.walk();
@@ -65,120 +88,6 @@ fn java_has_test_annotation(node: Node<'_>, bytes: &[u8]) -> bool {
         }
     }
     false
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk_java(
-    node: Node<'_>,
-    path: &str,
-    bytes: &[u8],
-    scope: &[String],
-    in_test: bool,
-    symbols: &mut Vec<ExtractedSymbol>,
-    imports: &mut Vec<String>,
-    edges: &mut Vec<ExtractedEdge>,
-) {
-    let opts = NormOptions::default();
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.is_extra() || is_comment_kind(child.kind()) {
-            continue;
-        }
-        match child.kind() {
-            "import_declaration" => {
-                let raw = node_text(child, bytes);
-                let cleaned = raw
-                    .trim()
-                    .trim_start_matches("import")
-                    .trim()
-                    .trim_start_matches("static")
-                    .trim()
-                    .trim_end_matches(';')
-                    .trim()
-                    .to_string();
-                if !cleaned.is_empty() {
-                    imports.push(cleaned);
-                }
-            }
-            "class_declaration"
-            | "interface_declaration"
-            | "enum_declaration"
-            | "record_declaration" => {
-                let kind = match child.kind() {
-                    "interface_declaration" => "interface",
-                    "enum_declaration" => "enum",
-                    "record_declaration" => "record",
-                    _ => "class",
-                };
-                let name = child
-                    .child_by_field_name("name")
-                    .map(|n| node_text(n, bytes))
-                    .unwrap_or_else(|| format!("AnonType_{}", child.start_position().row + 1));
-                let full_name = qualify_dot(scope, &name);
-                let is_test = in_test || name.ends_with("Test") || name.ends_with("Tests");
-                let summary = child.child_by_field_name("body").map(|body| {
-                    summarize_brace_container(
-                        path,
-                        &full_name,
-                        child,
-                        body,
-                        &[
-                            "method_declaration",
-                            "constructor_declaration",
-                            "field_declaration",
-                        ],
-                        "body",
-                        bytes,
-                    )
-                });
-                let sym = build_standard_symbol(
-                    path, child, bytes, full_name, kind, is_test, opts, summary,
-                );
-                collect_java_implements(child, bytes, &sym.symbol_name, sym.start_line, edges);
-                symbols.push(sym);
-                if let Some(body) = child.child_by_field_name("body") {
-                    let mut next_scope = scope.to_vec();
-                    next_scope.push(name);
-                    walk_java(
-                        body,
-                        path,
-                        bytes,
-                        &next_scope,
-                        is_test,
-                        symbols,
-                        imports,
-                        edges,
-                    );
-                }
-            }
-            "method_declaration" | "constructor_declaration" => {
-                let kind = if child.kind() == "constructor_declaration" {
-                    "constructor"
-                } else {
-                    "method"
-                };
-                let name = child
-                    .child_by_field_name("name")
-                    .map(|n| node_text(n, bytes))
-                    .unwrap_or_else(|| format!("anon_method_{}", child.start_position().row + 1));
-                let full_name = qualify_dot(scope, &name);
-                let is_test = in_test || java_has_test_annotation(child, bytes);
-                let sym = build_standard_symbol(
-                    path, child, bytes, full_name, kind, is_test, opts, None,
-                );
-                if let Some(body) = child.child_by_field_name("body") {
-                    let owner = scope.last().map(String::as_str);
-                    collect_java_calls(body, bytes, &sym.symbol_name, sym.start_line, owner, edges);
-                }
-                symbols.push(sym);
-            }
-            _ => {
-                if child.named_child_count() > 0 {
-                    walk_java(child, path, bytes, scope, in_test, symbols, imports, edges);
-                }
-            }
-        }
-    }
 }
 
 fn collect_java_implements(
@@ -207,7 +116,7 @@ fn collect_java_type_list(
     edges: &mut Vec<ExtractedEdge>,
 ) {
     match node.kind() {
-        "type_identifier" | "scoped_type_identifier" => {
+        "type_identifier" | "scoped_type_identifier" | "generic_type" => {
             let raw = strip_generic_args(&node_text(node, bytes));
             let clean = raw.rsplit('.').next().unwrap_or(&raw).trim().to_string();
             if !clean.is_empty() {
@@ -215,20 +124,7 @@ fn collect_java_type_list(
                     src_symbol: src_symbol.to_string(),
                     src_start_line,
                     dst_symbol: clean,
-                    edge_kind: "implements".to_string(),
-                    confidence: 1.0,
-                });
-            }
-        }
-        "generic_type" => {
-            let raw = strip_generic_args(&node_text(node, bytes));
-            let clean = raw.rsplit('.').next().unwrap_or(&raw).trim().to_string();
-            if !clean.is_empty() {
-                edges.push(ExtractedEdge {
-                    src_symbol: src_symbol.to_string(),
-                    src_start_line,
-                    dst_symbol: clean,
-                    edge_kind: "implements".to_string(),
+                    edge_kind: EdgeKind::Implements,
                     confidence: 1.0,
                 });
             }
@@ -264,7 +160,7 @@ fn collect_java_calls(
                             src_symbol: src_symbol.to_string(),
                             src_start_line,
                             dst_symbol: format!("{cls}.{method}"),
-                            edge_kind: "calls".to_string(),
+                            edge_kind: EdgeKind::Calls,
                             confidence: 1.0,
                         });
                         method
@@ -276,7 +172,7 @@ fn collect_java_calls(
                         src_symbol: src_symbol.to_string(),
                         src_start_line,
                         dst_symbol: dst,
-                        edge_kind: "calls".to_string(),
+                        edge_kind: EdgeKind::Calls,
                         confidence: 1.0,
                     });
                 }
@@ -291,7 +187,7 @@ fn collect_java_calls(
                         src_symbol: src_symbol.to_string(),
                         src_start_line,
                         dst_symbol: clean,
-                        edge_kind: "calls".to_string(),
+                        edge_kind: EdgeKind::Calls,
                         confidence: 1.0,
                     });
                 }

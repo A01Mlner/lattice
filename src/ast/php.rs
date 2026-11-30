@@ -1,146 +1,59 @@
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::Node;
 
 use super::common::{
-    NormOptions, build_standard_symbol, compact_ws, is_comment_kind, node_text, qualify_colons,
-    summarize_brace_container,
+    ContainerRule, DeclarativeSpec, LeafRule, VisitAction, WalkCtx, compact_ws, node_text,
+    walk_declarative,
 };
-use super::{ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
 
-pub struct PhpExtractor;
+define_extractor!(
+    PhpExtractor,
+    PHP_EXTRACTOR,
+    id: "php",
+    patterns: &["*.php", "*.phtml"],
+    language: tree_sitter_php::LANGUAGE_PHP.into(),
+    extract: |tree, src, path| walk_declarative(tree, src, path, &PHP_SPEC),
+);
 
-pub static PHP_EXTRACTOR: PhpExtractor = PhpExtractor;
+const PHP_MEMBERS: &[&str] = &["method_declaration", "property_declaration"];
 
-impl LanguageExtractor for PhpExtractor {
-    fn id(&self) -> &'static str {
-        "php"
-    }
+const PHP_CONTAINERS: &[ContainerRule] = &[
+    ContainerRule { node_kinds: &["class_declaration"], symbol_kind: "class", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: PHP_MEMBERS, fallback_prefix: "AnonType" },
+    ContainerRule { node_kinds: &["interface_declaration"], symbol_kind: "interface", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: PHP_MEMBERS, fallback_prefix: "AnonType" },
+    ContainerRule { node_kinds: &["trait_declaration"], symbol_kind: "trait", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: PHP_MEMBERS, fallback_prefix: "AnonType" },
+    ContainerRule { node_kinds: &["enum_declaration"], symbol_kind: "enum", name_field: Some("name"), body_field: Some("body"), body_child_kind: None, summary_members: PHP_MEMBERS, fallback_prefix: "AnonType" },
+];
 
-    fn matches_path(&self, path: &str) -> bool {
-        path.ends_with(".php") || path.ends_with(".phtml")
-    }
+const PHP_LEAVES: &[LeafRule] = &[
+    LeafRule { node_kinds: &["function_definition"], symbol_kind: "function", method_when_scoped: false, name_field: Some("name"), fallback_prefix: "anon_fn" },
+    LeafRule { node_kinds: &["method_declaration"], symbol_kind: "method", method_when_scoped: false, name_field: Some("name"), fallback_prefix: "anon_fn" },
+];
 
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["*.php", "*.phtml"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_php::LANGUAGE_PHP.into()
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        let mut symbols = Vec::new();
-        let mut imports = Vec::new();
-        let path_is_test = is_test_path(path);
-        walk_php(
-            tree.root_node(),
-            path,
-            src,
-            &[],
-            path_is_test,
-            &mut symbols,
-            &mut imports,
-        );
-        ExtractedFile {
-            symbols,
-            imports,
-            edges: Vec::new(),
-            had_errors: tree.root_node().has_error(),
+static PHP_SPEC: DeclarativeSpec = DeclarativeSpec {
+    use_colons: true,
+    containers: PHP_CONTAINERS,
+    leaves: PHP_LEAVES,
+    custom_node: Some(|ctx: &mut WalkCtx<'_>, child: Node<'_>, _in_test: bool| {
+        if child.kind() != "namespace_use_declaration" {
+            return VisitAction::Continue;
         }
-    }
-}
-
-fn walk_php(
-    node: Node<'_>,
-    path: &str,
-    bytes: &[u8],
-    scope: &[String],
-    in_test: bool,
-    symbols: &mut Vec<ExtractedSymbol>,
-    imports: &mut Vec<String>,
-) {
-    let opts = NormOptions::default();
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.is_extra() || is_comment_kind(child.kind()) {
-            continue;
-        }
-        match child.kind() {
-            "namespace_use_declaration" => {
-                let mut uc = child.walk();
-                for sub in child.named_children(&mut uc) {
-                    if sub.kind() == "namespace_use_clause" {
-                        let txt = compact_ws(&node_text(sub, bytes));
-                        let clean = txt.split(" as ").next().unwrap_or(&txt).trim().to_string();
-                        if !clean.is_empty() {
-                            imports.push(clean);
-                        }
-                    }
-                }
-            }
-            "class_declaration"
-            | "interface_declaration"
-            | "trait_declaration"
-            | "enum_declaration" => {
-                let kind = match child.kind() {
-                    "interface_declaration" => "interface",
-                    "trait_declaration" => "trait",
-                    "enum_declaration" => "enum",
-                    _ => "class",
-                };
-                let name = child
-                    .child_by_field_name("name")
-                    .map(|n| node_text(n, bytes))
-                    .unwrap_or_else(|| format!("AnonType_{}", child.start_position().row + 1));
-                let full_name = qualify_colons(scope, &name);
-                let is_test = in_test || name.ends_with("Test");
-                let summary = child.child_by_field_name("body").map(|body| {
-                    summarize_brace_container(
-                        path,
-                        &full_name,
-                        child,
-                        body,
-                        &["method_declaration", "property_declaration"],
-                        "body",
-                        bytes,
-                    )
-                });
-                symbols.push(build_standard_symbol(
-                    path,
-                    child,
-                    bytes,
-                    full_name,
-                    kind,
-                    is_test,
-                    opts,
-                    summary,
-                ));
-                if let Some(body) = child.child_by_field_name("body") {
-                    let mut next_scope = scope.to_vec();
-                    next_scope.push(name);
-                    walk_php(body, path, bytes, &next_scope, is_test, symbols, imports);
-                }
-            }
-            "function_definition" | "method_declaration" => {
-                let kind = if child.kind() == "method_declaration" {
-                    "method"
-                } else {
-                    "function"
-                };
-                let name = child
-                    .child_by_field_name("name")
-                    .map(|n| node_text(n, bytes))
-                    .unwrap_or_else(|| format!("anon_fn_{}", child.start_position().row + 1));
-                let full_name = qualify_colons(scope, &name);
-                let is_test = in_test || name.starts_with("test");
-                symbols.push(build_standard_symbol(
-                    path, child, bytes, full_name, kind, is_test, opts, None,
-                ));
-            }
-            _ => {
-                if child.named_child_count() > 0 {
-                    walk_php(child, path, bytes, scope, in_test, symbols, imports);
+        let mut uc = child.walk();
+        for sub in child.named_children(&mut uc) {
+            if sub.kind() == "namespace_use_clause" {
+                let txt = compact_ws(&node_text(sub, ctx.bytes));
+                let clean = txt.split(" as ").next().unwrap_or(&txt).trim().to_string();
+                if !clean.is_empty() {
+                    ctx.imports.push(clean);
                 }
             }
         }
-    }
-}
+        VisitAction::Done
+    }),
+    is_test_node: Some(|_ctx: &WalkCtx<'_>, node: Node<'_>, name: &str| {
+        if matches!(node.kind(), "function_definition" | "method_declaration") {
+            name.starts_with("test")
+        } else {
+            name.ends_with("Test")
+        }
+    }),
+    ..DeclarativeSpec::DEFAULT
+};

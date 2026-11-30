@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use tree_sitter::Node;
+use tree_sitter::{Node, Tree};
 
-use super::{ExtractedEdge, ExtractedSymbol};
+use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
 
 pub const MAX_EMBED_CHARS: usize = 1500;
 
@@ -155,7 +155,9 @@ pub fn serialize_normalized_ast(
         let raw = &bytes[node.start_byte()..node.end_byte()];
         if raw.starts_with(b"{{") && !raw.starts_with(b"{{/*") {
             let compact = compact_ws(&String::from_utf8_lossy(raw));
-            norm_buf.push_str_or_bytes(b"<helm_directive:", compact.as_bytes(), b'>');
+            norm_buf.extend_from_slice(b"<helm_directive:");
+            norm_buf.extend_from_slice(compact.as_bytes());
+            norm_buf.push(b'>');
             return;
         }
     }
@@ -231,18 +233,6 @@ pub fn serialize_normalized_ast(
     norm_buf.push(b')');
 }
 
-trait BufPushExt {
-    fn push_str_or_bytes(&mut self, prefix: &[u8], body: &[u8], suffix: u8);
-}
-
-impl BufPushExt for Vec<u8> {
-    fn push_str_or_bytes(&mut self, prefix: &[u8], body: &[u8], suffix: u8) {
-        self.extend_from_slice(prefix);
-        self.extend_from_slice(body);
-        self.push(suffix);
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn build_standard_symbol(
     path: &str,
@@ -290,6 +280,7 @@ pub fn build_standard_symbol(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_span_symbol(
     path: &str,
     start_byte: usize,
@@ -387,28 +378,6 @@ pub fn qualify_colons(scope: &[String], name: &str) -> String {
     }
 }
 
-pub fn collect_preceding_comments<'a>(node: Node<'a>, bytes: &[u8]) -> Vec<Node<'a>> {
-    let mut docs = Vec::new();
-    let mut cur = node.prev_sibling();
-    while let Some(prev) = cur {
-        if is_comment_kind(prev.kind()) {
-            let txt = &bytes[prev.start_byte()..prev.end_byte()];
-            if txt.starts_with(b"///")
-                || txt.starts_with(b"/**")
-                || txt.starts_with(b"//!")
-                || txt.starts_with(b"#")
-            {
-                docs.push(prev);
-                cur = prev.prev_sibling();
-                continue;
-            }
-        }
-        break;
-    }
-    docs.reverse();
-    docs
-}
-
 pub fn deduplicate_imports(imports: &mut Vec<String>) {
     let mut seen = HashSet::with_capacity(imports.len());
     imports.retain(|s| !s.is_empty() && seen.insert(s.clone()));
@@ -433,6 +402,45 @@ pub fn is_noise_callee(name: &str) -> bool {
         .rsplit('.')
         .next()
         .unwrap_or(name);
+
+    if matches!(
+        bare,
+        "new"
+            | "default"
+            | "from"
+            | "get"
+            | "len"
+            | "insert"
+            | "contains_key"
+            | "as_slice"
+            | "extend"
+            | "retain"
+            | "drain"
+            | "entry"
+            | "or_insert"
+            | "or_default"
+    ) {
+        if bare == name {
+            return true;
+        }
+        return name.starts_with("std::")
+            || name.starts_with("core::")
+            || name.starts_with("alloc::")
+            || name.starts_with("Vec::")
+            || name.starts_with("String::")
+            || name.starts_with("HashMap::")
+            || name.starts_with("HashSet::")
+            || name.starts_with("BTreeMap::")
+            || name.starts_with("BTreeSet::")
+            || name.starts_with("Box::")
+            || name.starts_with("Arc::")
+            || name.starts_with("Rc::")
+            || name.starts_with("PathBuf::")
+            || name.starts_with("Path::")
+            || name.starts_with("Option::")
+            || name.starts_with("Result::");
+    }
+
     matches!(
         name,
         "console.log"
@@ -444,14 +452,9 @@ pub fn is_noise_callee(name: &str) -> bool {
             | "std::mem::take"
             | "std::mem::replace"
             | "std::mem::drop"
-            | "String::new"
-            | "String::from"
             | "String::with_capacity"
-            | "Vec::new"
             | "Vec::with_capacity"
-            | "HashMap::new"
             | "HashMap::with_capacity"
-            | "HashSet::new"
             | "HashSet::with_capacity"
             | "fmt.Sprintf"
             | "fmt.Println"
@@ -474,7 +477,6 @@ pub fn is_noise_callee(name: &str) -> bool {
             | "Err"
             | "Some"
             | "None"
-            | "len"
             | "str"
             | "int"
             | "float"
@@ -544,8 +546,6 @@ pub fn is_noise_callee(name: &str) -> bool {
             | "is_err"
             | "push"
             | "pop"
-            | "insert"
-            | "get"
             | "contains"
             | "iter"
             | "into_iter"
@@ -574,15 +574,12 @@ pub fn is_noise_callee(name: &str) -> bool {
             | "with_context"
             | "context"
             | "anyhow"
-            | "from"
-            | "default"
-            | "new"
     )
 }
 
 /// Deduplicate extracted edges keeping the highest confidence for identical keys, sorted deterministically.
 pub fn deduplicate_edges(edges: &mut Vec<ExtractedEdge>) {
-    let mut best: HashMap<(String, usize, String, String), f32> = HashMap::with_capacity(edges.len());
+    let mut best: HashMap<(String, usize, String, EdgeKind), f32> = HashMap::with_capacity(edges.len());
     for e in edges.drain(..) {
         if e.src_symbol.is_empty() || e.dst_symbol.is_empty() {
             continue;
@@ -612,4 +609,264 @@ pub fn deduplicate_edges(edges: &mut Vec<ExtractedEdge>) {
             .then_with(|| a.edge_kind.cmp(&b.edge_kind))
             .then_with(|| a.dst_symbol.cmp(&b.dst_symbol))
     });
+}
+
+/// Shared mutable traversal state for declarative AST extractors.
+pub struct WalkCtx<'a> {
+    pub path: &'a str,
+    pub bytes: &'a [u8],
+    pub scope: Vec<String>,
+    pub symbols: Vec<ExtractedSymbol>,
+    pub imports: Vec<String>,
+    pub edges: Vec<ExtractedEdge>,
+    pub opts: NormOptions,
+}
+
+impl<'a> WalkCtx<'a> {
+    pub fn new(path: &'a str, bytes: &'a [u8]) -> Self {
+        Self {
+            path,
+            bytes,
+            scope: Vec::new(),
+            symbols: Vec::new(),
+            imports: Vec::new(),
+            edges: Vec::new(),
+            opts: NormOptions::default(),
+        }
+    }
+
+    pub fn qualify(&self, name: &str, use_colons: bool) -> String {
+        if use_colons {
+            qualify_colons(&self.scope, name)
+        } else {
+            qualify_dot(&self.scope, name)
+        }
+    }
+
+    pub fn push_edge(
+        &mut self,
+        src_symbol: &str,
+        src_start_line: usize,
+        dst_symbol: String,
+        edge_kind: EdgeKind,
+    ) {
+        self.edges.push(ExtractedEdge {
+            src_symbol: src_symbol.to_string(),
+            src_start_line,
+            dst_symbol,
+            edge_kind,
+            confidence: 1.0,
+        });
+    }
+
+    pub fn with_scope(&mut self, name: String, f: impl FnOnce(&mut Self)) {
+        if name.is_empty() {
+            f(self);
+        } else {
+            self.scope.push(name);
+            f(self);
+            self.scope.pop();
+        }
+    }
+
+    pub fn into_file(self, tree: &Tree) -> ExtractedFile {
+        ExtractedFile {
+            symbols: self.symbols,
+            imports: self.imports,
+            edges: self.edges,
+            had_errors: tree.root_node().has_error(),
+        }
+    }
+}
+
+/// Action returned by `DeclarativeSpec::custom_node` hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisitAction {
+    Continue,
+    Done,
+}
+
+/// Scoped container symbol rule (e.g., class, struct, interface, module, service).
+pub struct ContainerRule {
+    pub node_kinds: &'static [&'static str],
+    pub symbol_kind: &'static str,
+    pub name_field: Option<&'static str>,
+    pub body_field: Option<&'static str>,
+    pub body_child_kind: Option<&'static str>,
+    pub summary_members: &'static [&'static str],
+    pub fallback_prefix: &'static str,
+}
+
+/// Leaf symbol rule (e.g., function, method, constructor, rpc, table).
+pub struct LeafRule {
+    pub node_kinds: &'static [&'static str],
+    pub symbol_kind: &'static str,
+    pub method_when_scoped: bool,
+    pub name_field: Option<&'static str>,
+    pub fallback_prefix: &'static str,
+}
+
+/// Declarative AST extractor specification shared across uniform tree-sitter grammars.
+pub struct DeclarativeSpec {
+    pub use_colons: bool,
+    pub containers: &'static [ContainerRule],
+    pub leaves: &'static [LeafRule],
+    pub custom_node: Option<fn(&mut WalkCtx<'_>, Node<'_>, bool) -> VisitAction>,
+    pub resolve_name: Option<fn(&WalkCtx<'_>, Node<'_>) -> Option<String>>,
+    pub is_test_node: Option<fn(&WalkCtx<'_>, Node<'_>, &str) -> bool>,
+    pub on_container: Option<fn(&mut WalkCtx<'_>, Node<'_>, &ExtractedSymbol)>,
+    pub on_leaf: Option<fn(&mut WalkCtx<'_>, Node<'_>, &ExtractedSymbol)>,
+}
+
+impl DeclarativeSpec {
+    pub const DEFAULT: Self = Self {
+        use_colons: false,
+        containers: &[],
+        leaves: &[],
+        custom_node: None,
+        resolve_name: None,
+        is_test_node: None,
+        on_container: None,
+        on_leaf: None,
+    };
+}
+
+pub fn find_named_child<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
+    let mut cursor = node.walk();
+    let res = node.named_children(&mut cursor).find(|&c| c.kind() == kind);
+    res
+}
+
+fn resolve_rule_name(
+    ctx: &WalkCtx<'_>,
+    node: Node<'_>,
+    name_field: Option<&'static str>,
+    fallback_prefix: &'static str,
+    spec: &DeclarativeSpec,
+) -> String {
+    if let Some(f) = spec.resolve_name {
+        if let Some(n) = f(ctx, node) {
+            return n;
+        }
+    }
+    if let Some(field) = name_field {
+        if let Some(n) = node.child_by_field_name(field) {
+            return node_text(n, ctx.bytes);
+        }
+    }
+    format!("{fallback_prefix}_{}", node.start_position().row + 1)
+}
+
+/// Walk a parsed Tree-sitter AST according to `spec` and return an `ExtractedFile`.
+pub fn walk_declarative(
+    tree: &Tree,
+    src: &[u8],
+    path: &str,
+    spec: &DeclarativeSpec,
+) -> ExtractedFile {
+    let mut ctx = WalkCtx::new(path, src);
+    let path_is_test = is_test_path(path);
+    walk_declarative_node(tree.root_node(), &mut ctx, path_is_test, spec);
+    ctx.into_file(tree)
+}
+
+pub fn walk_declarative_node(
+    node: Node<'_>,
+    ctx: &mut WalkCtx<'_>,
+    in_test: bool,
+    spec: &DeclarativeSpec,
+) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.is_extra() || is_comment_kind(child.kind()) {
+            continue;
+        }
+        if let Some(custom) = spec.custom_node {
+            if custom(ctx, child, in_test) == VisitAction::Done {
+                continue;
+            }
+        }
+        let ckind = child.kind();
+        if let Some(rule) = spec
+            .containers
+            .iter()
+            .find(|r| r.node_kinds.contains(&ckind))
+        {
+            let name = resolve_rule_name(ctx, child, rule.name_field, rule.fallback_prefix, spec);
+            let full_name = ctx.qualify(&name, spec.use_colons);
+            let is_test =
+                in_test || spec.is_test_node.is_some_and(|f| f(ctx, child, &name));
+            let body = rule
+                .body_field
+                .and_then(|f| child.child_by_field_name(f))
+                .or_else(|| rule.body_child_kind.and_then(|k| find_named_child(child, k)));
+            let summary = if rule.summary_members.is_empty() {
+                None
+            } else {
+                body.map(|b| {
+                    let body_label = rule
+                        .body_field
+                        .or(rule.body_child_kind)
+                        .unwrap_or("body");
+                    summarize_brace_container(
+                        ctx.path,
+                        &full_name,
+                        child,
+                        b,
+                        rule.summary_members,
+                        body_label,
+                        ctx.bytes,
+                    )
+                })
+            };
+            let sym = build_standard_symbol(
+                ctx.path,
+                child,
+                ctx.bytes,
+                full_name,
+                rule.symbol_kind,
+                is_test,
+                ctx.opts,
+                summary,
+            );
+            if let Some(cb) = spec.on_container {
+                cb(ctx, child, &sym);
+            }
+            ctx.symbols.push(sym);
+            let recurse_node = if rule.body_field.is_none() && rule.body_child_kind.is_none() {
+                Some(child)
+            } else {
+                body
+            };
+            if let Some(b) = recurse_node {
+                ctx.with_scope(name, |c| walk_declarative_node(b, c, is_test, spec));
+            }
+        } else if let Some(rule) = spec.leaves.iter().find(|r| r.node_kinds.contains(&ckind)) {
+            let name = resolve_rule_name(ctx, child, rule.name_field, rule.fallback_prefix, spec);
+            let full_name = ctx.qualify(&name, spec.use_colons);
+            let kind = if rule.method_when_scoped && !ctx.scope.is_empty() {
+                "method"
+            } else {
+                rule.symbol_kind
+            };
+            let is_test =
+                in_test || spec.is_test_node.is_some_and(|f| f(ctx, child, &name));
+            let sym = build_standard_symbol(
+                ctx.path,
+                child,
+                ctx.bytes,
+                full_name,
+                kind,
+                is_test,
+                ctx.opts,
+                None,
+            );
+            if let Some(cb) = spec.on_leaf {
+                cb(ctx, child, &sym);
+            }
+            ctx.symbols.push(sym);
+        } else if child.named_child_count() > 0 {
+            walk_declarative_node(child, ctx, in_test, spec);
+        }
+    }
 }

@@ -3,7 +3,78 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use anyhow::{Result, anyhow};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+macro_rules! define_extractor {
+    (
+        $struct_name:ident, $static_name:ident,
+        id: $id:literal,
+        patterns: $patterns:expr,
+        language: $lang:expr,
+        extract: $extract_fn:expr $(,)?
+    ) => {
+        pub struct $struct_name;
+        pub static $static_name: $struct_name = $struct_name;
+        impl super::LanguageExtractor for $struct_name {
+            fn id(&self) -> &'static str {
+                $id
+            }
+            fn matches_path(&self, path: &str) -> bool {
+                super::matches_file_patterns(path, $patterns)
+            }
+            fn file_patterns(&self) -> &'static [&'static str] {
+                $patterns
+            }
+            fn language(&self) -> tree_sitter::Language {
+                $lang
+            }
+            fn extract(
+                &self,
+                tree: &tree_sitter::Tree,
+                src: &[u8],
+                path: &str,
+            ) -> super::ExtractedFile {
+                ($extract_fn)(tree, src, path)
+            }
+        }
+    };
+    (
+        $struct_name:ident, $static_name:ident,
+        id: $id:literal,
+        patterns: $patterns:expr,
+        language: $lang:expr,
+        preprocess: $pre:expr,
+        extract: $extract_fn:expr $(,)?
+    ) => {
+        pub struct $struct_name;
+        pub static $static_name: $struct_name = $struct_name;
+        impl super::LanguageExtractor for $struct_name {
+            fn id(&self) -> &'static str {
+                $id
+            }
+            fn matches_path(&self, path: &str) -> bool {
+                super::matches_file_patterns(path, $patterns)
+            }
+            fn file_patterns(&self) -> &'static [&'static str] {
+                $patterns
+            }
+            fn language(&self) -> tree_sitter::Language {
+                $lang
+            }
+            fn preprocess<'a>(&self, path: &str, src: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+                ($pre)(path, src)
+            }
+            fn extract(
+                &self,
+                tree: &tree_sitter::Tree,
+                src: &[u8],
+                path: &str,
+            ) -> super::ExtractedFile {
+                ($extract_fn)(tree, src, path)
+            }
+        }
+    };
+}
 
 pub mod common;
 
@@ -71,13 +142,77 @@ pub struct ExtractedSymbol {
     pub is_test: bool,
 }
 
+/// Typed edge relationship kind extracted from AST nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum EdgeKind {
+    Calls,
+    Implements,
+    TestedBy,
+    Configures,
+}
+
+impl EdgeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Calls => "calls",
+            Self::Implements => "implements",
+            Self::TestedBy => "tested_by",
+            Self::Configures => "configures",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "calls" => Some(Self::Calls),
+            "implements" => Some(Self::Implements),
+            "tested_by" => Some(Self::TestedBy),
+            "configures" => Some(Self::Configures),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for EdgeKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for EdgeKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for EdgeKind {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::from_str_opt(&s)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown edge_kind: {s}")))
+    }
+}
+
+impl PartialEq<&str> for EdgeKind {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<str> for EdgeKind {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
 /// Typed intra-file/cross-file dependency edge extracted from AST nodes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExtractedEdge {
     pub src_symbol: String,
     pub src_start_line: usize,
     pub dst_symbol: String,
-    pub edge_kind: String,
+    pub edge_kind: EdgeKind,
     pub confidence: f32,
 }
 
@@ -89,8 +224,6 @@ pub struct ExtractedFile {
     pub edges: Vec<ExtractedEdge>,
     pub had_errors: bool,
 }
-
-pub type ParsedBlob = ExtractedFile;
 
 /// Plugin trait implemented by every feature-gated language/format extractor.
 pub trait LanguageExtractor: Send + Sync {
@@ -205,69 +338,35 @@ pub fn compiled_languages() -> Vec<LanguageInfo> {
     infos
 }
 
+/// Match a repository path against declarative file patterns (`*.ext`, `Dockerfile`, `Dockerfile.*`, exact basenames).
+pub fn matches_file_patterns(path: &str, patterns: &[&str]) -> bool {
+    let base = common::file_basename(path);
+    patterns.iter().any(|&pat| {
+        if let Some(ext) = pat.strip_prefix('*') {
+            if ext.eq_ignore_ascii_case(".dockerfile") {
+                path.to_ascii_lowercase().ends_with(".dockerfile")
+            } else {
+                path.ends_with(ext)
+            }
+        } else if pat == "Dockerfile" {
+            base.eq_ignore_ascii_case("dockerfile")
+        } else if pat == "Dockerfile.*" {
+            base.as_bytes()
+                .get(..11)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"dockerfile."))
+                && base.len() > 11
+        } else {
+            base == pat
+        }
+    })
+}
+
 /// Return `"all-languages"`, `"default"`, or `"custom"` based on compiled Cargo features.
 pub fn active_feature_mode() -> &'static str {
-    let all_enabled = cfg!(all(
-        feature = "lang-rust",
-        feature = "lang-python",
-        feature = "lang-go",
-        feature = "lang-c",
-        feature = "lang-cpp",
-        feature = "lang-typescript",
-        feature = "lang-swift",
-        feature = "lang-kotlin",
-        feature = "lang-dart",
-        feature = "lang-java",
-        feature = "lang-csharp",
-        feature = "lang-php",
-        feature = "lang-ruby",
-        feature = "lang-scala",
-        feature = "lang-sql",
-        feature = "lang-proto",
-        feature = "lang-graphql",
-        feature = "lang-bash",
-        feature = "lang-terraform",
-        feature = "lang-yaml",
-        feature = "lang-json",
-        feature = "lang-toml",
-        feature = "lang-dockerfile",
-        feature = "lang-markdown"
-    ));
-    if all_enabled {
-        return "all-languages";
-    }
-    let is_default = cfg!(all(
-        feature = "lang-rust",
-        feature = "lang-python",
-        not(any(
-            feature = "lang-go",
-            feature = "lang-c",
-            feature = "lang-cpp",
-            feature = "lang-typescript",
-            feature = "lang-swift",
-            feature = "lang-kotlin",
-            feature = "lang-dart",
-            feature = "lang-java",
-            feature = "lang-csharp",
-            feature = "lang-php",
-            feature = "lang-ruby",
-            feature = "lang-scala",
-            feature = "lang-sql",
-            feature = "lang-proto",
-            feature = "lang-graphql",
-            feature = "lang-bash",
-            feature = "lang-terraform",
-            feature = "lang-yaml",
-            feature = "lang-json",
-            feature = "lang-toml",
-            feature = "lang-dockerfile",
-            feature = "lang-markdown"
-        ))
-    ));
-    if is_default {
-        "default"
-    } else {
-        "custom"
+    match EXTRACTOR_REGISTRY.len() {
+        25 => "all-languages",
+        2 if cfg!(all(feature = "lang-rust", feature = "lang-python")) => "default",
+        _ => "custom",
     }
 }
 
@@ -372,11 +471,7 @@ pub fn parse_with_extractor(
 }
 
 /// Parse a blob by looking up its extractor by canonical `lang_id` (e.g. `"rust"`, `"yaml"`).
-pub fn parse_blob_thread_local_with_path(
-    lang_id: &str,
-    path: &str,
-    bytes: &[u8],
-) -> Result<ExtractedFile> {
+pub fn parse_blob(lang_id: &str, path: &str, bytes: &[u8]) -> Result<ExtractedFile> {
     let extractor = extractor_by_id(lang_id)
         .ok_or_else(|| anyhow!("language extractor '{lang_id}' is not enabled in this build"))?;
     parse_with_extractor(extractor, path, bytes)
@@ -387,21 +482,6 @@ pub fn parse_blob_for_path(path: &str, bytes: &[u8]) -> Result<ExtractedFile> {
     let extractor = extractor_for_path(path)
         .ok_or_else(|| anyhow!("no compiled language extractor matches path '{path}'"))?;
     parse_with_extractor(extractor, path, bytes)
-}
-
-/// Parse a blob using thread-local parsers without a path context.
-pub fn parse_blob_thread_local(lang_id: &str, bytes: &[u8]) -> Result<ExtractedFile> {
-    parse_blob_thread_local_with_path(lang_id, "", bytes)
-}
-
-/// Convenience helper to parse a single blob without a path context.
-pub fn parse_blob(lang_id: &str, bytes: &[u8]) -> Result<ExtractedFile> {
-    parse_blob_thread_local_with_path(lang_id, "", bytes)
-}
-
-/// Convenience helper to parse a single blob with a path context.
-pub fn parse_blob_with_path(lang_id: &str, path: &str, bytes: &[u8]) -> Result<ExtractedFile> {
-    parse_blob_thread_local_with_path(lang_id, path, bytes)
 }
 
 #[cfg(test)]
@@ -437,8 +517,8 @@ fn   compute(
     y
 }
 "#;
-        let pa = parse_blob("rust", a.as_bytes()).unwrap();
-        let pb = parse_blob("rust", b.as_bytes()).unwrap();
+        let pa = parse_blob("rust", "", a.as_bytes()).unwrap();
+        let pb = parse_blob("rust", "", b.as_bytes()).unwrap();
         assert_eq!(pa.symbols.len(), 1);
         assert_eq!(pb.symbols.len(), 1);
         assert_eq!(pa.symbols[0].start_line, 2);
@@ -469,8 +549,8 @@ def greet(
     # greeting message
     return "hello " + name
 "#;
-        let pa = parse_blob("python", a.as_bytes()).unwrap();
-        let pb = parse_blob("python", b.as_bytes()).unwrap();
+        let pa = parse_blob("python", "", a.as_bytes()).unwrap();
+        let pb = parse_blob("python", "", b.as_bytes()).unwrap();
         assert_eq!(pa.symbols.len(), 1);
         assert_eq!(pb.symbols.len(), 1);
         assert_eq!(pa.symbols[0].symbol_name, "greet");
@@ -501,7 +581,7 @@ fn test_walker_unit() {{
 }}
 "#
         );
-        let parsed = parse_blob_with_path("rust", "src/walker.rs", rs_code.as_bytes()).unwrap();
+        let parsed = parse_blob("rust", "src/walker.rs", rs_code.as_bytes()).unwrap();
         let impl_sym = parsed.symbols.iter().find(|s| s.kind == "impl").unwrap();
         assert!(!impl_sym.is_test);
         assert!(impl_sym.embed_text.starts_with("// src/walker.rs :: Walker\n"));
@@ -522,7 +602,7 @@ fn test_walker_unit() {{
 
         let rs_code_mod = rs_code.replace("42", "99");
         let parsed_mod =
-            parse_blob_with_path("rust", "src/walker.rs", rs_code_mod.as_bytes()).unwrap();
+            parse_blob("rust", "src/walker.rs", rs_code_mod.as_bytes()).unwrap();
         let impl_mod = parsed_mod.symbols.iter().find(|s| s.kind == "impl").unwrap();
         assert_ne!(impl_sym.norm_hash, impl_mod.norm_hash);
 
@@ -540,7 +620,7 @@ class TestMyService:
         return True
 "#;
         let py_parsed =
-            parse_blob_with_path("python", "pkg/service.py", py_code.as_bytes()).unwrap();
+            parse_blob("python", "pkg/service.py", py_code.as_bytes()).unwrap();
         let cls = py_parsed.symbols.iter().find(|s| s.symbol_name == "MyService").unwrap();
         assert!(!cls.is_test);
         assert!(cls.embed_text.contains("Service docstring."));
@@ -565,16 +645,16 @@ class TestMyService:
     #[test]
     fn syntax_errors_and_binary_blobs_do_not_panic() {
         let broken_rs = b"fn broken(x: i32 { let y = ;;; }";
-        let res = parse_blob("rust", broken_rs).unwrap();
+        let res = parse_blob("rust", "", broken_rs).unwrap();
         assert!(res.had_errors);
 
         let invalid_utf8 = b"def ok():\n    x = b'\xff\xfe'\n    return 1\n";
-        let res2 = parse_blob("python", invalid_utf8).unwrap();
+        let res2 = parse_blob("python", "", invalid_utf8).unwrap();
         assert!(res2.had_errors);
         assert_eq!(res2.symbols.len(), 1);
 
         let nul_blob = b"\x00\x01\x02fn fake() {}";
-        let res3 = parse_blob("rust", nul_blob).unwrap();
+        let res3 = parse_blob("rust", "", nul_blob).unwrap();
         assert!(res3.had_errors);
         assert!(res3.symbols.is_empty());
     }

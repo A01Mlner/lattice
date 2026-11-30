@@ -1,61 +1,43 @@
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use super::common::{
-    NormOptions, build_standard_symbol, file_basename, is_comment_kind, node_text, unquote_string,
+    NormOptions, build_standard_symbol, is_comment_kind, node_text, unquote_string,
 };
-use super::{ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{ExtractedFile, ExtractedSymbol, is_test_path};
 
-pub struct DockerfileExtractor;
+define_extractor!(
+    DockerfileExtractor,
+    DOCKERFILE_EXTRACTOR,
+    id: "dockerfile",
+    patterns: &["Dockerfile", "Dockerfile.*", "*.dockerfile"],
+    language: tree_sitter_dockerfile_updated::language(),
+    extract: extract_dockerfile,
+);
 
-pub static DOCKERFILE_EXTRACTOR: DockerfileExtractor = DockerfileExtractor;
-
-impl LanguageExtractor for DockerfileExtractor {
-    fn id(&self) -> &'static str {
-        "dockerfile"
-    }
-
-    fn matches_path(&self, path: &str) -> bool {
-        let base = file_basename(path).to_ascii_lowercase();
-        base == "dockerfile" || base.starts_with("dockerfile.") || base.ends_with(".dockerfile")
-    }
-
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["Dockerfile", "Dockerfile.*", "*.dockerfile"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_dockerfile_updated::language()
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        let mut symbols = Vec::new();
-        let mut imports = Vec::new();
-        let path_is_test = is_test_path(path);
-        walk_dockerfile(
-            tree.root_node(),
-            path,
-            src,
-            path_is_test,
-            &mut symbols,
-            &mut imports,
-        );
-        ExtractedFile {
-            symbols,
-            imports,
-            edges: Vec::new(),
-            had_errors: tree.root_node().has_error(),
-        }
+fn extract_dockerfile(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
+    let mut symbols = Vec::new();
+    let mut imports = Vec::new();
+    let path_is_test = is_test_path(path);
+    walk_dockerfile(
+        tree.root_node(),
+        path,
+        src,
+        path_is_test,
+        &mut symbols,
+        &mut imports,
+    );
+    ExtractedFile {
+        symbols,
+        imports,
+        edges: Vec::new(),
+        had_errors: tree.root_node().has_error(),
     }
 }
 
 fn find_docker_child<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if child.kind() == kind {
-            return Some(child);
-        }
-    }
-    None
+    let res = node.named_children(&mut cursor).find(|&child| child.kind() == kind);
+    res
 }
 
 fn walk_dockerfile(

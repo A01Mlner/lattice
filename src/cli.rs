@@ -1,26 +1,30 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
-use clap::{Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde::Serialize;
 
-use crate::ast::{
-    LanguageInfo, active_feature_mode, compiled_languages, parse_blob_thread_local_with_path,
-};
+use crate::ast::{LanguageInfo, active_feature_mode, compiled_languages};
+#[cfg(feature = "bench-tools")]
+use crate::ast::parse_blob;
 use crate::drift::{
-    BlastEdgeHit, BlastOptions, BlastReport, DriftReport, IndexReport, InitReport, MapOptions,
-    MapReport, QueryOptions, QueryReport, StatusOptions, StatusReport, TracePathOptions,
-    TracePathReport, run_drift_with_options, run_index_with_options, run_init, run_map, run_query,
-    run_raw_query_with_options, run_status, run_trace_path, run_trace_radial,
+    BlastEdgeHit, BlastOptions, BlastReport, DriftOptions, DriftReport, IndexReport, InitReport,
+    MapOptions, MapReport, QueryOptions, QueryReport, StatusOptions, StatusReport,
+    TracePathOptions, TracePathReport, run_drift_with_filters, run_index_with_options, run_init,
+    run_map, run_query, run_raw_query_with_options, run_status, run_trace_path, run_trace_radial,
 };
-use crate::embed::default_embedder;
+use crate::embed::{EmbedConfig, default_embedder_with_config};
 use crate::git::GitRepo;
 use crate::init_ai::{InitAiReport, run_init_ai};
-use crate::llama_embed::{LazyLlamaEmbedder, PoolingStrategy};
+#[cfg(feature = "bench-tools")]
+use crate::llama_embed::LazyLlamaEmbedder;
+use crate::llama_embed::PoolingStrategy;
 use crate::mcp::run_mcp_server;
+#[cfg(feature = "bench-tools")]
+use crate::model_registry::resolve_active_model_dir;
 use crate::model_registry::{
     ImportModelOptions, ModelListEntry, import_model, install_model, list_models, remove_model,
-    resolve_active_model_dir, use_model,
+    use_model,
 };
 use crate::store::{RawQueryResult, Store, rows_as_json_objects};
 
@@ -47,6 +51,42 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Commands,
+}
+
+#[derive(Args)]
+pub struct SnapshotArgs {
+    /// Base Git revision to inspect (defaults to HEAD + dirty worktree unless --no-worktree)
+    #[arg(long)]
+    rev: Option<String>,
+    /// Overlay dirty/untracked worktree files in memory
+    #[arg(long, conflicts_with = "no_worktree")]
+    worktree: bool,
+    /// Ignore dirty worktree files and inspect pure revision
+    #[arg(long, conflicts_with = "worktree")]
+    no_worktree: bool,
+}
+
+#[derive(Args)]
+pub struct FilterArgs {
+    /// Filter to files matching this path prefix
+    #[arg(long)]
+    path: Option<String>,
+    /// Filter symbols by kind (comma-separated, e.g. function,method,struct)
+    #[arg(long)]
+    kind: Option<String>,
+}
+
+#[derive(Args)]
+pub struct SourceArgs {
+    /// Include exact symbol source snippets from the active snapshot within --max-tokens
+    #[arg(long)]
+    include_source: bool,
+    /// Token budget (~bytes/4) for inline source snippets when --include-source is set
+    #[arg(long, default_value_t = 4000)]
+    max_tokens: usize,
+    /// Max lines per embedded symbol body when --include-source is set (0 = unlimited)
+    #[arg(long, default_value_t = 60)]
+    max_source_lines: usize,
 }
 
 #[derive(Subcommand)]
@@ -78,15 +118,8 @@ pub enum Commands {
     },
     /// Show Git health, embedding coverage, active model status, live ping, and usability tips
     Status {
-        /// Base Git revision to inspect (defaults to HEAD + dirty worktree unless --no-worktree)
-        #[arg(long)]
-        rev: Option<String>,
-        /// Overlay dirty/untracked worktree files in memory
-        #[arg(long, conflicts_with = "no_worktree")]
-        worktree: bool,
-        /// Ignore dirty worktree files and inspect pure revision
-        #[arg(long, conflicts_with = "worktree")]
-        no_worktree: bool,
+        #[command(flatten)]
+        snap: SnapshotArgs,
         /// Skip the live embedding health ping
         #[arg(long)]
         no_ping: bool,
@@ -96,24 +129,19 @@ pub enum Commands {
     },
     /// Produce a compact architectural overview of the repository (< 15 ms)
     Map {
-        /// Base Git revision to inspect (defaults to HEAD + dirty worktree unless --no-worktree)
-        #[arg(long)]
-        rev: Option<String>,
-        /// Overlay dirty/untracked worktree files in memory
-        #[arg(long, conflicts_with = "no_worktree")]
-        worktree: bool,
-        /// Ignore dirty worktree files and inspect pure revision
-        #[arg(long, conflicts_with = "worktree")]
-        no_worktree: bool,
+        #[command(flatten)]
+        snap: SnapshotArgs,
         /// Maximum entries per section (modules, hubs, entrypoints, untested)
         #[arg(long, default_value_t = 15)]
         top: usize,
-        /// Filter to files matching this path prefix
+        #[command(flatten)]
+        filter: FilterArgs,
+        /// Include non-code doc/config files (markdown, json, toml) in modules and untested sections
         #[arg(long)]
-        path: Option<String>,
-        /// Filter symbols by kind (comma-separated, e.g. function,method,struct)
+        all_langs: bool,
+        /// Include test symbols and scripts/ or benches/ paths in hubs and entrypoints
         #[arg(long)]
-        kind: Option<String>,
+        include_tests: bool,
         /// Emit strict machine-readable JSON output
         #[arg(long)]
         json: bool,
@@ -128,21 +156,22 @@ pub enum Commands {
         /// Ignore dirty working-tree files
         #[arg(long, conflicts_with = "worktree")]
         no_worktree: bool,
+        #[command(flatten)]
+        filter: FilterArgs,
+        /// Limit output to top N highest-drift entries
+        #[arg(long)]
+        top: Option<usize>,
+        /// Exclude test files from drift output
+        #[arg(long)]
+        no_tests: bool,
         /// Emit strict machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Eagerly parse and embed symbols in a Git revision into .lattice/index.db
     Index {
-        /// Target Git revision to index (default: HEAD)
-        #[arg(long)]
-        rev: Option<String>,
-        /// Include dirty worktree files in memory without persisting orphan dirty rows
-        #[arg(long, conflicts_with = "no_worktree")]
-        worktree: bool,
-        /// Ignore dirty worktree files
-        #[arg(long, conflicts_with = "worktree")]
-        no_worktree: bool,
+        #[command(flatten)]
+        snap: SnapshotArgs,
         /// Suppress stdout summary output (used by background Git hooks)
         #[arg(long, short = 'q')]
         quiet: bool,
@@ -158,17 +187,10 @@ pub enum Commands {
         /// Execute the positional argument as read-only SQL against .lattice/index.db + TEMP.rev_files
         #[arg(long)]
         raw: bool,
-        /// Base Git revision (defaults to HEAD + dirty worktree unless --no-worktree)
-        #[arg(long)]
-        rev: Option<String>,
-        /// Overlay dirty/untracked worktree files in memory
-        #[arg(long, conflicts_with = "no_worktree")]
-        worktree: bool,
-        /// Ignore dirty worktree files and inspect pure revision
-        #[arg(long, conflicts_with = "worktree")]
-        no_worktree: bool,
+        #[command(flatten)]
+        snap: SnapshotArgs,
         /// Number of top results to return
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, alias = "top", default_value_t = 10)]
         top_k: usize,
         /// Embed all missing symbols instead of using two-stage cold retrieval
         #[arg(long)]
@@ -179,18 +201,13 @@ pub enum Commands {
         /// Rank test symbols without the 0.85x production-first multiplier
         #[arg(long, conflicts_with = "no_tests")]
         include_tests: bool,
-        /// Filter results to files matching this path prefix
+        #[command(flatten)]
+        filter: FilterArgs,
+        #[command(flatten)]
+        source: SourceArgs,
+        /// Print file-level import lists in human-readable output
         #[arg(long)]
-        path: Option<String>,
-        /// Filter results to symbol kinds (comma-separated, e.g. function,method,struct)
-        #[arg(long)]
-        kind: Option<String>,
-        /// Include exact symbol source snippets from the active snapshot within --max-tokens
-        #[arg(long)]
-        include_source: bool,
-        /// Token budget (~bytes/4) for inline source snippets when --include-source is set
-        #[arg(long, default_value_t = 4000)]
-        max_tokens: usize,
+        show_imports: bool,
         /// Emit strict machine-readable JSON output
         #[arg(long)]
         json: bool,
@@ -202,15 +219,8 @@ pub enum Commands {
         symbol: String,
         /// Optional destination symbol for 2-arg shortest directed path BFS
         to_symbol: Option<String>,
-        /// Base Git revision (defaults to HEAD + dirty worktree unless --no-worktree)
-        #[arg(long)]
-        rev: Option<String>,
-        /// Overlay dirty/untracked worktree files in memory
-        #[arg(long, conflicts_with = "no_worktree")]
-        worktree: bool,
-        /// Ignore dirty worktree files and inspect pure revision
-        #[arg(long, conflicts_with = "worktree")]
-        no_worktree: bool,
+        #[command(flatten)]
+        snap: SnapshotArgs,
         /// Radial traversal hop depth (1..=3, 1-arg mode)
         #[arg(long, default_value_t = 2)]
         hops: usize,
@@ -220,18 +230,10 @@ pub enum Commands {
         /// Minimum edge confidence threshold (0.0..=1.0)
         #[arg(long, default_value_t = 0.7)]
         min_confidence: f32,
-        /// Filter hits/traversal to files matching this path prefix
-        #[arg(long)]
-        path: Option<String>,
-        /// Filter hits to symbol kinds (comma-separated, e.g. function,method,struct)
-        #[arg(long)]
-        kind: Option<String>,
-        /// Include exact symbol source snippets within --max-tokens
-        #[arg(long)]
-        include_source: bool,
-        /// Token budget (~bytes/4) for inline source snippets when --include-source is set
-        #[arg(long, default_value_t = 4000)]
-        max_tokens: usize,
+        #[command(flatten)]
+        filter: FilterArgs,
+        #[command(flatten)]
+        source: SourceArgs,
         /// Emit strict machine-readable JSON output
         #[arg(long)]
         json: bool,
@@ -249,7 +251,7 @@ pub enum Commands {
     },
     /// Show concise setup guide, command reference, and tool selection matrix
     Help {
-        /// Optional topic: query, raw, blast, drift, init-ai, init
+        /// Optional topic: map, query, raw, trace, drift, status, init-ai, init
         topic: Option<String>,
         /// Emit strict machine-readable JSON output
         #[arg(long)]
@@ -258,9 +260,11 @@ pub enum Commands {
     /// Run stdio JSON-RPC 2.0 MCP server exposing semantic graph and drift tools
     Mcp,
     /// Internal helper: embed a JSON array of texts from stdin and print JSON float vectors
+    #[cfg(feature = "bench-tools")]
     #[command(hide = true)]
     EmbedBatch,
     /// Internal helper: audit exact llama.cpp token length percentiles across HEAD symbols
+    #[cfg(feature = "bench-tools")]
     #[command(hide = true)]
     TokenAudit {
         #[arg(long, default_value = "HEAD")]
@@ -340,18 +344,31 @@ pub enum ModelAction {
     },
 }
 
+fn open_repo_and_store(path: &Path) -> Result<(GitRepo, Store)> {
+    let repo = GitRepo::open(path)?;
+    let db_path = repo.ensure_lattice_dir()?;
+    let store = Store::open(&db_path)?;
+    Ok((repo, store))
+}
+
+fn emit<T: Serialize>(json: bool, value: &T, human: impl FnOnce(&T)) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(value)?);
+    } else {
+        human(value);
+    }
+    Ok(())
+}
+
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
-    if let Some(ref dev) = cli.device {
-        unsafe {
-            std::env::set_var("LATTICE_DEVICE", dev);
-        }
-    }
-    if cli.verbose {
-        unsafe {
-            std::env::set_var("LATTICE_VERBOSE", "1");
-        }
-    }
+    let embed_cfg = EmbedConfig {
+        device: cli.device.or_else(|| std::env::var("LATTICE_DEVICE").ok()),
+        verbose: cli.verbose
+            || std::env::var("LATTICE_VERBOSE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+    };
 
     match cli.command {
         Commands::Init {
@@ -360,116 +377,88 @@ pub fn run() -> Result<()> {
             json,
         } => {
             let repo = GitRepo::open(&cli.repo)?;
-            let embedder = default_embedder()?;
+            let embedder = default_embedder_with_config(&embed_cfg)?;
             let report = run_init(&repo, embedder.as_ref(), &rev, no_hooks, cli.verbose)?;
-            if json {
-                println!("{}", serde_json::to_string(&report)?);
-            } else {
-                print_init_human(&report);
-            }
+            emit(json, &report, print_init_human)?;
         }
         Commands::InitAi { tools, force, json } => {
             let root = GitRepo::open(&cli.repo)
                 .map(|r| r.root_dir().to_path_buf())
                 .unwrap_or_else(|_| cli.repo.clone());
             let report = run_init_ai(&root, &tools, force)?;
-            if json {
-                println!("{}", serde_json::to_string(&report)?);
-            } else {
-                print_init_ai_human(&report);
-            }
+            emit(json, &report, print_init_ai_human)?;
         }
         Commands::Status {
-            rev,
-            worktree,
-            no_worktree,
+            snap,
             no_ping,
             json,
         } => {
             let repo = GitRepo::open(&cli.repo)?;
-            let embedder = default_embedder()?;
+            let embedder = default_embedder_with_config(&embed_cfg)?;
             let opts = StatusOptions {
-                rev,
-                worktree,
-                no_worktree,
+                rev: snap.rev,
+                worktree: snap.worktree,
+                no_worktree: snap.no_worktree,
                 no_ping,
             };
             let report = run_status(&repo, embedder.as_ref(), &opts)?;
-            if json {
-                println!("{}", serde_json::to_string(&report)?);
-            } else {
-                print_status_human(&report);
-            }
+            emit(json, &report, print_status_human)?;
         }
         Commands::Map {
-            rev,
-            worktree,
-            no_worktree,
+            snap,
             top,
-            path,
-            kind,
+            filter,
+            all_langs,
+            include_tests,
             json,
         } => {
-            let repo = GitRepo::open(&cli.repo)?;
-            let db_path = repo.ensure_lattice_dir()?;
-            let mut store = Store::open(&db_path)?;
+            let (repo, mut store) = open_repo_and_store(&cli.repo)?;
             let opts = MapOptions {
-                rev,
-                worktree,
-                no_worktree,
+                rev: snap.rev,
+                worktree: snap.worktree,
+                no_worktree: snap.no_worktree,
                 top,
-                path,
-                kind,
+                path: filter.path,
+                kind: filter.kind,
+                all_langs,
+                include_tests,
             };
             let report = run_map(&repo, &mut store, &opts)?;
-            if json {
-                println!("{}", serde_json::to_string(&report)?);
-            } else {
-                print_map_human(&report);
-            }
+            emit(json, &report, print_map_human)?;
         }
         Commands::Drift {
             rev_range,
             worktree,
             no_worktree,
+            filter,
+            top,
+            no_tests,
             json,
         } => {
-            let repo = GitRepo::open(&cli.repo)?;
-            let db_path = repo.ensure_lattice_dir()?;
-            let mut store = Store::open(&db_path)?;
-            let embedder = default_embedder()?;
-            let report = run_drift_with_options(
-                &repo,
-                &mut store,
-                embedder.as_ref(),
-                rev_range.as_deref(),
+            let (repo, mut store) = open_repo_and_store(&cli.repo)?;
+            let embedder = default_embedder_with_config(&embed_cfg)?;
+            let opts = DriftOptions {
+                rev_range,
                 worktree,
                 no_worktree,
-            )?;
-            if json {
-                println!("{}", serde_json::to_string(&report)?);
-            } else {
-                print_drift_human(&report);
-            }
+                path: filter.path,
+                kind: filter.kind,
+                top,
+                no_tests,
+            };
+            let report = run_drift_with_filters(&repo, &mut store, embedder.as_ref(), &opts)?;
+            emit(json, &report, print_drift_human)?;
         }
-        Commands::Index {
-            rev,
-            worktree,
-            no_worktree,
-            quiet,
-            json,
-        } => {
-            let repo = GitRepo::open(&cli.repo)?;
-            let db_path = repo.ensure_lattice_dir()?;
-            let mut store = Store::open(&db_path)?;
-            let embedder = default_embedder()?;
+        Commands::Index { snap, quiet, json } => {
+            let (repo, mut store) = open_repo_and_store(&cli.repo)?;
+            let embedder = default_embedder_with_config(&embed_cfg)?;
             let report = run_index_with_options(
                 &repo,
                 &mut store,
                 embedder.as_ref(),
-                rev.as_deref(),
-                worktree,
-                no_worktree,
+                snap.rev.as_deref(),
+                snap.worktree,
+                snap.no_worktree,
                 cli.verbose,
             )?;
             if json {
@@ -481,29 +470,27 @@ pub fn run() -> Result<()> {
         Commands::Query {
             concept,
             raw,
-            rev,
-            worktree,
-            no_worktree,
+            snap,
             top_k,
             full_index,
             no_tests,
             include_tests,
-            path,
-            kind,
-            include_source,
-            max_tokens,
+            filter,
+            source,
+            show_imports,
             json,
         } => {
-            let repo = GitRepo::open(&cli.repo)?;
             if raw {
+                let repo = GitRepo::open(&cli.repo)?;
                 let db_path = repo.root_dir().join(".lattice").join("index.db");
                 let res = run_raw_query_with_options(
                     &repo,
                     &db_path,
                     &concept,
-                    rev.as_deref(),
-                    worktree,
-                    no_worktree,
+                    snap.rev.as_deref(),
+                    snap.worktree,
+                    snap.no_worktree,
+                    None,
                 )?;
                 if json {
                     println!("{}", serde_json::to_string(&rows_as_json_objects(&res))?);
@@ -511,89 +498,73 @@ pub fn run() -> Result<()> {
                     print_raw_query_table(&res);
                 }
             } else {
-                let db_path = repo.ensure_lattice_dir()?;
-                let mut store = Store::open(&db_path)?;
-                let embedder = default_embedder()?;
-                let explicit_rev = rev.is_some();
+                let (repo, mut store) = open_repo_and_store(&cli.repo)?;
+                let embedder = default_embedder_with_config(&embed_cfg)?;
+                let explicit_rev = snap.rev.is_some();
                 let opts = QueryOptions {
-                    rev: rev.unwrap_or_else(|| "HEAD".to_string()),
+                    rev: snap.rev.unwrap_or_else(|| "HEAD".to_string()),
                     explicit_rev,
-                    worktree,
-                    no_worktree,
+                    worktree: snap.worktree,
+                    no_worktree: snap.no_worktree,
                     top_k,
                     full_index,
                     no_tests,
                     include_tests,
-                    path,
-                    kind,
-                    include_source,
-                    max_tokens,
+                    path: filter.path,
+                    kind: filter.kind,
+                    include_source: source.include_source,
+                    max_tokens: source.max_tokens,
+                    max_source_lines: source.max_source_lines,
                     verbose: cli.verbose,
                 };
                 let report = run_query(&repo, &mut store, embedder.as_ref(), &concept, &opts)?;
-                if json {
-                    println!("{}", serde_json::to_string(&report)?);
-                } else {
-                    print_query_human(&report);
-                }
+                emit(json, &report, |r| print_query_human(r, show_imports))?;
             }
         }
         Commands::Trace {
             symbol,
             to_symbol,
-            rev,
-            worktree,
-            no_worktree,
+            snap,
             hops,
             max_hops,
             min_confidence,
-            path,
-            kind,
-            include_source,
-            max_tokens,
+            filter,
+            source,
             json,
         } => {
-            let repo = GitRepo::open(&cli.repo)?;
-            let db_path = repo.ensure_lattice_dir()?;
-            let mut store = Store::open(&db_path)?;
+            let (repo, mut store) = open_repo_and_store(&cli.repo)?;
             if let Some(dest) = to_symbol {
                 let opts = TracePathOptions {
-                    rev,
-                    worktree,
-                    no_worktree,
+                    rev: snap.rev,
+                    worktree: snap.worktree,
+                    no_worktree: snap.no_worktree,
                     max_hops,
                     min_confidence,
-                    path,
-                    kind,
-                    include_source,
-                    max_tokens,
+                    path: filter.path,
+                    kind: filter.kind,
+                    include_source: source.include_source,
+                    max_tokens: source.max_tokens,
+                    max_source_lines: source.max_source_lines,
                 };
                 let report = run_trace_path(&repo, &mut store, &symbol, &dest, &opts)?;
-                if json {
-                    println!("{}", serde_json::to_string(&report)?);
-                } else {
-                    print_trace_path_human(&report);
-                }
+                emit(json, &report, print_trace_path_human)?;
             } else {
-                let explicit_rev = rev.is_some();
+                let explicit_rev = snap.rev.is_some();
                 let opts = BlastOptions {
-                    rev: rev.unwrap_or_else(|| "HEAD".to_string()),
+                    rev: snap.rev.unwrap_or_else(|| "HEAD".to_string()),
                     explicit_rev,
-                    worktree,
-                    no_worktree,
+                    worktree: snap.worktree,
+                    no_worktree: snap.no_worktree,
                     hops,
                     min_confidence,
-                    path,
-                    kind,
-                    include_source,
-                    max_tokens,
+                    path: filter.path,
+                    kind: filter.kind,
+                    include_source: source.include_source,
+                    max_tokens: source.max_tokens,
+                    max_source_lines: source.max_source_lines,
                 };
                 let report = run_trace_radial(&repo, &mut store, &symbol, &opts)?;
-                if json {
-                    println!("{}", serde_json::to_string(&report)?);
-                } else {
-                    print_blast_human(&report);
-                }
+                emit(json, &report, print_blast_human)?;
             }
         }
         Commands::Model { action } => match action {
@@ -615,18 +586,16 @@ pub fn run() -> Result<()> {
                     max_tokens,
                     parsed_pooling,
                 )?;
-                if json {
-                    println!("{}", serde_json::to_string(&entry)?);
-                } else {
+                emit(json, &entry, |e| {
                     println!(
                         "Installed and activated model '{}' (pooling: {}, dims: {}, max_tokens: {}, path: {})",
-                        entry.name,
-                        entry.pooling,
-                        entry.matryoshka_dims.unwrap_or(entry.dims),
-                        entry.max_tokens,
-                        entry.path
+                        e.name,
+                        e.pooling,
+                        e.matryoshka_dims.unwrap_or(e.dims),
+                        e.max_tokens,
+                        e.path
                     );
-                }
+                })?;
             }
             ModelAction::Import {
                 local_path,
@@ -650,26 +619,20 @@ pub fn run() -> Result<()> {
                     symlink,
                 };
                 let entry = import_model(&local_path, &opts)?;
-                if json {
-                    println!("{}", serde_json::to_string(&entry)?);
-                } else {
+                emit(json, &entry, |e| {
                     println!(
                         "Imported and activated model '{}' (pooling: {}, dims: {}, max_tokens: {}, path: {})",
-                        entry.name,
-                        entry.pooling,
-                        entry.matryoshka_dims.unwrap_or(entry.dims),
-                        entry.max_tokens,
-                        entry.path
+                        e.name,
+                        e.pooling,
+                        e.matryoshka_dims.unwrap_or(e.dims),
+                        e.max_tokens,
+                        e.path
                     );
-                }
+                })?;
             }
             ModelAction::List { json } => {
                 let entries = list_models()?;
-                if json {
-                    println!("{}", serde_json::to_string(&entries)?);
-                } else {
-                    print_models_human(&entries);
-                }
+                emit(json, &entries, |e| print_models_human(e))?;
             }
             ModelAction::Use { name } => {
                 use_model(&name)?;
@@ -703,30 +666,32 @@ pub fn run() -> Result<()> {
             }
         }
         Commands::Help { topic, json } => {
-            let doc = build_help_document(topic.as_deref())?;
-            if json {
-                println!("{}", serde_json::to_string(&doc)?);
-            } else {
-                print_help_human(&doc);
-            }
+            let doc = lookup_help_document(topic.as_deref())?;
+            emit(json, &doc, print_help_human)?;
         }
         Commands::Mcp => {
             run_mcp_server(&cli.repo)?;
         }
+        #[cfg(feature = "bench-tools")]
         Commands::EmbedBatch => {
             use std::io::Read;
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
             let texts: Vec<String> = serde_json::from_str(&input)?;
-            let embedder = default_embedder()?;
+            let embedder = default_embedder_with_config(&embed_cfg)?;
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
             let vecs = embedder.embed_documents(&refs)?;
             println!("{}", serde_json::to_string(&vecs)?);
         }
+        #[cfg(feature = "bench-tools")]
         Commands::TokenAudit { rev } => {
             let model_dir = resolve_active_model_dir()?
                 .ok_or_else(|| anyhow!("no active GGUF model installed for token-audit"))?;
-            let lazy = LazyLlamaEmbedder::from_dir(&model_dir)?;
+            let lazy = LazyLlamaEmbedder::from_dir_with_config(
+                &model_dir,
+                embed_cfg.device.clone(),
+                embed_cfg.verbose,
+            )?;
             let embedder = lazy.get_or_load()?;
             let repo = GitRepo::open(&cli.repo)?;
             let blobs = repo.list_source_blobs(&rev)?;
@@ -734,7 +699,7 @@ pub fn run() -> Result<()> {
             let mut counts: Vec<usize> = Vec::new();
             for b in &blobs {
                 let bytes = repo.read_blob(&b.oid)?;
-                let parsed = parse_blob_thread_local_with_path(b.language, &b.path, &bytes)?;
+                let parsed = parse_blob(b.language, &b.path, &bytes)?;
                 for sym in &parsed.symbols {
                     counts.push(embedder.count_tokens(&sym.embed_text)?);
                 }
@@ -775,7 +740,7 @@ fn print_languages_human(mode: &str, langs: &[LanguageInfo]) {
         println!("No language extractors compiled in this build.");
         return;
     }
-    println!("{:<14} {}", "ID", "PATTERNS");
+    println!("{:<14} PATTERNS", "ID");
     for l in langs {
         println!("{:<14} {}", l.id, l.patterns.join(", "));
     }
@@ -799,8 +764,8 @@ fn print_models_human(entries: &[ModelListEntry]) {
         return;
     }
     println!(
-        "{:<2} {:<24} {:<8} {:<10} {:<10} {}",
-        "", "NAME", "POOLING", "DIMS", "MAX_TOK", "SOURCE"
+        "{:<2} {:<24} {:<8} {:<10} {:<10} SOURCE",
+        "", "NAME", "POOLING", "DIMS", "MAX_TOK"
     );
     for m in entries {
         let star = if m.active { "*" } else { "" };
@@ -905,8 +870,8 @@ fn print_drift_human(report: &DriftReport) {
         return;
     }
     println!(
-        "{:<8} {:<18} {:<10} {:<32} {:<10} {}",
-        "DRIFT", "STATUS", "KIND", "SYMBOL", "LINES", "LOCATION"
+        "{:<8} {:<18} {:<10} {:<32} {:<10} LOCATION",
+        "DRIFT", "STATUS", "KIND", "SYMBOL", "LINES"
     );
     for e in &report.entries {
         let loc = match (&e.old_path, &e.new_start_line) {
@@ -927,7 +892,7 @@ fn print_drift_human(report: &DriftReport) {
     }
 }
 
-fn print_query_human(report: &QueryReport) {
+fn print_query_human(report: &QueryReport, show_imports: bool) {
     println!(
         "Semantic Query \"{}\" @ {} (model: {}, mode: {}, files: {}, symbols: {}, parsed: {}, cached: {})",
         report.query,
@@ -944,8 +909,8 @@ fn print_query_human(report: &QueryReport) {
         return;
     }
     println!(
-        "{:<5} {:<8} {:<10} {:<32} {}",
-        "RANK", "SCORE", "KIND", "SYMBOL", "LOCATION"
+        "{:<5} {:<8} {:<10} {:<32} LOCATION",
+        "RANK", "SCORE", "KIND", "SYMBOL"
     );
     for hit in &report.results {
         let tag = if hit.is_test { " [test]" } else { "" };
@@ -953,18 +918,22 @@ fn print_query_human(report: &QueryReport) {
             "{:<5} {:<8.4} {:<10} {:<32} {}:{}-{}{}",
             hit.rank, hit.score, hit.kind, hit.symbol_name, hit.path, hit.start_line, hit.end_line, tag
         );
-        if !hit.imports.is_empty() {
+        if show_imports && !hit.imports.is_empty() {
             println!("      imports: {}", hit.imports.join(", "));
         }
         if !hit.neighbor_files.is_empty() {
             println!("      neighbors: {}", hit.neighbor_files.join(", "));
         }
         if let Some(ref src) = hit.source {
-            println!("      --- source ---");
-            for line in src.lines() {
-                println!("      {line}");
-            }
+            print_indented_source("source", src);
         }
+    }
+}
+
+fn print_indented_source(label: &str, src: &str) {
+    println!("      --- {label} ---");
+    for line in src.lines() {
+        println!("      {line}");
     }
 }
 
@@ -1110,16 +1079,10 @@ fn print_trace_path_human(report: &TracePathReport) {
             h.to_end_line
         );
         if let Some(ref src) = h.from_source {
-            println!("      --- from source ({}) ---", h.from_symbol);
-            for line in src.lines() {
-                println!("      {line}");
-            }
+            print_indented_source(&format!("from source ({})", h.from_symbol), src);
         }
         if let Some(ref src) = h.to_source {
-            println!("      --- to source ({}) ---", h.to_symbol);
-            for line in src.lines() {
-                println!("      {line}");
-            }
+            print_indented_source(&format!("to source ({})", h.to_symbol), src);
         }
     }
 }
@@ -1140,10 +1103,7 @@ fn print_blast_human(report: &BlastReport) {
                 t.kind, t.symbol_name, t.path, t.start_line, t.end_line, tag, t.signature
             );
             if let Some(ref src) = t.source {
-                println!("      --- source ---");
-                for line in src.lines() {
-                    println!("      {line}");
-                }
+                print_indented_source("source", src);
             }
         }
     }
@@ -1170,60 +1130,32 @@ fn print_blast_group(label: &str, hits: &[BlastEdgeHit]) {
             h.hop, h.confidence, h.edge_kind, h.kind, h.symbol_name, loc
         );
         if let Some(ref src) = h.source {
-            println!("      --- source ---");
-            for line in src.lines() {
-                println!("      {line}");
-            }
+            print_indented_source("source", src);
         }
     }
 }
 
 const QUERY_AFTER_LONG_HELP: &str = r#"SQLite Schema for `lat query --raw` (read-only SQLITE_OPEN_READ_ONLY + PRAGMA query_only = ON):
-  TEMP.rev_files   (path TEXT, blob_oid BLOB, language TEXT)
-                   Auto-populated from Git `--rev` (default: HEAD) before executing SQL.
-  parsed_blobs     (blob_oid BLOB PRIMARY KEY, language TEXT, had_errors INTEGER)
-  blob_symbols     (blob_oid BLOB, symbol_name TEXT, kind TEXT, start_line INTEGER,
-                    end_line INTEGER, raw_hash BLOB, norm_hash BLOB, is_test INTEGER)
-  blob_edges       (blob_oid BLOB, src_symbol TEXT, src_start_line INTEGER,
-                    dst_symbol TEXT, edge_kind TEXT, confidence REAL)
-                   edge_kind: 'calls' | 'implements' | 'tested_by' | 'configures'
-  file_imports     (blob_oid BLOB, import_target TEXT)
-  symbol_vectors   (norm_hash BLOB, model_id TEXT, dims INTEGER, scale REAL, vector_blob BLOB)
-  query_vectors    (query_hash BLOB, model_id TEXT, dims INTEGER, scale REAL, vector_blob BLOB)
+  TEMP.rev_files     (path TEXT, blob_oid BLOB, language TEXT)
+  TEMP.v_symbols     Worktree-aware view: (path, language, blob_oid, symbol_name, kind,
+                     start_line, end_line, lines, raw_hash, norm_hash, is_test)
+  TEMP.v_edges       Worktree-aware view: (path, language, blob_oid, src_symbol,
+                     src_start_line, dst_symbol, edge_kind, confidence)
+  TEMP.v_imports     Worktree-aware view: (path, language, blob_oid, import_target)
+  TEMP.v_parsed_blobs Worktree-aware view: (path, language, blob_oid, had_errors)
+  parsed_blobs       (blob_oid BLOB PRIMARY KEY, language TEXT, had_errors INTEGER)
+  blob_symbols       (blob_oid BLOB, symbol_name TEXT, kind TEXT, start_line INTEGER,
+                      end_line INTEGER, raw_hash BLOB, norm_hash BLOB, is_test INTEGER)
+  blob_edges         (blob_oid BLOB, src_symbol TEXT, src_start_line INTEGER,
+                      dst_symbol TEXT, edge_kind TEXT, confidence REAL)
+  file_imports       (blob_oid BLOB, import_target TEXT)
+  symbol_vectors     (norm_hash BLOB, model_id TEXT, dims INTEGER, scale REAL, vector_blob BLOB)
+  query_vectors      (query_hash BLOB, model_id TEXT, dims INTEGER, scale REAL, vector_blob BLOB)
 
 Examples (`--raw`):
-  1. Untested large production functions in HEAD:
-     lat query --raw "SELECT rf.path, bs.symbol_name, bs.start_line, bs.end_line,
-       (bs.end_line - bs.start_line + 1) AS lines
-       FROM rev_files rf
-       JOIN blob_symbols bs ON bs.blob_oid = rf.blob_oid
-       WHERE bs.is_test = 0 AND lines >= 50
-         AND NOT EXISTS (
-           SELECT 1 FROM rev_files rf2
-           JOIN blob_edges be ON be.blob_oid = rf2.blob_oid
-           JOIN blob_symbols ts ON ts.blob_oid = be.blob_oid
-             AND ts.symbol_name = be.src_symbol AND ts.start_line = be.src_start_line
-           WHERE ts.is_test = 1 AND be.edge_kind = 'calls' AND be.dst_symbol = bs.symbol_name
-         )
-       ORDER BY lines DESC LIMIT 15"
-
-  2. Top-called internal symbols in HEAD:
-     lat query --raw "SELECT be.dst_symbol, COUNT(*) AS call_count
-       FROM rev_files rf
-       JOIN blob_edges be ON be.blob_oid = rf.blob_oid
-       WHERE be.edge_kind = 'calls'
-         AND EXISTS (
-           SELECT 1 FROM rev_files rf2
-           JOIN blob_symbols bs ON bs.blob_oid = rf2.blob_oid
-           WHERE bs.symbol_name = be.dst_symbol
-         )
-       GROUP BY be.dst_symbol ORDER BY call_count DESC LIMIT 10" --json
-
-  3. Files with Tree-sitter parse errors:
-     lat query --raw "SELECT rf.path, rf.language
-       FROM rev_files rf
-       JOIN parsed_blobs pb ON pb.blob_oid = rf.blob_oid
-       WHERE pb.had_errors != 0""#;
+  lat query --raw "SELECT path, symbol_name, lines FROM v_symbols WHERE is_test = 0 ORDER BY lines DESC LIMIT 15"
+  lat query --raw "SELECT dst_symbol, COUNT(*) AS refs FROM v_edges WHERE edge_kind='calls' GROUP BY dst_symbol ORDER BY refs DESC LIMIT 10" --json
+  lat query --raw "SELECT path, language FROM v_parsed_blobs WHERE had_errors != 0""#;
 
 #[derive(Debug, Clone, Serialize)]
 struct HelpSection {
@@ -1231,11 +1163,11 @@ struct HelpSection {
     items: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 struct ToolMatrixRow {
-    task: String,
-    tool: String,
-    notes: String,
+    task: &'static str,
+    tool: &'static str,
+    notes: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1245,248 +1177,196 @@ struct HelpDocument {
     summary: String,
     sections: Vec<HelpSection>,
     tool_matrix: Vec<ToolMatrixRow>,
-    available_topics: Vec<String>,
+    available_topics: &'static [&'static str],
 }
 
-fn available_help_topics() -> Vec<String> {
-    ["map", "query", "raw", "trace", "drift", "status", "init-ai", "init"]
-        .into_iter()
-        .map(str::to_string)
-        .collect()
+const HELP_TOPIC_NAMES: &[&str] = &[
+    "map", "query", "raw", "trace", "drift", "status", "init-ai", "init",
+];
+
+const OVERVIEW_TOOL_MATRIX: &[ToolMatrixRow] = &[
+    ToolMatrixRow {
+        task: "Repo onboarding / hubs / entrypoints",
+        tool: "lat map",
+        notes: "Languages, top modules, hub symbols, untested large functions",
+    },
+    ToolMatrixRow {
+        task: "Concept discovery / bug localization",
+        tool: "lat query \"<c>\" --include-source",
+        notes: "Filter with --path/--kind; avoids follow-up read_file calls",
+    },
+    ToolMatrixRow {
+        task: "Callers, callees, impls, tests",
+        tool: "lat trace <sym> [--include-source]",
+        notes: "Sub-5 ms radial blast; pair with 1 rg/grep for literal recall",
+    },
+    ToolMatrixRow {
+        task: "Call chain from X to Y",
+        tool: "lat trace <from> <to>",
+        notes: "Shortest directed BFS across calls/implements/configures/imports",
+    },
+    ToolMatrixRow {
+        task: "Structural metrics & untested code",
+        tool: "lat query --raw \"<sql>\"",
+        notes: "Read-only SQL over worktree-aware v_symbols/v_edges/v_imports",
+    },
+    ToolMatrixRow {
+        task: "Commit or uncommitted drift audit",
+        tool: "lat drift [revA..revB]",
+        notes: "Auto-diffs HEAD..WORKTREE when uncommitted changes exist",
+    },
+];
+
+struct TopicSpec {
+    aliases: &'static [&'static str],
+    cmd: &'static str,
+    title: &'static str,
+    items: &'static [&'static str],
 }
 
-fn build_help_document(topic: Option<&str>) -> Result<HelpDocument> {
-    let available_topics = available_help_topics();
+const TOPIC_SPECS: &[TopicSpec] = &[
+    TopicSpec {
+        aliases: &["map"],
+        cmd: "map",
+        title: "lat map — Repository Architectural Overview",
+        items: &[
+            "lat map [--rev <REV>] [--worktree | --no-worktree] [--top 15] [--path <prefix>] [--kind <kind>] [--all-langs] [--include-tests] [--json]",
+        ],
+    },
+    TopicSpec {
+        aliases: &["query"],
+        cmd: "query",
+        title: "lat query — Semantic Symbol Search & Inline Source",
+        items: &[
+            "lat query \"<concept>\" [--top 10] [--path src/] [--kind function,method] [--include-source] [--max-tokens 4000] [--max-source-lines 60] [--no-tests] [--json]",
+            "Use ONE well-phrased query with --include-source; use `lat trace <symbol>` for callers.",
+        ],
+    },
+    TopicSpec {
+        aliases: &["raw", "sql"],
+        cmd: "query",
+        title: "lat query --raw — Read-Only SQLite AST & Edge Analytics",
+        items: &[
+            "Worktree-aware views: v_symbols, v_edges, v_imports, v_parsed_blobs; base tables: parsed_blobs, blob_symbols, blob_edges, file_imports",
+            "lat query --raw \"SELECT path, symbol_name, lines FROM v_symbols WHERE is_test = 0 ORDER BY lines DESC LIMIT 10\"",
+            "lat query --raw \"SELECT dst_symbol, COUNT(*) AS refs FROM v_edges WHERE edge_kind='calls' GROUP BY dst_symbol ORDER BY refs DESC LIMIT 15\" --json",
+        ],
+    },
+    TopicSpec {
+        aliases: &["trace", "blast"],
+        cmd: "trace",
+        title: "lat trace — Unified Radial Blast Radius & Shortest Directed Path",
+        items: &[
+            "lat trace <symbol> [--hops 2] [--path <prefix>] [--kind <kind>] [--include-source] [--max-tokens 4000] [--json]",
+            "lat trace <from_symbol> <to_symbol> [--max-hops 6] [--min-confidence 0.7] [--include-source] [--json]",
+        ],
+    },
+    TopicSpec {
+        aliases: &["drift"],
+        cmd: "drift",
+        title: "lat drift — AST Semantic Drift (Committed & Uncommitted Worktree)",
+        items: &[
+            "lat drift [revA..revB] [--worktree | --no-worktree] [--path <prefix>] [--kind <kind>] [--top <N>] [--no-tests] [--json]",
+        ],
+    },
+    TopicSpec {
+        aliases: &["status"],
+        cmd: "status",
+        title: "lat status — Git Health, Embedding Coverage & Live Model Ping",
+        items: &["lat status [--rev <REV>] [--worktree | --no-worktree] [--no-ping] [--json]"],
+    },
+    TopicSpec {
+        aliases: &["init-ai", "init_ai", "ai"],
+        cmd: "init-ai",
+        title: "lat init-ai — Configure AI Coding Agents, Skills & MCP",
+        items: &[
+            "lat init-ai [--tools all|copilot,claude,cursor,codex,gemini,agents] [--force] [--json]",
+        ],
+    },
+    TopicSpec {
+        aliases: &["init"],
+        cmd: "init",
+        title: "lat init — Repository Sidecar & Hook Onboarding",
+        items: &["lat init [--rev HEAD] [--no-hooks] [--json]"],
+    },
+];
+
+fn clap_subcommand_about(name: &str) -> String {
+    Cli::command()
+        .find_subcommand(name)
+        .and_then(|s| s.get_about().map(|a| a.to_string()))
+        .unwrap_or_default()
+}
+
+fn lookup_help_document(topic: Option<&str>) -> Result<HelpDocument> {
     let normalized = topic
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
-
-    match normalized.as_deref() {
-        None => Ok(HelpDocument {
+    let Some(t) = normalized else {
+        let cmd_items: Vec<String> = ["init", "init-ai", "status", "map", "drift", "query", "trace", "languages", "mcp"]
+            .iter()
+            .map(|c| format!("lat {c:<12} {}", clap_subcommand_about(c)))
+            .chain(std::iter::once("lat query --raw \"<sql>\"  Read-only SQL over v_symbols/v_edges/v_imports".to_string()))
+            .collect();
+        return Ok(HelpDocument {
             topic: "overview".to_string(),
             title: "Lattice (lat) — Semantic Git Sidecar & AST Graph".to_string(),
-            summary: "Onboard repositories, inspect architectural hubs (`lat map`), query intent (`lat query`), trace callers/paths (`lat trace`), audit drift (`lat drift`), and run read-only SQL (`lat query --raw`) over HEAD + uncommitted worktree edits.".to_string(),
+            summary: Cli::command()
+                .get_about()
+                .map(|a| a.to_string())
+                .unwrap_or_default(),
             sections: vec![
                 HelpSection {
-                    heading: "1. Setup & Health".to_string(),
-                    items: vec![
-                        "lat model install bge-small       Install fast local Q8_0 GGUF neural embedder (recommended)".to_string(),
-                        "lat init                          Create .lattice/, exclude in Git, warm HEAD index, install hooks".to_string(),
-                        "lat init-ai                       Configure Copilot (.github/.vscode), Claude, Cursor, Codex & Gemini".to_string(),
-                        "lat status                        Show Git health, embedding coverage %, active model, and live ping".to_string(),
-                    ],
+                    heading: "1. Setup & Commands".to_string(),
+                    items: cmd_items,
                 },
                 HelpSection {
-                    heading: "2. Daily Commands".to_string(),
+                    heading: "3. Topic Drill-Downs".to_string(),
                     items: vec![
-                        "lat map [--top 15] [--path p] [--kind k]           Architectural overview (<15 ms)".to_string(),
-                        "lat query \"<concept>\" [--include-source] [--path p] Semantic search + optional inline code".to_string(),
-                        "lat query --raw \"<sql>\" [--worktree] [--json]      Read-only SQLite query joined with TEMP.rev_files".to_string(),
-                        "lat trace <symbol> [--include-source] [--hops 2]   1-to-3 hop radial callers, callees, impls, tests".to_string(),
-                        "lat trace <from> <to> [--max-hops 6]               Shortest directed execution/dependency path BFS".to_string(),
-                        "lat drift [revA..revB] [--worktree] [--json]       AST behavioral drift (defaults to HEAD..WORKTREE if dirty)".to_string(),
-                        "lat languages [--json] | lat mcp | lat --version   Language list, stdio MCP server, version".to_string(),
-                    ],
-                },
-                HelpSection {
-                    heading: "4. Topic Drill-Downs".to_string(),
-                    items: vec![
-                        "Run `lat help <topic>` for examples: map | query | raw | trace | drift | status | init-ai | init".to_string(),
+                        format!("Run `lat help <topic>` for examples: {}", HELP_TOPIC_NAMES.join(" | ")),
                         "Run `lat query --help` for the full SQLite table & column reference.".to_string(),
                     ],
                 },
             ],
-            tool_matrix: vec![
-                ToolMatrixRow {
-                    task: "Repo onboarding / hubs / entrypoints".to_string(),
-                    tool: "lat map".to_string(),
-                    notes: "Languages, top modules, hub symbols, untested large functions".to_string(),
-                },
-                ToolMatrixRow {
-                    task: "Concept discovery / bug localization".to_string(),
-                    tool: "lat query \"<c>\" --include-source".to_string(),
-                    notes: "Filter with --path/--kind; avoids follow-up read_file calls".to_string(),
-                },
-                ToolMatrixRow {
-                    task: "Callers, callees, impls, tests".to_string(),
-                    tool: "lat trace <sym> [--include-source]".to_string(),
-                    notes: "Sub-5 ms radial blast; pair with 1 rg/grep for literal recall".to_string(),
-                },
-                ToolMatrixRow {
-                    task: "Call chain from X to Y".to_string(),
-                    tool: "lat trace <from> <to>".to_string(),
-                    notes: "Shortest directed BFS across calls/implements/configures/imports".to_string(),
-                },
-                ToolMatrixRow {
-                    task: "Structural metrics & untested code".to_string(),
-                    tool: "lat query --raw \"<sql>\"".to_string(),
-                    notes: "Read-only SQL joining TEMP.rev_files with blob_symbols/blob_edges".to_string(),
-                },
-                ToolMatrixRow {
-                    task: "Commit or uncommitted drift audit".to_string(),
-                    tool: "lat drift [revA..revB]".to_string(),
-                    notes: "Auto-diffs HEAD..WORKTREE when uncommitted changes exist".to_string(),
-                },
-            ],
-            available_topics,
-        }),
-        Some("map") => Ok(HelpDocument {
-            topic: "map".to_string(),
-            title: "lat map — Repository Architectural Overview".to_string(),
-            summary: "Inspect language distribution, top directories/modules, top hub symbols by incoming calls+implements, entrypoints, and largest untested production functions in < 15 ms.".to_string(),
-            sections: vec![HelpSection {
-                heading: "Usage & Flags".to_string(),
-                items: vec![
-                    "lat map [--rev <REV>] [--worktree | --no-worktree] [--top 15] [--path <prefix>] [--kind <kind>] [--json]".to_string(),
-                    "Note: includes uncommitted worktree edits automatically when --rev is omitted.".to_string(),
-                ],
-            }],
-            tool_matrix: Vec::new(),
-            available_topics,
-        }),
-        Some("query") => Ok(HelpDocument {
-            topic: "query".to_string(),
-            title: "lat query — Semantic Symbol Search & Inline Source".to_string(),
-            summary: "Find symbols by intent/behavior, scoped optionally with --path and --kind, and embed exact source bodies via --include-source within --max-tokens.".to_string(),
-            sections: vec![
-                HelpSection {
-                    heading: "Usage & Flags".to_string(),
-                    items: vec![
-                        "lat query \"<concept>\" [--top-k 10] [--path src/] [--kind function,method] [--include-source] [--max-tokens 4000] [--no-tests] [--json]".to_string(),
-                        "--include-source Slices exact symbol bodies from active TreeSnapshot (includes --worktree edits)".to_string(),
-                        "--worktree / --no-worktree Override automatic dirty-worktree overlay".to_string(),
-                    ],
-                },
-                HelpSection {
-                    heading: "Agent Best Practices".to_string(),
-                    items: vec![
-                        "Use ONE well-phrased query with --include-source to avoid extra read_file turns.".to_string(),
-                        "Do NOT repeat `lat query` to list callers of a known symbol; use `lat trace <symbol>` + `rg`.".to_string(),
-                    ],
-                },
-            ],
-            tool_matrix: Vec::new(),
-            available_topics,
-        }),
-        Some("raw") | Some("sql") => Ok(HelpDocument {
-            topic: "raw".to_string(),
-            title: "lat query --raw — Read-Only SQLite AST & Edge Analytics".to_string(),
-            summary: "Execute read-only SELECT/WITH/EXPLAIN SQL directly against .lattice/index.db with an auto-populated TEMP.rev_files(path, blob_oid, language) table.".to_string(),
-            sections: vec![
-                HelpSection {
-                    heading: "Core Tables (see `lat query --help` for full DDL)".to_string(),
-                    items: vec![
-                        "rev_files (TEMP): path TEXT, blob_oid BLOB, language TEXT  (from --rev / --worktree)".to_string(),
-                        "blob_symbols:     blob_oid BLOB, symbol_name TEXT, kind TEXT, start_line INT, end_line INT, raw_hash BLOB, norm_hash BLOB, is_test INT".to_string(),
-                        "blob_edges:       blob_oid BLOB, src_symbol TEXT, src_start_line INT, dst_symbol TEXT, edge_kind TEXT, confidence REAL".to_string(),
-                        "file_imports:     blob_oid BLOB, import_target TEXT".to_string(),
-                        "parsed_blobs:     blob_oid BLOB, language TEXT, had_errors INT".to_string(),
-                    ],
-                },
-                HelpSection {
-                    heading: "Examples".to_string(),
-                    items: vec![
-                        "lat query --raw \"SELECT rf.path, bs.symbol_name, (bs.end_line - bs.start_line + 1) AS lines FROM rev_files rf JOIN blob_symbols bs USING(blob_oid) WHERE bs.is_test = 0 ORDER BY lines DESC LIMIT 10\"".to_string(),
-                        "lat query --raw \"SELECT be.dst_symbol, COUNT(*) AS refs FROM rev_files rf JOIN blob_edges be USING(blob_oid) WHERE be.edge_kind='calls' GROUP BY be.dst_symbol ORDER BY refs DESC LIMIT 15\" --json".to_string(),
-                    ],
-                },
-            ],
-            tool_matrix: Vec::new(),
-            available_topics,
-        }),
-        Some("trace") | Some("blast") => Ok(HelpDocument {
-            topic: "trace".to_string(),
-            title: "lat trace — Unified Radial Blast Radius & Shortest Directed Path".to_string(),
-            summary: "Single-symbol mode traces 1–3 hop callers/callees/impls/tests/configs (`lat trace <symbol>`). Two-symbol mode finds the shortest directed call/impl/import path (`lat trace <from> <to>`).".to_string(),
-            sections: vec![
-                HelpSection {
-                    heading: "Usage & Flags".to_string(),
-                    items: vec![
-                        "lat trace <symbol> [--hops 2] [--path <prefix>] [--kind <kind>] [--include-source] [--max-tokens 4000] [--json]".to_string(),
-                        "lat trace <from_symbol> <to_symbol> [--max-hops 6] [--min-confidence 0.7] [--include-source] [--json]".to_string(),
-                        "Legacy alias: `lat blast <symbol>` forwards cleanly to `lat trace <symbol>`.".to_string(),
-                    ],
-                },
-            ],
-            tool_matrix: Vec::new(),
-            available_topics,
-        }),
-        Some("drift") => Ok(HelpDocument {
-            topic: "drift".to_string(),
-            title: "lat drift — AST Semantic Drift (Committed & Uncommitted Worktree)".to_string(),
-            summary: "Compare two Git trees (<revA>..<revB>) or `HEAD..WORKTREE` (default when dirty) to rank behavioral logic changes above formatting and version-bump churn.".to_string(),
-            sections: vec![
-                HelpSection {
-                    heading: "Usage & Output".to_string(),
-                    items: vec![
-                        "lat drift [revA..revB] [--worktree | --no-worktree] [--json]".to_string(),
-                        "When <rev_range> is omitted: diffs HEAD..WORKTREE if uncommitted changes exist, else HEAD~1..HEAD.".to_string(),
-                    ],
-                },
-            ],
-            tool_matrix: Vec::new(),
-            available_topics,
-        }),
-        Some("status") => Ok(HelpDocument {
-            topic: "status".to_string(),
-            title: "lat status — Git Health, Embedding Coverage & Live Model Ping".to_string(),
-            summary: "Inspect Git branch/dirty count/exclude/hooks, per-language symbol & edge counts, embedding coverage %, and run a live 1-phrase model ping.".to_string(),
-            sections: vec![HelpSection {
-                heading: "Usage & Flags".to_string(),
-                items: vec![
-                    "lat status [--rev <REV>] [--worktree | --no-worktree] [--no-ping] [--json]".to_string(),
-                ],
-            }],
-            tool_matrix: Vec::new(),
-            available_topics,
-        }),
-        Some("init-ai") | Some("init_ai") | Some("ai") => Ok(HelpDocument {
-            topic: "init-ai".to_string(),
-            title: "lat init-ai — Configure AI Coding Agents, Skills & MCP".to_string(),
-            summary: "Install standardized `SKILL.md` skills, merge MCP configs (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`), and append idempotent routing pointers across Copilot, Claude, Cursor, Codex, and Gemini.".to_string(),
-            sections: vec![
-                HelpSection {
-                    heading: "Usage & Generated Files".to_string(),
-                    items: vec![
-                        "lat init-ai [--tools all|copilot,claude,cursor,codex,gemini,agents] [--force] [--json]".to_string(),
-                        "Skills:  .agents/skills/lattice/, .claude/skills/lattice/, .cursor/skills/lattice/, .github/skills/lattice/".to_string(),
-                        "MCP:     .mcp.json (type=local), .cursor/mcp.json, .vscode/mcp.json (servers.lattice type=stdio)".to_string(),
-                        "Rules:   AGENTS.md, CLAUDE.md, .github/copilot-instructions.md (<!-- lattice-routing-rules -->)".to_string(),
-                    ],
-                },
-            ],
-            tool_matrix: Vec::new(),
-            available_topics,
-        }),
-        Some("init") => Ok(HelpDocument {
-            topic: "init".to_string(),
-            title: "lat init — Repository Sidecar & Hook Onboarding".to_string(),
-            summary: "Create .lattice/index.db, exclude it in <common_git_dir>/info/exclude, report active embedder, eagerly warm HEAD symbols/edges, and install non-blocking Git hooks.".to_string(),
-            sections: vec![
-                HelpSection {
-                    heading: "Usage & Behavior".to_string(),
-                    items: vec![
-                        "lat init [--rev HEAD] [--no-hooks] [--json]".to_string(),
-                        "Installs idempotent # lattice-auto-index post-commit and post-checkout hooks running `nice -n 15 lat index --quiet >/dev/null 2>&1 &`.".to_string(),
-                    ],
-                },
-            ],
-            tool_matrix: Vec::new(),
-            available_topics,
-        }),
-        Some(other) => Err(anyhow!(
-            "unknown help topic '{other}'. Available topics: {}",
-            available_topics.join(", ")
-        )),
+            tool_matrix: OVERVIEW_TOOL_MATRIX.to_vec(),
+            available_topics: HELP_TOPIC_NAMES,
+        });
+    };
+
+    for spec in TOPIC_SPECS {
+        if spec.aliases.contains(&t.as_str()) {
+            let summary = if t == "raw" || t == "sql" {
+                "Execute read-only SELECT/WITH/EXPLAIN SQL against .lattice/index.db with worktree-aware TEMP views.".to_string()
+            } else {
+                clap_subcommand_about(spec.cmd)
+            };
+            return Ok(HelpDocument {
+                topic: spec.aliases[0].to_string(),
+                title: spec.title.to_string(),
+                summary,
+                sections: vec![HelpSection {
+                    heading: "Usage & Examples".to_string(),
+                    items: spec.items.iter().map(|s| (*s).to_string()).collect(),
+                }],
+                tool_matrix: Vec::new(),
+                available_topics: HELP_TOPIC_NAMES,
+            });
+        }
     }
+    Err(anyhow!(
+        "unknown help topic '{t}'. Available topics: {}",
+        HELP_TOPIC_NAMES.join(", ")
+    ))
 }
 
 fn print_help_human(doc: &HelpDocument) {
     println!("{}", doc.title);
-    println!("{}", doc.summary);
+    if !doc.summary.is_empty() {
+        println!("{}", doc.summary);
+    }
     let mut matrix_printed = false;
     for sec in &doc.sections {
-        if !matrix_printed && !doc.tool_matrix.is_empty() && sec.heading.starts_with("4.") {
+        if !matrix_printed && !doc.tool_matrix.is_empty() && sec.heading.starts_with("3.") {
             print_tool_matrix(&doc.tool_matrix);
             matrix_printed = true;
         }
@@ -1501,11 +1381,8 @@ fn print_help_human(doc: &HelpDocument) {
 }
 
 fn print_tool_matrix(tool_matrix: &[ToolMatrixRow]) {
-    println!("\n3. Tool Selection Matrix");
-    println!(
-        "  {:<42} {:<26} {}",
-        "TASK", "COMMAND / TOOL", "NOTES"
-    );
+    println!("\n2. Tool Selection Matrix");
+    println!("  {:<42} {:<26} NOTES", "TASK", "COMMAND / TOOL");
     for row in tool_matrix {
         println!("  {:<42} {:<26} {}", row.task, row.tool, row.notes);
     }
@@ -1519,49 +1396,45 @@ fn format_raw_cell(val: &serde_json::Value) -> String {
     }
 }
 
+fn print_aligned_table(columns: &[String], rows: &[Vec<String>], footer: Option<&str>) {
+    let mut widths: Vec<usize> = columns.iter().map(|c| c.chars().count()).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i < widths.len() {
+                widths[i] = widths[i].max(cell.chars().count());
+            }
+        }
+    }
+    let fmt_row = |cells: &[String]| -> String {
+        cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{:<width$}", c, width = widths[i]))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    println!("{}", fmt_row(columns));
+    let sep: Vec<String> = widths.iter().map(|&w| "-".repeat(w)).collect();
+    println!("{}", sep.join("-+-"));
+    for row in rows {
+        println!("{}", fmt_row(row));
+    }
+    if let Some(f) = footer {
+        println!("{f}");
+    }
+}
+
 fn print_raw_query_table(res: &RawQueryResult) {
+    let trunc_note = if res.truncated { " [truncated]" } else { "" };
+    let footer = format!("({} rows, {:.2} ms){trunc_note}", res.row_count, res.elapsed_ms);
     if res.columns.is_empty() {
-        println!("(0 columns, {} rows, {:.2} ms)", res.row_count, res.elapsed_ms);
+        println!("(0 columns, {} rows, {:.2} ms){trunc_note}", res.row_count, res.elapsed_ms);
         return;
     }
-
-    let mut widths: Vec<usize> = res.columns.iter().map(|c| c.chars().count()).collect();
     let formatted_rows: Vec<Vec<String>> = res
         .rows
         .iter()
-        .map(|row| {
-            row.iter()
-                .enumerate()
-                .map(|(i, val)| {
-                    let s = format_raw_cell(val);
-                    if i < widths.len() {
-                        widths[i] = widths[i].max(s.chars().count());
-                    }
-                    s
-                })
-                .collect()
-        })
+        .map(|row| row.iter().map(format_raw_cell).collect())
         .collect();
-
-    let header: Vec<String> = res
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(i, c)| format!("{:<width$}", c, width = widths[i]))
-        .collect();
-    println!("{}", header.join(" | "));
-
-    let sep: Vec<String> = widths.iter().map(|&w| "-".repeat(w)).collect();
-    println!("{}", sep.join("-+-"));
-
-    for row in &formatted_rows {
-        let cells: Vec<String> = row
-            .iter()
-            .enumerate()
-            .map(|(i, cell)| format!("{:<width$}", cell, width = widths[i]))
-            .collect();
-        println!("{}", cells.join(" | "));
-    }
-
-    println!("({} rows, {:.2} ms)", res.row_count, res.elapsed_ms);
+    print_aligned_table(&res.columns, &formatted_rows, Some(&footer));
 }

@@ -1,53 +1,42 @@
 use std::borrow::Cow;
 
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use super::common::{
     NormOptions, build_span_symbol, build_standard_symbol, compact_ws, file_basename,
     is_comment_kind, node_text, unquote_string,
 };
-use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
 
-pub struct YamlExtractor;
-
-pub static YAML_EXTRACTOR: YamlExtractor = YamlExtractor;
+define_extractor!(
+    YamlExtractor,
+    YAML_EXTRACTOR,
+    id: "yaml",
+    patterns: &["*.yaml", "*.yml", "*.tpl"],
+    language: tree_sitter_yaml::LANGUAGE.into(),
+    preprocess: preprocess_yaml,
+    extract: extract_yaml,
+);
 
 const DEPTH2_PARENT_KEYS: &[&str] = &["services", "jobs", "env", "dependencies", "data"];
 
-impl LanguageExtractor for YamlExtractor {
-    fn id(&self) -> &'static str {
-        "yaml"
+fn preprocess_yaml<'a>(path: &str, src: &'a [u8]) -> Cow<'a, [u8]> {
+    if is_helm_source(path, src) {
+        Cow::Owned(mask_helm_directives_same_len(src))
+    } else {
+        Cow::Borrowed(src)
     }
+}
 
-    fn matches_path(&self, path: &str) -> bool {
-        path.ends_with(".yaml") || path.ends_with(".yml") || path.ends_with(".tpl")
-    }
-
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["*.yaml", "*.yml", "*.tpl"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_yaml::LANGUAGE.into()
-    }
-
-    fn preprocess<'a>(&self, path: &str, src: &'a [u8]) -> Cow<'a, [u8]> {
-        if is_helm_source(path, src) {
-            Cow::Owned(mask_helm_directives_same_len(src))
-        } else {
-            Cow::Borrowed(src)
-        }
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        let mut symbols = Vec::new();
-        let mut imports = Vec::new();
-        let mut edges = Vec::new();
-        let path_is_test = is_test_path(path);
-        let is_helm = is_helm_source(path, src);
-        let is_values = is_values_yaml(path);
-        let is_chart = file_basename(path).eq_ignore_ascii_case("Chart.yaml")
-            || file_basename(path).eq_ignore_ascii_case("Chart.yml");
+fn extract_yaml(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
+    let mut symbols = Vec::new();
+    let mut imports = Vec::new();
+    let mut edges = Vec::new();
+    let path_is_test = is_test_path(path);
+    let is_helm = is_helm_source(path, src);
+    let is_values = is_values_yaml(path);
+    let is_chart = file_basename(path).eq_ignore_ascii_case("Chart.yaml")
+        || file_basename(path).eq_ignore_ascii_case("Chart.yml");
 
         if is_helm {
             extract_helm_defines_and_refs(src, path, path_is_test, &mut symbols, &mut imports);
@@ -80,12 +69,11 @@ impl LanguageExtractor for YamlExtractor {
             }
         }
 
-        ExtractedFile {
-            symbols,
-            imports,
-            edges,
-            had_errors: !path.ends_with(".tpl") && root.has_error(),
-        }
+    ExtractedFile {
+        symbols,
+        imports,
+        edges,
+        had_errors: !path.ends_with(".tpl") && root.has_error(),
     }
 }
 
@@ -450,7 +438,7 @@ fn extract_yaml_document(
                         src_symbol: sym.symbol_name.clone(),
                         src_start_line: sym.start_line,
                         dst_symbol: key_name,
-                        edge_kind: "configures".to_string(),
+                        edge_kind: EdgeKind::Configures,
                         confidence: 1.0,
                     });
                 }
@@ -460,7 +448,7 @@ fn extract_yaml_document(
                     src_symbol: sym.symbol_name.clone(),
                     src_start_line: sym.start_line,
                     dst_symbol: tr,
-                    edge_kind: "calls".to_string(),
+                    edge_kind: EdgeKind::Calls,
                     confidence: 1.0,
                 });
             }

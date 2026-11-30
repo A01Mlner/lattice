@@ -1,76 +1,40 @@
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use super::common::{
     NormOptions, build_standard_symbol, is_comment_kind, is_noise_callee, node_text, qualify_dot,
     strip_generic_args, summarize_brace_container, unquote_string,
 };
-use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
 
-pub struct TypeScriptExtractor;
-pub struct TsxExtractor;
+define_extractor!(
+    TypeScriptExtractor,
+    TYPESCRIPT_EXTRACTOR,
+    id: "typescript",
+    patterns: &["*.ts", "*.js", "*.mjs", "*.cjs", "*.mts", "*.cts"],
+    language: tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+    extract: extract_ts,
+);
 
-pub static TYPESCRIPT_EXTRACTOR: TypeScriptExtractor = TypeScriptExtractor;
-pub static TSX_EXTRACTOR: TsxExtractor = TsxExtractor;
-
-impl LanguageExtractor for TypeScriptExtractor {
-    fn id(&self) -> &'static str {
-        "typescript"
-    }
-
-    fn matches_path(&self, path: &str) -> bool {
-        path.ends_with(".ts")
-            || path.ends_with(".js")
-            || path.ends_with(".mjs")
-            || path.ends_with(".cjs")
-            || path.ends_with(".mts")
-            || path.ends_with(".cts")
-    }
-
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["*.ts", "*.js", "*.mjs", "*.cjs", "*.mts", "*.cts"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        extract_ts(tree, src, path)
-    }
-}
-
-impl LanguageExtractor for TsxExtractor {
-    fn id(&self) -> &'static str {
-        "tsx"
-    }
-
-    fn matches_path(&self, path: &str) -> bool {
-        path.ends_with(".tsx") || path.ends_with(".jsx")
-    }
-
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["*.tsx", "*.jsx"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_typescript::LANGUAGE_TSX.into()
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        extract_ts(tree, src, path)
-    }
-}
+define_extractor!(
+    TsxExtractor,
+    TSX_EXTRACTOR,
+    id: "tsx",
+    patterns: &["*.tsx", "*.jsx"],
+    language: tree_sitter_typescript::LANGUAGE_TSX.into(),
+    extract: extract_ts,
+);
 
 fn extract_ts(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
     let mut symbols = Vec::new();
     let mut imports = Vec::new();
     let mut edges = Vec::new();
     let path_is_test = is_test_path(path);
+    let mut scope = Vec::new();
     walk_ts(
         tree.root_node(),
         path,
         src,
-        &[],
+        &mut scope,
         path_is_test,
         &mut symbols,
         &mut imports,
@@ -89,7 +53,7 @@ fn walk_ts(
     node: Node<'_>,
     path: &str,
     bytes: &[u8],
-    scope: &[String],
+    scope: &mut Vec<String>,
     in_test: bool,
     symbols: &mut Vec<ExtractedSymbol>,
     imports: &mut Vec<String>,
@@ -187,18 +151,18 @@ fn walk_ts(
                 collect_ts_heritage(child, bytes, &sym.symbol_name, sym.start_line, edges);
                 symbols.push(sym);
                 if let Some(body) = child.child_by_field_name("body") {
-                    let mut next_scope = scope.to_vec();
-                    next_scope.push(name);
+                    scope.push(name);
                     walk_ts(
                         body,
                         path,
                         bytes,
-                        &next_scope,
+                        scope,
                         in_test,
                         symbols,
                         imports,
                         edges,
                     );
+                    scope.pop();
                 }
             }
             "method_definition" => {
@@ -305,7 +269,7 @@ fn collect_ts_heritage_targets(
                         src_symbol: src_symbol.to_string(),
                         src_start_line,
                         dst_symbol: clean,
-                        edge_kind: "implements".to_string(),
+                        edge_kind: EdgeKind::Implements,
                         confidence: 1.0,
                     });
                 }
@@ -349,7 +313,7 @@ fn collect_ts_calls(
                             src_symbol: src_symbol.to_string(),
                             src_start_line,
                             dst_symbol: d,
-                            edge_kind: "calls".to_string(),
+                            edge_kind: EdgeKind::Calls,
                             confidence: 1.0,
                         });
                     }
@@ -365,7 +329,7 @@ fn collect_ts_calls(
                         src_symbol: src_symbol.to_string(),
                         src_start_line,
                         dst_symbol: clean,
-                        edge_kind: "calls".to_string(),
+                        edge_kind: EdgeKind::Calls,
                         confidence: 1.0,
                     });
                 }

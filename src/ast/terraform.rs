@@ -1,51 +1,38 @@
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use super::common::{
     NormOptions, build_standard_symbol, is_comment_kind, node_text, unquote_string,
 };
-use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
 
-pub struct TerraformExtractor;
+define_extractor!(
+    TerraformExtractor,
+    TERRAFORM_EXTRACTOR,
+    id: "terraform",
+    patterns: &["*.tf", "*.tfvars", "*.hcl"],
+    language: tree_sitter_hcl::LANGUAGE.into(),
+    extract: extract_terraform,
+);
 
-pub static TERRAFORM_EXTRACTOR: TerraformExtractor = TerraformExtractor;
-
-impl LanguageExtractor for TerraformExtractor {
-    fn id(&self) -> &'static str {
-        "terraform"
-    }
-
-    fn matches_path(&self, path: &str) -> bool {
-        path.ends_with(".tf") || path.ends_with(".tfvars") || path.ends_with(".hcl")
-    }
-
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["*.tf", "*.tfvars", "*.hcl"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_hcl::LANGUAGE.into()
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        let mut symbols = Vec::new();
-        let mut imports = Vec::new();
-        let mut edges = Vec::new();
-        let path_is_test = is_test_path(path) || path.ends_with(".tftest.hcl");
-        walk_hcl(
-            tree.root_node(),
-            path,
-            src,
-            path_is_test,
-            &mut symbols,
-            &mut imports,
-            &mut edges,
-        );
-        ExtractedFile {
-            symbols,
-            imports,
-            edges,
-            had_errors: tree.root_node().has_error(),
-        }
+fn extract_terraform(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
+    let mut symbols = Vec::new();
+    let mut imports = Vec::new();
+    let mut edges = Vec::new();
+    let path_is_test = is_test_path(path) || path.ends_with(".tftest.hcl");
+    walk_hcl(
+        tree.root_node(),
+        path,
+        src,
+        path_is_test,
+        &mut symbols,
+        &mut imports,
+        &mut edges,
+    );
+    ExtractedFile {
+        symbols,
+        imports,
+        edges,
+        had_errors: tree.root_node().has_error(),
     }
 }
 
@@ -171,7 +158,7 @@ fn collect_hcl_config_edges(
                         src_symbol: src_symbol.to_string(),
                         src_start_line,
                         dst_symbol: dst,
-                        edge_kind: "configures".to_string(),
+                        edge_kind: EdgeKind::Configures,
                         confidence: 1.0,
                     });
                 }

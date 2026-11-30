@@ -1,58 +1,41 @@
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use super::common::{
     NormOptions, build_standard_symbol, is_comment_kind, is_noise_callee, node_text,
     qualify_colons, strip_generic_args, summarize_brace_container, unquote_string,
 };
-use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
 
-pub struct CppExtractor;
+define_extractor!(
+    CppExtractor,
+    CPP_EXTRACTOR,
+    id: "cpp",
+    patterns: &["*.cpp", "*.cc", "*.cxx", "*.hpp", "*.hh", "*.hxx"],
+    language: tree_sitter_cpp::LANGUAGE.into(),
+    extract: extract_cpp,
+);
 
-pub static CPP_EXTRACTOR: CppExtractor = CppExtractor;
-
-impl LanguageExtractor for CppExtractor {
-    fn id(&self) -> &'static str {
-        "cpp"
-    }
-
-    fn matches_path(&self, path: &str) -> bool {
-        path.ends_with(".cpp")
-            || path.ends_with(".cc")
-            || path.ends_with(".cxx")
-            || path.ends_with(".hpp")
-            || path.ends_with(".hh")
-            || path.ends_with(".hxx")
-    }
-
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["*.cpp", "*.cc", "*.cxx", "*.hpp", "*.hh", "*.hxx"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_cpp::LANGUAGE.into()
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        let mut symbols = Vec::new();
-        let mut imports = Vec::new();
-        let mut edges = Vec::new();
-        let path_is_test = is_test_path(path);
-        walk_cpp(
-            tree.root_node(),
-            path,
-            src,
-            &[],
-            path_is_test,
-            &mut symbols,
-            &mut imports,
-            &mut edges,
-        );
-        ExtractedFile {
-            symbols,
-            imports,
-            edges,
-            had_errors: tree.root_node().has_error(),
-        }
+fn extract_cpp(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
+    let mut symbols = Vec::new();
+    let mut imports = Vec::new();
+    let mut edges = Vec::new();
+    let mut scope = Vec::new();
+    let path_is_test = is_test_path(path);
+    walk_cpp(
+        tree.root_node(),
+        path,
+        src,
+        &mut scope,
+        path_is_test,
+        &mut symbols,
+        &mut imports,
+        &mut edges,
+    );
+    ExtractedFile {
+        symbols,
+        imports,
+        edges,
+        had_errors: tree.root_node().has_error(),
     }
 }
 
@@ -81,7 +64,7 @@ fn walk_cpp(
     node: Node<'_>,
     path: &str,
     bytes: &[u8],
-    scope: &[String],
+    scope: &mut Vec<String>,
     in_test: bool,
     symbols: &mut Vec<ExtractedSymbol>,
     imports: &mut Vec<String>,
@@ -107,20 +90,23 @@ fn walk_cpp(
                     .map(|n| node_text(n, bytes))
                     .unwrap_or_default();
                 if let Some(body) = child.child_by_field_name("body") {
-                    let mut next_scope = scope.to_vec();
-                    if !ns_name.is_empty() {
-                        next_scope.push(ns_name);
+                    let pushed = !ns_name.is_empty();
+                    if pushed {
+                        scope.push(ns_name);
                     }
                     walk_cpp(
                         body,
                         path,
                         bytes,
-                        &next_scope,
+                        scope,
                         in_test,
                         symbols,
                         imports,
                         edges,
                     );
+                    if pushed {
+                        scope.pop();
+                    }
                 }
             }
             "template_declaration" => {
@@ -157,7 +143,7 @@ fn handle_cpp_item(
     def_node: Node<'_>,
     path: &str,
     bytes: &[u8],
-    scope: &[String],
+    scope: &mut Vec<String>,
     in_test: bool,
     symbols: &mut Vec<ExtractedSymbol>,
     imports: &mut Vec<String>,
@@ -215,31 +201,29 @@ fn handle_cpp_item(
                 );
                 collect_cpp_bases(def_node, bytes, &sym.symbol_name, sym.start_line, edges);
                 symbols.push(sym);
-                let mut next_scope = scope.to_vec();
-                next_scope.push(name);
+                scope.push(name);
                 walk_cpp(
                     body,
                     path,
                     bytes,
-                    &next_scope,
+                    scope,
                     in_test,
                     symbols,
                     imports,
                     edges,
                 );
+                scope.pop();
             }
         }
-        "enum_specifier" => {
-            if def_node.child_by_field_name("body").is_some() {
-                let name = def_node
-                    .child_by_field_name("name")
-                    .map(|n| node_text(n, bytes))
-                    .unwrap_or_else(|| format!("AnonEnum_{}", def_node.start_position().row + 1));
-                let full_name = qualify_colons(scope, &name);
-                symbols.push(build_standard_symbol(
-                    path, hash_node, bytes, full_name, "enum", in_test, opts, None,
-                ));
-            }
+        "enum_specifier" if def_node.child_by_field_name("body").is_some() => {
+            let name = def_node
+                .child_by_field_name("name")
+                .map(|n| node_text(n, bytes))
+                .unwrap_or_else(|| format!("AnonEnum_{}", def_node.start_position().row + 1));
+            let full_name = qualify_colons(scope, &name);
+            symbols.push(build_standard_symbol(
+                path, hash_node, bytes, full_name, "enum", in_test, opts, None,
+            ));
         }
         _ => {}
     }
@@ -268,7 +252,7 @@ fn collect_cpp_bases(
                             src_symbol: src_symbol.to_string(),
                             src_start_line,
                             dst_symbol: bare,
-                            edge_kind: "implements".to_string(),
+                            edge_kind: EdgeKind::Implements,
                             confidence: 1.0,
                         });
                     }
@@ -302,7 +286,7 @@ fn collect_cpp_calls(
                         src_symbol: src_symbol.to_string(),
                         src_start_line,
                         dst_symbol: d,
-                        edge_kind: "calls".to_string(),
+                        edge_kind: EdgeKind::Calls,
                         confidence: 1.0,
                     });
                 }

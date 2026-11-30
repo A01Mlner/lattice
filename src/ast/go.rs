@@ -1,52 +1,39 @@
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use super::common::{
     NormOptions, build_standard_symbol, compact_ws, is_comment_kind, is_noise_callee, node_text,
     unquote_string,
 };
-use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, is_test_path};
 
-pub struct GoExtractor;
+define_extractor!(
+    GoExtractor,
+    GO_EXTRACTOR,
+    id: "go",
+    patterns: &["*.go"],
+    language: tree_sitter_go::LANGUAGE.into(),
+    extract: extract_go,
+);
 
-pub static GO_EXTRACTOR: GoExtractor = GoExtractor;
-
-impl LanguageExtractor for GoExtractor {
-    fn id(&self) -> &'static str {
-        "go"
-    }
-
-    fn matches_path(&self, path: &str) -> bool {
-        path.ends_with(".go")
-    }
-
-    fn file_patterns(&self) -> &'static [&'static str] {
-        &["*.go"]
-    }
-
-    fn language(&self) -> Language {
-        tree_sitter_go::LANGUAGE.into()
-    }
-
-    fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
-        let mut symbols = Vec::new();
-        let mut imports = Vec::new();
-        let mut edges = Vec::new();
-        let path_is_test = is_test_path(path);
-        walk_go(
-            tree.root_node(),
-            path,
-            src,
-            path_is_test,
-            &mut symbols,
-            &mut imports,
-            &mut edges,
-        );
-        ExtractedFile {
-            symbols,
-            imports,
-            edges,
-            had_errors: tree.root_node().has_error(),
-        }
+fn extract_go(tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
+    let mut symbols = Vec::new();
+    let mut imports = Vec::new();
+    let mut edges = Vec::new();
+    let path_is_test = is_test_path(path);
+    walk_go(
+        tree.root_node(),
+        path,
+        src,
+        path_is_test,
+        &mut symbols,
+        &mut imports,
+        &mut edges,
+    );
+    ExtractedFile {
+        symbols,
+        imports,
+        edges,
+        had_errors: tree.root_node().has_error(),
     }
 }
 
@@ -189,7 +176,7 @@ fn collect_go_embedded(
                                         src_symbol: src_symbol.to_string(),
                                         src_start_line,
                                         dst_symbol: bare,
-                                        edge_kind: "implements".to_string(),
+                                        edge_kind: EdgeKind::Implements,
                                         confidence: 1.0,
                                     });
                                 }
@@ -210,7 +197,7 @@ fn collect_go_embedded(
                             src_symbol: src_symbol.to_string(),
                             src_start_line,
                             dst_symbol: bare,
-                            edge_kind: "implements".to_string(),
+                            edge_kind: EdgeKind::Implements,
                             confidence: 1.0,
                         });
                     }
@@ -263,7 +250,7 @@ fn collect_go_calls(
                             src_symbol: src_symbol.to_string(),
                             src_start_line,
                             dst_symbol: d,
-                            edge_kind: "calls".to_string(),
+                            edge_kind: EdgeKind::Calls,
                             confidence: 1.0,
                         });
                     }
@@ -282,7 +269,7 @@ fn collect_go_calls(
                         src_symbol: src_symbol.to_string(),
                         src_start_line,
                         dst_symbol: bare,
-                        edge_kind: "calls".to_string(),
+                        edge_kind: EdgeKind::Calls,
                         confidence: 1.0,
                     });
                 }
