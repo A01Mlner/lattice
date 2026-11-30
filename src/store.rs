@@ -699,6 +699,92 @@ impl Store {
         Ok(out)
     }
 
+    /// Fetch all `blob_edges` rows for `oids` (used by `lat map`, `lat trace` path BFS, and `lat status`).
+    pub fn get_edges_for_blobs(&self, oids: &[String]) -> Result<Vec<StoredEdge>> {
+        let mut out = Vec::new();
+        if oids.is_empty() {
+            return Ok(out);
+        }
+        if oids.len() > 1500 {
+            let wanted: HashSet<Vec<u8>> = oids.iter().map(|s| encode_hex_or_raw(s)).collect();
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT blob_oid, src_symbol, src_start_line, dst_symbol, edge_kind, confidence
+                 FROM blob_edges",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let raw_oid: Vec<u8> = row.get(0)?;
+                if !wanted.contains(&raw_oid) {
+                    continue;
+                }
+                out.push(StoredEdge {
+                    blob_oid: decode_hex_or_raw(&raw_oid),
+                    src_symbol: row.get(1)?,
+                    src_start_line: row.get::<_, i64>(2)? as usize,
+                    dst_symbol: row.get(3)?,
+                    edge_kind: row.get(4)?,
+                    confidence: row.get::<_, f64>(5)? as f32,
+                });
+            }
+            return Ok(out);
+        }
+        for chunk in oids.chunks(SQLITE_PARAM_CHUNK) {
+            let encoded: Vec<Vec<u8>> = chunk.iter().map(|s| encode_hex_or_raw(s)).collect();
+            let placeholders = vec!["?"; encoded.len()].join(",");
+            let sql = format!(
+                "SELECT blob_oid, src_symbol, src_start_line, dst_symbol, edge_kind, confidence
+                 FROM blob_edges
+                 WHERE blob_oid IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(encoded.iter()))?;
+            while let Some(row) = rows.next()? {
+                let raw_oid: Vec<u8> = row.get(0)?;
+                out.push(StoredEdge {
+                    blob_oid: decode_hex_or_raw(&raw_oid),
+                    src_symbol: row.get(1)?,
+                    src_start_line: row.get::<_, i64>(2)? as usize,
+                    dst_symbol: row.get(3)?,
+                    edge_kind: row.get(4)?,
+                    confidence: row.get::<_, f64>(5)? as f32,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Count `blob_edges` rows across the supplied `oids`.
+    pub fn count_edges_for_blobs(&self, oids: &[String]) -> Result<usize> {
+        if oids.is_empty() {
+            return Ok(0);
+        }
+        if oids.len() > 1500 {
+            let wanted: HashSet<Vec<u8>> = oids.iter().map(|s| encode_hex_or_raw(s)).collect();
+            let mut count = 0usize;
+            let mut stmt = self.conn.prepare_cached("SELECT blob_oid FROM blob_edges")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let raw_oid: Vec<u8> = row.get(0)?;
+                if wanted.contains(&raw_oid) {
+                    count += 1;
+                }
+            }
+            return Ok(count);
+        }
+        let mut count = 0usize;
+        for chunk in oids.chunks(SQLITE_PARAM_CHUNK) {
+            let encoded: Vec<Vec<u8>> = chunk.iter().map(|s| encode_hex_or_raw(s)).collect();
+            let placeholders = vec!["?"; encoded.len()].join(",");
+            let sql = format!(
+                "SELECT COUNT(*) FROM blob_edges WHERE blob_oid IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let c: i64 = stmt.query_row(params_from_iter(encoded.iter()), |r| r.get(0))?;
+            count += c.max(0) as usize;
+        }
+        Ok(count)
+    }
+
     /// Persist parsed blobs, their symbols, import edges, and typed symbol edges in a single SQLite transaction.
     pub fn put_parsed_blobs_batch(&mut self, entries: &[BlobWriteEntry]) -> Result<()> {
         if entries.is_empty() {

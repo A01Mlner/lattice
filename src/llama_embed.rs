@@ -117,6 +117,26 @@ fn select_n_gpu_layers() -> Result<u32> {
     }
 }
 
+fn active_device_label() -> &'static str {
+    if let Ok(raw) = std::env::var("LATTICE_DEVICE") {
+        let norm = raw.trim().to_ascii_lowercase();
+        if norm == "cpu" {
+            return "cpu";
+        }
+        if norm == "metal" {
+            return "metal";
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "metal"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "cpu"
+    }
+}
+
 /// Eager in-process GGUF embedding model powered by `llama-cpp-2`.
 pub struct LlamaCppEmbedder {
     manifest: ModelManifest,
@@ -345,6 +365,10 @@ impl Embedder for LlamaCppEmbedder {
         "LocalLlamaEmbedder"
     }
 
+    fn backend_detail(&self) -> String {
+        format!("{} ({})", active_device_label(), self.manifest.gguf_file)
+    }
+
     fn model_id(&self) -> &str {
         &self.manifest.name
     }
@@ -435,6 +459,10 @@ impl LazyLlamaEmbedder {
 impl Embedder for LazyLlamaEmbedder {
     fn backend_name(&self) -> &'static str {
         "LocalLlamaEmbedder"
+    }
+
+    fn backend_detail(&self) -> String {
+        format!("{} ({})", active_device_label(), self.manifest.gguf_file)
     }
 
     fn model_id(&self) -> &str {

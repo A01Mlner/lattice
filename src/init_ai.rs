@@ -24,7 +24,7 @@ pub struct InitAiReport {
     pub actions: Vec<InitAiAction>,
 }
 
-/// Parse comma-separated `--tools` specification (`all|claude,cursor,codex,gemini,agents`).
+/// Parse comma-separated `--tools` specification (`all|copilot,claude,cursor,codex,gemini,agents`).
 pub fn parse_ai_tools(spec: &str) -> Result<Vec<String>> {
     let mut set = BTreeSet::new();
     for raw in spec.split(',') {
@@ -34,23 +34,23 @@ pub fn parse_ai_tools(spec: &str) -> Result<Vec<String>> {
         }
         match tok.as_str() {
             "all" => {
-                for t in ["agents", "claude", "codex", "cursor", "gemini"] {
+                for t in ["agents", "claude", "codex", "copilot", "cursor", "gemini"] {
                     set.insert(t.to_string());
                 }
             }
-            "agents" | "claude" | "codex" | "cursor" | "gemini" => {
+            "agents" | "claude" | "codex" | "copilot" | "cursor" | "gemini" => {
                 set.insert(tok);
             }
             other => {
                 return Err(anyhow!(
-                    "unknown AI tool '{other}'. Expected one or more of: all, claude, cursor, codex, gemini, agents"
+                    "unknown AI tool '{other}'. Expected one or more of: all, copilot, claude, cursor, codex, gemini, agents"
                 ));
             }
         }
     }
     if set.is_empty() {
         return Err(anyhow!(
-            "empty --tools list. Expected: all, claude, cursor, codex, gemini, agents"
+            "empty --tools list. Expected: all, copilot, claude, cursor, codex, gemini, agents"
         ));
     }
     Ok(set.into_iter().collect())
@@ -60,27 +60,31 @@ pub fn parse_ai_tools(spec: &str) -> Result<Vec<String>> {
 pub fn canonical_skill_markdown() -> &'static str {
     r#"---
 name: lattice
-description: AST-level semantic search (`lat query`), multi-hop structural blast radius (`lat blast`), behavioral commit drift (`lat drift`), and read-only SQLite AST/edge analytics (`lat query --raw`) backed by `.lattice/index.db`. Use BEFORE broad `rg`/`grep` sweeps, full-file reads, or `git log -p` reviews in any indexed repository.
+description: AST-level semantic search (`lat query`), repo architectural map (`lat map`), unified radial blast & directed call-path tracing (`lat trace`), behavioral commit/worktree drift (`lat drift`), health checks (`lat status`), and read-only SQLite AST/edge analytics (`lat query --raw`). Use BEFORE broad `rg`/`grep` sweeps, full-file reads, or `git log -p` reviews in any indexed repository.
 ---
 
 # Lattice (`lat`) Code Intelligence & Structural Query Skill
+
+> **Worktree Smart Default:** All read commands (`lat map`, `lat query`, `lat trace`, `lat drift`, `lat status`) automatically overlay uncommitted working-tree edits onto `HEAD` in memory without polluting `.lattice/index.db`. Pass `--no-worktree` to force pure committed Git revisions.
 
 ## 1. Tool Selection Matrix
 
 | Task | First Command / MCP Tool | When to Pair with `rg` / `read_file` |
 |---|---|---|
-| **Concept discovery & bug localization** | `lat query "<concept>" --top-k 10` (or `query_semantic_graph`) | Read ONLY the returned `path:start-end` line ranges instead of full files. Never repeat `lat query` to enumerate callers. |
-| **Refactor impact, callers, callees, impls, tests** | `lat blast <symbol> --hops 2 --json` (or `get_symbol_blast_radius`) | Run **one** `rg` / `grep` command afterwards only if 100% literal/macro token recall across all files is needed. |
-| **Structural audits, top-N metrics, untested code** | `lat query --raw "<sql>" --json` | Directly query `TEMP.rev_files` joined with `blob_symbols`, `blob_edges`, `file_imports`, `parsed_blobs`. |
-| **Behavioral change & regression audit** | `lat drift <revA>..<revB>` (or `get_semantic_drift`) | Separates logic drift (`modified`, `moved_and_modified`) from `formatting_only` and version-bump churn. |
-| **Exact regex / literal string / macro sweep** | `rg` / `grep` | Use directly for syntactic strings; do not replace `rg` with repeated `lat query`. |
-| **CLI reference & schema help** | `lat help [topic]` / `lat query --help` | Run if unsure of flags or SQLite table columns. |
+| **Architectural onboarding & repo overview** | `lat map --top 15 --json` (or `get_repo_overview`) | Run FIRST on unfamiliar repos: returns languages, top modules, hub symbols, entrypoints, and largest untested functions in `< 15 ms`. |
+| **Concept discovery & bug localization** | `lat query "<concept>" --include-source --path <dir> --kind function,method` (or `query_semantic_graph`) | `--include-source` embeds exact symbol source bodies within `--max-tokens 4000`, eliminating follow-up `read_file` turns. Never repeat `lat query` to enumerate callers. |
+| **Refactor impact, callers, callees, impls, tests** | `lat trace <symbol> --hops 2 --include-source --json` (or `trace_symbols`) | Traces 1–3 hop callers/callees/impls/tests/configs (supports `--path`, `--kind`, `--worktree`). Run **one** `rg` afterwards only if 100% literal/macro recall is needed. |
+| **Call / dependency chain from A to B** | `lat trace <from_symbol> <to_symbol> --include-source --json` | Shortest directed BFS over `calls`, `implements`, `configures`, and `file_imports` bridges with exact `file:line` per hop. |
+| **Structural audits, top-N metrics, untested code** | `lat query --raw "<sql>" --json` | Read-only SQL joining `TEMP.rev_files` with `blob_symbols`, `blob_edges`, `file_imports`, `parsed_blobs`. |
+| **Behavioral commit or worktree drift audit** | `lat drift [revA..revB]` (or `get_semantic_drift`) | With no args, diffs `HEAD..WORKTREE` when dirty (else `HEAD~1..HEAD`), ranking logic drift above formatting/version churn. |
+| **Index & embedder health check** | `lat status` | Reports Git health, per-language counts, embedding coverage %, active model, and live ping. |
+| **Exact regex / literal string / macro sweep** | `rg` / `grep` | Use directly for syntactic strings or 100% literal recall; inspect CLI usage anytime via `lat help [topic]`. |
 
 ## 2. Read-Only SQL Schema (`lat query --raw`)
 
-`lat query --raw "<SQL>"` opens `.lattice/index.db` with `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` and populates an indexed `TEMP.rev_files` table for `--rev` (default `HEAD`):
+`lat query --raw "<SQL>"` opens `.lattice/index.db` with `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` and populates an indexed `TEMP.rev_files` table for `--rev` (default `HEAD` + `--worktree`):
 
-- `rev_files (path TEXT, blob_oid BLOB, language TEXT)` — all supported source files in `--rev`
+- `rev_files (path TEXT, blob_oid BLOB, language TEXT)` — all supported source files in active snapshot
 - `parsed_blobs (blob_oid BLOB PRIMARY KEY, language TEXT, had_errors INTEGER)`
 - `blob_symbols (blob_oid BLOB, symbol_name TEXT, kind TEXT, start_line INTEGER, end_line INTEGER, raw_hash BLOB, norm_hash BLOB, is_test INTEGER)`
 - `blob_edges (blob_oid BLOB, src_symbol TEXT, src_start_line INTEGER, dst_symbol TEXT, edge_kind TEXT, confidence REAL)` — `edge_kind IN ('calls','implements','tested_by','configures')`
@@ -88,7 +92,7 @@ description: AST-level semantic search (`lat query`), multi-hop structural blast
 
 ### Copy-Pasteable SQL Patterns
 
-1. **Largest production symbols & whether any test calls them:**
+1. **Largest production functions & whether any test calls them:**
    ```sql
    SELECT rf.path, bs.symbol_name, bs.kind, bs.start_line, bs.end_line,
           (bs.end_line - bs.start_line + 1) AS lines,
@@ -101,11 +105,11 @@ description: AST-level semantic search (`lat query`), multi-hop structural blast
           ) AS has_test_caller
    FROM rev_files rf
    JOIN blob_symbols bs ON bs.blob_oid = rf.blob_oid
-   WHERE bs.is_test = 0
+   WHERE bs.is_test = 0 AND bs.kind IN ('function', 'method')
    ORDER BY lines DESC
    LIMIT 10
    ```
-2. **Top-called internal symbols across `--rev`:**
+2. **Top-called internal symbols across the snapshot:**
    ```sql
    SELECT be.dst_symbol, COUNT(*) AS caller_edges, COUNT(DISTINCT rf.path) AS caller_files
    FROM rev_files rf
@@ -120,32 +124,35 @@ description: AST-level semantic search (`lat query`), multi-hop structural blast
    ORDER BY caller_edges DESC
    LIMIT 10
    ```
-3. **Inspect callers of a symbol grouped by file:**
-   Run `lat blast <symbol> --hops 1 --json` for `< 5 ms` structured caller + test + config output.
+3. **Trace callers or path with inline code in `< 5 ms`:**
+   - Radial blast radius: `lat trace <symbol> --hops 2 --include-source --json`
+   - Directed path: `lat trace <from_symbol> <to_symbol> --include-source --json`
 "#
 }
 
-/// Compact 8-line routing block inserted between marker comments into `AGENTS.md` and `CLAUDE.md`.
+/// Compact routing block inserted between marker comments into `AGENTS.md`, `CLAUDE.md`, and `.github/copilot-instructions.md`.
 pub fn canonical_routing_block() -> String {
     format!(
         "{ROUTING_START_MARKER}
 ## Lattice (`lat`) Tool-Routing Rules
-1. **Concept Discovery & Bug Localization:** Run `lat query \"<concept>\"` (or MCP `query_semantic_graph`) FIRST; read only the returned `path:start-end` line spans instead of whole files.
-2. **Blast Radius & Callers:** Run `lat blast <symbol>` (or MCP `get_symbol_blast_radius`) FIRST for 1–3 hop callers/callees/impls/tests/configs; pair with `rg` when 100% literal/macro recall is needed. Never repeat `lat query` to enumerate callers.
-3. **Behavioral Drift Audit:** Run `lat drift <revA>..<revB>` (or MCP `get_semantic_drift`) FIRST to isolate logic changes from formatting or version-bump churn.
-4. **Structural & Metric Audits:** Run `lat query --raw \"<sql>\"` (joins `TEMP.rev_files` with `blob_symbols`/`blob_edges`); run `lat help` or read `.agents/skills/lattice/SKILL.md` for schema & examples.
+1. **Repo Map & Onboarding:** Run `lat map` (or MCP `get_repo_overview`) FIRST on unfamiliar codebases for modules, hubs, entrypoints, and untested functions.
+2. **Concept Discovery & Inline Code:** Run `lat query \"<concept>\" --include-source` (or MCP `query_semantic_graph`) FIRST; scope with `--path`/`--kind` instead of broad sweeps or full-file reads.
+3. **Blast Radius & Execution Paths:** Run `lat trace <symbol>` for callers/callees/impls/tests (pair with `rg` for 100% literal recall; never repeat `lat query` for callers) or `lat trace <from> <to>` for shortest directed call chains (`trace_symbols`).
+4. **Behavioral & Worktree Drift:** Run `lat drift [revA..revB]` (`get_semantic_drift`) FIRST to audit commits or uncommitted `HEAD..WORKTREE` edits (all commands auto-overlay dirty worktree files unless `--no-worktree`).
+5. **Structural SQL & Health:** Run `lat query --raw \"<sql>\"` (`TEMP.rev_files` + `blob_symbols`/`blob_edges`) or `lat status`; check `.agents/skills/lattice/SKILL.md` (or `.github/skills/lattice/SKILL.md`) for full schema & patterns.
 {ROUTING_END_MARKER}\n"
     )
 }
 
-/// Generate cross-agent `SKILL.md` files, merge `.mcp.json` / `.cursor/mcp.json`,
-/// and append idempotent routing pointers into `AGENTS.md` / `CLAUDE.md`.
+/// Generate cross-agent `SKILL.md` files, merge `.mcp.json` / `.cursor/mcp.json` / `.vscode/mcp.json`,
+/// and append idempotent routing pointers into `AGENTS.md`, `CLAUDE.md`, and `.github/copilot-instructions.md`.
 pub fn run_init_ai(repo_root: &Path, tools_spec: &str, force: bool) -> Result<InitAiReport> {
     let tools = parse_ai_tools(tools_spec)?;
     let has = |name: &str| tools.iter().any(|t| t == name);
     let wants_universal = has("agents") || has("codex") || has("gemini");
     let wants_claude = has("claude");
     let wants_cursor = has("cursor");
+    let wants_copilot = has("copilot");
 
     let mut actions = Vec::new();
     let skill_body = canonical_skill_markdown();
@@ -160,19 +167,62 @@ pub fn run_init_ai(repo_root: &Path, tools_spec: &str, force: bool) -> Result<In
     if wants_cursor {
         skill_targets.push(".cursor/skills/lattice/SKILL.md");
     }
+    if wants_copilot {
+        skill_targets.push(".github/skills/lattice/SKILL.md");
+    }
     for rel in skill_targets {
         actions.push(write_skill_file(repo_root, rel, skill_body, force)?);
     }
 
-    let mut mcp_targets: Vec<&str> = Vec::new();
-    if wants_claude {
-        mcp_targets.push(".mcp.json");
+    if wants_claude || wants_copilot {
+        let desired_local = json!({
+            "type": "local",
+            "command": "lat",
+            "args": ["mcp"]
+        });
+        actions.push(merge_mcp_config(
+            repo_root,
+            ".mcp.json",
+            "mcpServers",
+            desired_local.clone(),
+            force,
+        )?);
+        if wants_copilot && repo_root.join(".github/mcp.json").exists() {
+            actions.push(merge_mcp_config(
+                repo_root,
+                ".github/mcp.json",
+                "mcpServers",
+                desired_local,
+                force,
+            )?);
+        }
     }
     if wants_cursor {
-        mcp_targets.push(".cursor/mcp.json");
+        let desired_cursor = json!({
+            "command": "lat",
+            "args": ["mcp"]
+        });
+        actions.push(merge_mcp_config(
+            repo_root,
+            ".cursor/mcp.json",
+            "mcpServers",
+            desired_cursor,
+            force,
+        )?);
     }
-    for rel in mcp_targets {
-        actions.push(merge_mcp_config(repo_root, rel, force)?);
+    if wants_copilot {
+        let desired_vscode = json!({
+            "type": "stdio",
+            "command": "lat",
+            "args": ["mcp"]
+        });
+        actions.push(merge_mcp_config(
+            repo_root,
+            ".vscode/mcp.json",
+            "servers",
+            desired_vscode,
+            force,
+        )?);
     }
 
     let routing_block = canonical_routing_block();
@@ -182,6 +232,9 @@ pub fn run_init_ai(repo_root: &Path, tools_spec: &str, force: bool) -> Result<In
     }
     if wants_claude {
         rule_targets.push("CLAUDE.md");
+    }
+    if wants_copilot {
+        rule_targets.push(".github/copilot-instructions.md");
     }
     for rel in rule_targets {
         actions.push(upsert_routing_rules(repo_root, rel, &routing_block, force)?);
@@ -227,25 +280,25 @@ fn write_skill_file(repo_root: &Path, rel: &str, content: &str, force: bool) -> 
     })
 }
 
-fn merge_mcp_config(repo_root: &Path, rel: &str, force: bool) -> Result<InitAiAction> {
+fn merge_mcp_config(
+    repo_root: &Path,
+    rel: &str,
+    servers_key: &str,
+    desired_lattice: Value,
+    force: bool,
+) -> Result<InitAiAction> {
     let abs = repo_root.join(rel);
     if let Some(parent) = abs.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create MCP config directory {}", parent.display()))?;
     }
 
-    let desired_lattice = json!({
-        "command": "lat",
-        "args": ["mcp"]
-    });
-
     if !abs.exists() {
-        let doc = json!({
-            "mcpServers": {
-                "lattice": desired_lattice
-            }
-        });
-        let text = format!("{}\n", serde_json::to_string_pretty(&doc)?);
+        let mut servers = Map::new();
+        servers.insert("lattice".to_string(), desired_lattice);
+        let mut root = Map::new();
+        root.insert(servers_key.to_string(), Value::Object(servers));
+        let text = format!("{}\n", serde_json::to_string_pretty(&Value::Object(root))?);
         fs::write(&abs, text)
             .with_context(|| format!("failed to write MCP config {}", abs.display()))?;
         return Ok(InitAiAction {
@@ -269,11 +322,11 @@ fn merge_mcp_config(repo_root: &Path, rel: &str, force: bool) -> Result<InitAiAc
         .ok_or_else(|| anyhow!("{} must contain a top-level JSON object", abs.display()))?;
 
     let servers_val = root_obj
-        .entry("mcpServers".to_string())
+        .entry(servers_key.to_string())
         .or_insert_with(|| Value::Object(Map::new()));
     let servers = servers_val.as_object_mut().ok_or_else(|| {
         anyhow!(
-            "{} field 'mcpServers' must be a JSON object",
+            "{} field '{servers_key}' must be a JSON object",
             abs.display()
         )
     })?;
@@ -386,9 +439,12 @@ mod tests {
     #[test]
     fn parse_ai_tools_expands_all_and_validates_unknown() {
         let all = parse_ai_tools("all").unwrap();
-        assert_eq!(all, vec!["agents", "claude", "codex", "cursor", "gemini"]);
-        let subset = parse_ai_tools("claude, cursor").unwrap();
-        assert_eq!(subset, vec!["claude", "cursor"]);
+        assert_eq!(
+            all,
+            vec!["agents", "claude", "codex", "copilot", "cursor", "gemini"]
+        );
+        let subset = parse_ai_tools("copilot, claude").unwrap();
+        assert_eq!(subset, vec!["claude", "copilot"]);
         assert!(parse_ai_tools("unknown_tool").is_err());
     }
 
@@ -408,16 +464,26 @@ mod tests {
 
         let first = run_init_ai(dir.path(), "all", false).unwrap();
         assert!(first.actions.iter().any(|a| a.path == ".mcp.json" && a.status == "merged"));
+        assert!(first.actions.iter().any(|a| a.path == ".vscode/mcp.json" && a.status == "created"));
         assert!(first.actions.iter().any(|a| a.path == "AGENTS.md" && a.status == "appended"));
+        assert!(first.actions.iter().any(|a| a.path == ".github/copilot-instructions.md" && a.status == "created"));
         assert!(first.actions.iter().any(|a| a.path == ".agents/skills/lattice/SKILL.md" && a.status == "created"));
         assert!(first.actions.iter().any(|a| a.path == ".claude/skills/lattice/SKILL.md" && a.status == "created"));
         assert!(first.actions.iter().any(|a| a.path == ".cursor/skills/lattice/SKILL.md" && a.status == "created"));
+        assert!(first.actions.iter().any(|a| a.path == ".github/skills/lattice/SKILL.md" && a.status == "created"));
 
         let mcp_val: Value =
             serde_json::from_str(&fs::read_to_string(dir.path().join(".mcp.json")).unwrap()).unwrap();
         assert_eq!(mcp_val["customKey"], json!(true));
         assert_eq!(mcp_val["mcpServers"]["other"]["command"], json!("npx"));
+        assert_eq!(mcp_val["mcpServers"]["lattice"]["type"], json!("local"));
         assert_eq!(mcp_val["mcpServers"]["lattice"]["command"], json!("lat"));
+
+        let vscode_val: Value =
+            serde_json::from_str(&fs::read_to_string(dir.path().join(".vscode/mcp.json")).unwrap())
+                .unwrap();
+        assert_eq!(vscode_val["servers"]["lattice"]["type"], json!("stdio"));
+        assert_eq!(vscode_val["servers"]["lattice"]["command"], json!("lat"));
 
         let agents_md = fs::read_to_string(dir.path().join("AGENTS.md")).unwrap();
         assert!(agents_md.contains("Keep custom instructions intact."));

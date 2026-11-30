@@ -1,0 +1,11 @@
+{
+  "servers": {
+    "lattice": {
+      "args": [
+        "mcp"
+      ],
+      "command": "lat",
+      "type": "stdio"
+    }
+  }
+}

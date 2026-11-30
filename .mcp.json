@@ -1,8 +1,11 @@
 {
   "mcpServers": {
     "lattice": {
+      "args": [
+        "mcp"
+      ],
       "command": "lat",
-      "args": ["mcp"]
+      "type": "local"
     }
   }
 }

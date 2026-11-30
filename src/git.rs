@@ -1,6 +1,8 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, Result, anyhow};
 use gix::bstr::ByteSlice;
@@ -44,6 +46,54 @@ pub struct HookInstallResult {
     pub name: String,
     pub path: String,
     pub status: String,
+}
+
+/// Hook presence check for `lat status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookStatusInfo {
+    pub name: String,
+    pub path: String,
+    pub status: String,
+}
+
+/// Git repository health summary reported by `lat status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitHealth {
+    pub repo_root: String,
+    pub branch: String,
+    pub head_sha: String,
+    pub dirty_files: usize,
+    pub exclude_configured: bool,
+    pub hooks: Vec<HookStatusInfo>,
+}
+
+/// Dirty/untracked vs deleted files in the working tree.
+#[derive(Debug, Clone, Default)]
+pub struct WorktreeStatus {
+    pub modified_or_untracked: Vec<String>,
+    pub deleted: Vec<String>,
+}
+
+/// Active source snapshot (pure revision or base revision overlaid with dirty worktree files in memory).
+#[derive(Debug, Clone)]
+pub struct TreeSnapshot {
+    pub label: String,
+    pub base_rev: String,
+    pub includes_worktree: bool,
+    pub blobs: Vec<TreeBlob>,
+    pub dirty_blobs: HashMap<String, Vec<u8>>,
+    pub dirty_paths: HashSet<String>,
+    pub total_dirty_files: usize,
+}
+
+impl TreeSnapshot {
+    /// Read raw file bytes from the in-memory dirty map first, falling back to the Git ODB.
+    pub fn read_blob_bytes(&self, repo: &GitRepo, oid: &str) -> Result<Vec<u8>> {
+        if let Some(bytes) = self.dirty_blobs.get(oid) {
+            return Ok(bytes.clone());
+        }
+        repo.read_blob(oid)
+    }
 }
 
 /// Pure-Rust Git repository wrapper backed by `gitoxide` (`gix`).
@@ -390,6 +440,231 @@ impl GitRepo {
     /// Read raw object bytes for a Git blob OID hex string directly from the object database.
     pub fn read_blob(&self, oid_hex: &str) -> Result<Vec<u8>> {
         Self::read_blob_from(&self.repo, oid_hex)
+    }
+
+    /// Compute the exact Git SHA-1 blob OID (`"blob <len>\0" || bytes`) in memory.
+    pub fn compute_git_blob_oid(bytes: &[u8]) -> String {
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, bytes)
+            .expect("sha1 blob hash")
+            .to_string()
+    }
+
+    /// Inspect modified, renamed, untracked (non-ignored), and deleted working-tree paths.
+    pub fn worktree_status(&self) -> Result<WorktreeStatus> {
+        let out = Command::new("git")
+            .current_dir(&self.root_dir)
+            .args([
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+            ])
+            .output()
+            .with_context(|| {
+                format!(
+                    "failed to run `git status --porcelain=v1 -z` in {}",
+                    self.root_dir.display()
+                )
+            })?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "git status failed in {}: {}",
+                self.root_dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+
+        let mut modified_set: BTreeMap<String, ()> = BTreeMap::new();
+        let mut deleted_set: BTreeMap<String, ()> = BTreeMap::new();
+        let parts: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
+        let mut idx = 0usize;
+        while idx < parts.len() {
+            let rec = parts[idx];
+            idx += 1;
+            if rec.len() < 4 || rec[2] != b' ' {
+                continue;
+            }
+            let x = rec[0] as char;
+            let y = rec[1] as char;
+            let raw_path = String::from_utf8_lossy(&rec[3..]).replace('\\', "/");
+            if x == 'R' || y == 'R' || x == 'C' || y == 'C' {
+                if idx < parts.len() {
+                    let orig = String::from_utf8_lossy(parts[idx]).replace('\\', "/");
+                    idx += 1;
+                    if (x == 'R' || y == 'R') && !orig.is_empty() {
+                        deleted_set.insert(orig, ());
+                    }
+                }
+            }
+            if raw_path.is_empty() {
+                continue;
+            }
+            if raw_path.ends_with('/') {
+                continue;
+            }
+            let abs = self.root_dir.join(&raw_path);
+            if abs.is_file() {
+                modified_set.insert(raw_path, ());
+            } else {
+                deleted_set.insert(raw_path, ());
+            }
+        }
+
+        Ok(WorktreeStatus {
+            modified_or_untracked: modified_set.into_keys().collect(),
+            deleted: deleted_set.into_keys().collect(),
+        })
+    }
+
+    pub fn has_dirty_worktree(&self) -> Result<bool> {
+        let st = self.worktree_status()?;
+        Ok(!st.modified_or_untracked.is_empty() || !st.deleted.is_empty())
+    }
+
+    /// Collect Git repository health metrics for `lat status`.
+    pub fn git_health(&self) -> Result<GitHealth> {
+        let branch = self
+            .repo
+            .head_name()
+            .ok()
+            .flatten()
+            .map(|n| n.shorten().to_string())
+            .unwrap_or_else(|| "DETACHED".to_string());
+        let head_sha = self
+            .repo
+            .head_id()
+            .ok()
+            .map(|id| id.to_string().chars().take(7).collect())
+            .unwrap_or_else(|| "NONE".to_string());
+        let st = self.worktree_status()?;
+        let dirty_files = st.modified_or_untracked.len() + st.deleted.len();
+
+        let exclude_path = self.common_git_dir.join("info").join("exclude");
+        let exclude_configured = if exclude_path.exists() {
+            fs::read_to_string(&exclude_path)
+                .map(|txt| {
+                    txt.lines().any(|line| {
+                        let trimmed = line.trim();
+                        trimmed == ".lattice" || trimmed == ".lattice/" || trimmed == "/.lattice/"
+                    })
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
+        let mut hooks = Vec::new();
+        for name in ["post-commit", "post-checkout"] {
+            let p = self.common_git_dir.join("hooks").join(name);
+            let status = if p.exists()
+                && fs::read_to_string(&p)
+                    .map(|s| s.contains("# lattice-auto-index"))
+                    .unwrap_or(false)
+            {
+                "installed"
+            } else {
+                "missing"
+            };
+            hooks.push(HookStatusInfo {
+                name: name.to_string(),
+                path: p.display().to_string(),
+                status: status.to_string(),
+            });
+        }
+
+        Ok(GitHealth {
+            repo_root: self.root_dir.display().to_string(),
+            branch,
+            head_sha,
+            dirty_files,
+            exclude_configured,
+            hooks,
+        })
+    }
+
+    /// Resolve an active snapshot:
+    /// - When `no_worktree` is true: pure `rev.unwrap_or("HEAD")`.
+    /// - When `worktree` is true: `rev.unwrap_or("HEAD")` overlaid with dirty working-tree files in memory.
+    /// - Otherwise: include dirty worktree automatically when `rev.is_none()`.
+    pub fn resolve_snapshot(
+        &self,
+        rev: Option<&str>,
+        worktree: bool,
+        no_worktree: bool,
+    ) -> Result<TreeSnapshot> {
+        let base_rev = rev.unwrap_or("HEAD");
+        let use_worktree = if no_worktree {
+            false
+        } else if worktree {
+            true
+        } else {
+            rev.is_none()
+        };
+
+        let base_blobs = self.list_source_blobs(base_rev)?;
+        let mut by_path: BTreeMap<String, TreeBlob> = BTreeMap::new();
+        for b in base_blobs {
+            by_path.insert(b.path.clone(), b);
+        }
+
+        let mut dirty_blobs = HashMap::new();
+        let mut dirty_paths = HashSet::new();
+        let mut total_dirty_files = 0usize;
+        let mut deleted_supported = 0usize;
+
+        if use_worktree {
+            let st = self.worktree_status()?;
+            total_dirty_files = st.modified_or_untracked.len() + st.deleted.len();
+
+            for del_path in st.deleted {
+                if by_path.remove(&del_path).is_some() {
+                    deleted_supported += 1;
+                }
+            }
+
+            for path in st.modified_or_untracked {
+                let Some(language) = Self::language_for_path(&path) else {
+                    continue;
+                };
+                let abs = self.root_dir.join(&path);
+                let Ok(bytes) = fs::read(&abs) else {
+                    continue;
+                };
+                let oid = Self::compute_git_blob_oid(&bytes);
+                let changed = by_path
+                    .get(&path)
+                    .map(|existing| existing.oid != oid)
+                    .unwrap_or(true);
+                if changed {
+                    dirty_paths.insert(path.clone());
+                    dirty_blobs.insert(oid.clone(), bytes);
+                    by_path.insert(
+                        path.clone(),
+                        TreeBlob {
+                            path,
+                            oid,
+                            language,
+                        },
+                    );
+                }
+            }
+        }
+
+        let label = if use_worktree && (!dirty_paths.is_empty() || deleted_supported > 0) {
+            format!("{base_rev}+worktree")
+        } else {
+            base_rev.to_string()
+        };
+
+        Ok(TreeSnapshot {
+            label,
+            base_rev: base_rev.to_string(),
+            includes_worktree: use_worktree,
+            blobs: by_path.into_values().collect(),
+            dirty_blobs,
+            dirty_paths,
+            total_dirty_files,
+        })
     }
 }
 

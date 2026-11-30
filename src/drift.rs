@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::IsTerminal;
 use std::path::Path;
 use std::time::Instant;
@@ -13,8 +13,10 @@ use crate::embed::{
     DeterministicFeatureHasherEmbedder, Embedder, QuantizedVec, cosine_similarity_i8,
     quantize_f32_to_i8,
 };
-use crate::git::{GitRepo, HookInstallResult, SourceChange, TreeBlob};
-use crate::store::{BlobWriteEntry, FlatQuantizedVectors, RawQueryResult, Store, StoredSymbol};
+use crate::git::{GitHealth, GitRepo, HookInstallResult, SourceChange, TreeBlob};
+use crate::store::{
+    BlobWriteEntry, FlatQuantizedVectors, RawQueryResult, Store, StoredEdge, StoredSymbol,
+};
 
 const CROSS_FILE_MOVE_EDIT_THRESHOLD: f32 = 0.75;
 const TWO_STAGE_CANDIDATE_LIMIT: usize = 256;
@@ -74,10 +76,17 @@ pub struct DriftReport {
 #[derive(Debug, Clone)]
 pub struct QueryOptions {
     pub rev: String,
+    pub explicit_rev: bool,
+    pub worktree: bool,
+    pub no_worktree: bool,
     pub top_k: usize,
     pub full_index: bool,
     pub no_tests: bool,
     pub include_tests: bool,
+    pub path: Option<String>,
+    pub kind: Option<String>,
+    pub include_source: bool,
+    pub max_tokens: usize,
     pub verbose: bool,
 }
 
@@ -85,10 +94,17 @@ impl Default for QueryOptions {
     fn default() -> Self {
         Self {
             rev: "HEAD".to_string(),
+            explicit_rev: false,
+            worktree: false,
+            no_worktree: false,
             top_k: 10,
             full_index: false,
             no_tests: false,
             include_tests: false,
+            path: None,
+            kind: None,
+            include_source: false,
+            max_tokens: 4000,
             verbose: false,
         }
     }
@@ -107,6 +123,8 @@ pub struct QueryHit {
     pub is_test: bool,
     pub imports: Vec<String>,
     pub neighbor_files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +138,8 @@ pub struct QueryReport {
     pub blobs_parsed: usize,
     pub blobs_cached: usize,
     pub parse_errors: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_tokens_used: Option<usize>,
     pub results: Vec<QueryHit>,
 }
 
@@ -164,13 +184,17 @@ struct ParsedBlobsState {
     blobs_cached: usize,
     parse_errors: usize,
     symbols_by_oid: HashMap<String, Vec<StoredSymbol>>,
+    ephemeral_edges: HashMap<String, Vec<StoredEdge>>,
+    ephemeral_imports: HashMap<String, Vec<String>>,
     embed_texts: HashMap<String, String>,
     local_vecs: Vec<(String, QuantizedVec)>,
 }
 
 struct ParsedWorkerOutput {
+    is_dirty: bool,
     entry: BlobWriteEntry,
     stored_syms: Vec<StoredSymbol>,
+    ephemeral_edges: Vec<StoredEdge>,
     local_vecs: Vec<(String, QuantizedVec)>,
     embed_texts: Vec<(String, String)>,
 }
@@ -195,10 +219,117 @@ fn adjust_test_score(raw_score: f32, is_test: bool, include_tests: bool) -> f32 
     }
 }
 
+fn normalize_path_prefix(prefix: &str) -> String {
+    let p = prefix.trim().replace('\\', "/");
+    p.strip_prefix("./").unwrap_or(&p).trim_end_matches('/').to_string()
+}
+
+pub(crate) fn matches_path_prefix(path: &str, filter: Option<&str>) -> bool {
+    let Some(raw) = filter else {
+        return true;
+    };
+    let clean = normalize_path_prefix(raw);
+    if clean.is_empty() {
+        return true;
+    }
+    path == clean || path.starts_with(&format!("{clean}/")) || path.starts_with(&clean)
+}
+
+pub(crate) fn matches_kind_filter(kind: &str, filter: Option<&str>) -> bool {
+    let Some(raw) = filter else {
+        return true;
+    };
+    let wanted: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return true;
+    }
+    let k = kind.to_ascii_lowercase();
+    wanted.iter().any(|w| w == &k)
+}
+
+#[inline]
+pub(crate) fn estimate_tokens(text: &str) -> usize {
+    (text.len() + 3) / 4
+}
+
+fn read_cached_blob<'a>(
+    repo: &GitRepo,
+    dirty_blobs: &HashMap<String, Vec<u8>>,
+    cache: &'a mut HashMap<String, Vec<u8>>,
+    oid: &str,
+) -> Option<&'a [u8]> {
+    if !cache.contains_key(oid) {
+        if let Some(bytes) = dirty_blobs.get(oid) {
+            cache.insert(oid.to_string(), bytes.clone());
+        } else if let Ok(bytes) = repo.read_blob(oid) {
+            cache.insert(oid.to_string(), bytes);
+        }
+    }
+    cache.get(oid).map(Vec::as_slice)
+}
+
+fn extract_source_with_budget(
+    repo: &GitRepo,
+    dirty_blobs: &HashMap<String, Vec<u8>>,
+    cache: &mut HashMap<String, Vec<u8>>,
+    oid: &str,
+    start_line: usize,
+    end_line: usize,
+    tokens_used: &mut usize,
+    max_tokens: usize,
+) -> Option<String> {
+    if max_tokens > 0 && *tokens_used >= max_tokens {
+        return None;
+    }
+    let bytes = read_cached_blob(repo, dirty_blobs, cache, oid)?;
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() || start_line == 0 {
+        return None;
+    }
+    let idx0 = start_line.saturating_sub(1).min(lines.len());
+    let idx1 = end_line.max(start_line).min(lines.len());
+    if idx0 >= idx1 {
+        return None;
+    }
+    let snippet = lines[idx0..idx1].join("\n");
+    let toks = estimate_tokens(&snippet);
+    if max_tokens == 0 || *tokens_used + toks <= max_tokens {
+        *tokens_used += toks;
+        return Some(snippet);
+    }
+    let remaining_toks = max_tokens.saturating_sub(*tokens_used);
+    if remaining_toks < 16 {
+        return None;
+    }
+    let max_bytes = remaining_toks * 4;
+    let mut truncated = String::new();
+    for line in &lines[idx0..idx1] {
+        if truncated.len() + line.len() + 24 > max_bytes {
+            break;
+        }
+        if !truncated.is_empty() {
+            truncated.push('\n');
+        }
+        truncated.push_str(line);
+    }
+    if truncated.is_empty() {
+        return None;
+    }
+    truncated.push_str("\n// ... [truncated at --max-tokens budget]");
+    *tokens_used += estimate_tokens(&truncated);
+    Some(truncated)
+}
+
 fn ensure_blobs_parsed(
     repo: &GitRepo,
     store: &mut Store,
     blob_refs: &[BlobRef],
+    dirty_blobs: &HashMap<String, Vec<u8>>,
     fused_local_embedder: Option<&dyn Embedder>,
     keep_embed_texts: bool,
 ) -> Result<ParsedBlobsState> {
@@ -233,6 +364,8 @@ fn ensure_blobs_parsed(
     } else {
         HashMap::new()
     };
+    let mut ephemeral_edges: HashMap<String, Vec<StoredEdge>> = HashMap::new();
+    let mut ephemeral_imports: HashMap<String, Vec<String>> = HashMap::new();
 
     let mut local_vecs: Vec<(String, QuantizedVec)> = Vec::new();
     let mut seen_new_norms: HashSet<String> = HashSet::new();
@@ -246,7 +379,11 @@ fn ensure_blobs_parsed(
                 .map_init(
                     || sync_repo.to_thread_local(),
                     |local_repo, (oid, path, lang)| {
-                        let bytes = GitRepo::read_blob_from(local_repo, oid)?;
+                        let (is_dirty, bytes) = if let Some(b) = dirty_blobs.get(oid) {
+                            (true, b.clone())
+                        } else {
+                            (false, GitRepo::read_blob_from(local_repo, oid)?)
+                        };
                         let parsed = parse_blob_thread_local_with_path(lang, path, &bytes)?;
                         let had_errors = parsed.had_errors;
 
@@ -264,6 +401,23 @@ fn ensure_blobs_parsed(
                                 is_test: s.is_test,
                             })
                             .collect();
+
+                        let ephemeral_edges = if is_dirty {
+                            parsed
+                                .edges
+                                .iter()
+                                .map(|e| StoredEdge {
+                                    blob_oid: oid.clone(),
+                                    src_symbol: e.src_symbol.clone(),
+                                    src_start_line: e.src_start_line,
+                                    dst_symbol: e.dst_symbol.clone(),
+                                    edge_kind: e.edge_kind.clone(),
+                                    confidence: e.confidence,
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
 
                         let mut worker_vecs = Vec::new();
                         let mut worker_texts = Vec::new();
@@ -296,8 +450,10 @@ fn ensure_blobs_parsed(
                         }
 
                         Ok(ParsedWorkerOutput {
+                            is_dirty,
                             entry,
                             stored_syms,
+                            ephemeral_edges,
                             local_vecs: worker_vecs,
                             embed_texts: worker_texts,
                         })
@@ -320,7 +476,12 @@ fn ensure_blobs_parsed(
                 for (nh, txt) in out.embed_texts {
                     embed_texts.entry(nh).or_insert(txt);
                 }
-                write_entries.push(out.entry);
+                if out.is_dirty {
+                    ephemeral_edges.insert(out.entry.blob_oid.clone(), out.ephemeral_edges);
+                    ephemeral_imports.insert(out.entry.blob_oid.clone(), out.entry.imports);
+                } else {
+                    write_entries.push(out.entry);
+                }
             }
 
             write_entries.sort_by(|a, b| a.blob_oid.cmp(&b.blob_oid));
@@ -333,6 +494,8 @@ fn ensure_blobs_parsed(
         blobs_cached,
         parse_errors,
         symbols_by_oid,
+        ephemeral_edges,
+        ephemeral_imports,
         embed_texts,
         local_vecs,
     })
@@ -342,6 +505,7 @@ fn hydrate_missing_embed_texts(
     repo: &GitRepo,
     missing_norms: &[String],
     norm_to_blob: &HashMap<String, (String, String, &'static str)>,
+    dirty_blobs: &HashMap<String, Vec<u8>>,
     embed_texts: &mut HashMap<String, String>,
 ) -> Result<()> {
     let mut blobs_to_reparse: HashMap<String, (String, &'static str)> = HashMap::new();
@@ -368,7 +532,11 @@ fn hydrate_missing_embed_texts(
         .map_init(
             || sync_repo.to_thread_local(),
             |local_repo, (oid, path, lang)| {
-                let bytes = GitRepo::read_blob_from(local_repo, &oid)?;
+                let bytes = if let Some(b) = dirty_blobs.get(&oid) {
+                    b.clone()
+                } else {
+                    GitRepo::read_blob_from(local_repo, &oid)?
+                };
                 let parsed = parse_blob_thread_local_with_path(lang, &path, &bytes)?;
                 Ok(parsed
                     .symbols
@@ -388,11 +556,14 @@ fn hydrate_missing_embed_texts(
 }
 
 /// Ensure all requested `norm_hashes` have quantized vectors for a fast local embedder.
+/// Vectors whose `norm_hash` only exists in dirty worktree blobs are kept in memory without writing to SQLite.
 fn ensure_local_vectors(
     repo: &GitRepo,
     store: &mut Store,
     embedder: &dyn Embedder,
     norm_to_blob: &HashMap<String, (String, String, &'static str)>,
+    dirty_blobs: &HashMap<String, Vec<u8>>,
+    committed_norms: &HashSet<String>,
     mut in_mem_vecs: Vec<(String, QuantizedVec)>,
     embed_texts: &mut HashMap<String, String>,
 ) -> Result<FlatQuantizedVectors> {
@@ -412,7 +583,14 @@ fn ensure_local_vectors(
     if !in_mem_vecs.is_empty() {
         in_mem_vecs.sort_by(|a, b| a.0.cmp(&b.0));
         let dims = in_mem_vecs[0].1.data.len();
-        store.put_quantized_vectors_batch(embedder.model_id(), dims, &in_mem_vecs)?;
+        let persist: Vec<(String, QuantizedVec)> = in_mem_vecs
+            .iter()
+            .filter(|(nh, _)| committed_norms.contains(nh))
+            .cloned()
+            .collect();
+        if !persist.is_empty() {
+            store.put_quantized_vectors_batch(embedder.model_id(), dims, &persist)?;
+        }
         for (nh, qv) in in_mem_vecs {
             vectors.insert_owned(nh, qv);
         }
@@ -425,7 +603,7 @@ fn ensure_local_vectors(
         .collect();
 
     if !missing_norms.is_empty() {
-        hydrate_missing_embed_texts(repo, &missing_norms, norm_to_blob, embed_texts)?;
+        hydrate_missing_embed_texts(repo, &missing_norms, norm_to_blob, dirty_blobs, embed_texts)?;
         let mut new_qvecs: Vec<(String, QuantizedVec)> = missing_norms
             .into_par_iter()
             .map(|nh| {
@@ -436,7 +614,14 @@ fn ensure_local_vectors(
             .collect::<Result<Vec<_>>>()?;
         new_qvecs.sort_by(|a, b| a.0.cmp(&b.0));
         let dims = new_qvecs[0].1.data.len();
-        store.put_quantized_vectors_batch(embedder.model_id(), dims, &new_qvecs)?;
+        let persist: Vec<(String, QuantizedVec)> = new_qvecs
+            .iter()
+            .filter(|(nh, _)| committed_norms.contains(nh))
+            .cloned()
+            .collect();
+        if !persist.is_empty() {
+            store.put_quantized_vectors_batch(embedder.model_id(), dims, &persist)?;
+        }
         for (nh, qv) in new_qvecs {
             vectors.insert_owned(nh, qv);
         }
@@ -445,13 +630,16 @@ fn ensure_local_vectors(
     Ok(vectors)
 }
 
-/// Incrementally embed missing `norm_hashes` in chunks of 64, committing each batch immediately to SQLite.
+/// Incrementally embed missing `norm_hashes` in chunks of 64, committing committed norms to SQLite
+/// while keeping dirty-only worktree norms strictly in memory.
 fn embed_missing_incrementally(
     repo: &GitRepo,
     store: &mut Store,
     embedder: &dyn Embedder,
     missing_norms: &[String],
     norm_to_blob: &HashMap<String, (String, String, &'static str)>,
+    dirty_blobs: &HashMap<String, Vec<u8>>,
+    committed_norms: &HashSet<String>,
     embed_texts: &mut HashMap<String, String>,
     verbose: bool,
     mut collect_into: Option<&mut FlatQuantizedVectors>,
@@ -460,7 +648,7 @@ fn embed_missing_incrementally(
         return Ok((0, embedder.dims()));
     }
 
-    hydrate_missing_embed_texts(repo, missing_norms, norm_to_blob, embed_texts)?;
+    hydrate_missing_embed_texts(repo, missing_norms, norm_to_blob, dirty_blobs, embed_texts)?;
 
     let total = missing_norms.len();
     let show_progress = total > 128 && (verbose || std::io::stderr().is_terminal());
@@ -478,11 +666,18 @@ fn embed_missing_incrementally(
         }
         active_dims = embedded[0].len();
         let mut batch_qvecs: Vec<(String, QuantizedVec)> = Vec::with_capacity(chunk.len());
+        let mut persist_qvecs: Vec<(String, QuantizedVec)> = Vec::with_capacity(chunk.len());
         for (nh, vec) in chunk.iter().zip(embedded.into_iter()) {
-            batch_qvecs.push((nh.clone(), quantize_f32_to_i8(&vec)));
+            let qv = quantize_f32_to_i8(&vec);
+            if committed_norms.contains(nh) {
+                persist_qvecs.push((nh.clone(), qv.clone()));
+            }
+            batch_qvecs.push((nh.clone(), qv));
         }
 
-        store.put_quantized_vectors_batch(embedder.model_id(), active_dims, &batch_qvecs)?;
+        if !persist_qvecs.is_empty() {
+            store.put_quantized_vectors_batch(embedder.model_id(), active_dims, &persist_qvecs)?;
+        }
         if let Some(ref mut out) = collect_into {
             for (nh, qv) in batch_qvecs {
                 out.insert_owned(nh, qv);
@@ -497,21 +692,30 @@ fn embed_missing_incrementally(
     Ok((done, active_dims))
 }
 
-fn build_norm_to_blob(
+fn build_norm_to_blob_and_committed(
     tree_blobs: &[TreeBlob],
     symbols_by_oid: &HashMap<String, Vec<StoredSymbol>>,
-) -> HashMap<String, (String, String, &'static str)> {
+    dirty_blobs: &HashMap<String, Vec<u8>>,
+) -> (
+    HashMap<String, (String, String, &'static str)>,
+    HashSet<String>,
+) {
     let mut norm_to_blob: HashMap<String, (String, String, &'static str)> = HashMap::new();
+    let mut committed_norms: HashSet<String> = HashSet::new();
     for b in tree_blobs {
+        let is_dirty = dirty_blobs.contains_key(&b.oid);
         if let Some(syms) = symbols_by_oid.get(&b.oid) {
             for s in syms {
+                if !is_dirty {
+                    committed_norms.insert(s.norm_hash.clone());
+                }
                 norm_to_blob
                     .entry(s.norm_hash.clone())
                     .or_insert_with(|| (b.oid.clone(), b.path.clone(), b.language));
             }
         }
     }
-    norm_to_blob
+    (norm_to_blob, committed_norms)
 }
 
 /// Initialize `.lattice/`, update `<common_git_dir>/info/exclude`, eagerly warm `.lattice/index.db`,
@@ -574,7 +778,24 @@ pub fn run_index(
     rev: &str,
     verbose: bool,
 ) -> Result<IndexReport> {
-    let tree_blobs = repo.list_source_blobs(rev)?;
+    run_index_with_options(repo, store, embedder, Some(rev), false, true, verbose)
+}
+
+/// Eagerly parse and embed committed symbols into `.lattice/index.db`; when `worktree` is active,
+/// dirty worktree files are parsed/embedded in memory without writing orphan dirty rows to SQLite.
+pub fn run_index_with_options(
+    repo: &GitRepo,
+    store: &mut Store,
+    embedder: &dyn Embedder,
+    rev: Option<&str>,
+    worktree: bool,
+    no_worktree: bool,
+    verbose: bool,
+) -> Result<IndexReport> {
+    // When `rev` is omitted on `lat index`, keep indexing committed `HEAD` unless `--worktree` is explicitly requested.
+    let use_worktree = !no_worktree && worktree;
+    let snapshot = repo.resolve_snapshot(rev, use_worktree, !use_worktree)?;
+    let tree_blobs = &snapshot.blobs;
     let total_files = tree_blobs.len();
     let blob_refs: Vec<BlobRef> = tree_blobs
         .iter()
@@ -590,17 +811,22 @@ pub fn run_index(
         repo,
         store,
         &blob_refs,
+        &snapshot.dirty_blobs,
         is_local.then_some(embedder),
         !is_local,
     )?;
-    ensure_blob_edges_indexed(repo, store, &blob_refs)?;
+    ensure_blob_edges_indexed(repo, store, &blob_refs, &snapshot.dirty_blobs)?;
 
     let total_symbols: usize = tree_blobs
         .iter()
         .filter_map(|b| parsed.symbols_by_oid.get(&b.oid))
         .map(Vec::len)
         .sum();
-    let norm_to_blob = build_norm_to_blob(&tree_blobs, &parsed.symbols_by_oid);
+    let (norm_to_blob, committed_norms) = build_norm_to_blob_and_committed(
+        tree_blobs,
+        &parsed.symbols_by_oid,
+        &snapshot.dirty_blobs,
+    );
     let all_norms: Vec<String> = norm_to_blob.keys().cloned().collect();
 
     let (vectors_embedded, vectors_cached, dims) = if is_local {
@@ -609,6 +835,8 @@ pub fn run_index(
             store,
             embedder,
             &norm_to_blob,
+            &snapshot.dirty_blobs,
+            &committed_norms,
             parsed.local_vecs,
             &mut parsed.embed_texts,
         )?;
@@ -639,6 +867,8 @@ pub fn run_index(
             embedder,
             &missing_norms,
             &norm_to_blob,
+            &snapshot.dirty_blobs,
+            &committed_norms,
             &mut parsed.embed_texts,
             verbose,
             None,
@@ -649,7 +879,7 @@ pub fn run_index(
     store.checkpoint();
 
     Ok(IndexReport {
-        rev: rev.to_string(),
+        rev: snapshot.label,
         model_id: embedder.model_id().to_string(),
         dims,
         total_files,
@@ -663,15 +893,27 @@ pub fn run_index(
 }
 
 /// Execute a read-only SQL query against `.lattice/index.db` with `TEMP.rev_files`
-/// populated for `<rev>`.
+/// populated from the resolved snapshot (`--rev` / `--worktree`).
 pub fn run_raw_query(
     repo: &GitRepo,
     db_path: &Path,
     sql: &str,
     rev: &str,
 ) -> Result<RawQueryResult> {
-    let blobs = repo.list_source_blobs(rev)?;
-    let rev_files: Vec<(String, String, &'static str)> = blobs
+    run_raw_query_with_options(repo, db_path, sql, Some(rev), false, true)
+}
+
+pub fn run_raw_query_with_options(
+    repo: &GitRepo,
+    db_path: &Path,
+    sql: &str,
+    rev: Option<&str>,
+    worktree: bool,
+    no_worktree: bool,
+) -> Result<RawQueryResult> {
+    let snapshot = repo.resolve_snapshot(rev, worktree, no_worktree)?;
+    let rev_files: Vec<(String, String, &'static str)> = snapshot
+        .blobs
         .into_iter()
         .map(|b| (b.path, b.oid, b.language))
         .collect();
@@ -701,7 +943,13 @@ pub fn run_query(
         (dims, qv)
     };
 
-    let tree_blobs = repo.list_source_blobs(&opts.rev)?;
+    let rev_arg = if opts.explicit_rev || opts.rev != "HEAD" {
+        Some(opts.rev.as_str())
+    } else {
+        None
+    };
+    let snapshot = repo.resolve_snapshot(rev_arg, opts.worktree, opts.no_worktree)?;
+    let tree_blobs = &snapshot.blobs;
     let total_files = tree_blobs.len();
     let blob_refs: Vec<BlobRef> = tree_blobs
         .iter()
@@ -724,17 +972,22 @@ pub fn run_query(
         repo,
         store,
         &blob_refs,
+        &snapshot.dirty_blobs,
         fused_embedder,
         !is_local && opts.full_index,
     )?;
 
     let mut total_symbols = 0usize;
-    for b in &tree_blobs {
+    for b in tree_blobs {
         if let Some(syms) = parsed.symbols_by_oid.get(&b.oid) {
             total_symbols += syms.len();
         }
     }
-    let norm_to_blob = build_norm_to_blob(&tree_blobs, &parsed.symbols_by_oid);
+    let (norm_to_blob, committed_norms) = build_norm_to_blob_and_committed(
+        tree_blobs,
+        &parsed.symbols_by_oid,
+        &snapshot.dirty_blobs,
+    );
 
     struct Candidate<'a> {
         score: f32,
@@ -749,6 +1002,8 @@ pub fn run_query(
             store,
             embedder,
             &norm_to_blob,
+            &snapshot.dirty_blobs,
+            &committed_norms,
             parsed.local_vecs,
             &mut parsed.embed_texts,
         )?;
@@ -767,10 +1022,16 @@ pub fn run_query(
             .collect();
 
         let mut cands = Vec::with_capacity(total_symbols);
-        for b in &tree_blobs {
+        for b in tree_blobs {
+            if !matches_path_prefix(&b.path, opts.path.as_deref()) {
+                continue;
+            }
             let path_test = is_test_path(&b.path);
             if let Some(syms) = parsed.symbols_by_oid.get(&b.oid) {
                 for s in syms {
+                    if !matches_kind_filter(&s.kind, opts.kind.as_deref()) {
+                        continue;
+                    }
                     let sym_is_test = s.is_test || path_test;
                     if opts.no_tests && sym_is_test {
                         continue;
@@ -808,6 +1069,8 @@ pub fn run_query(
                     embedder,
                     &missing_norms,
                     &norm_to_blob,
+                    &snapshot.dirty_blobs,
+                    &committed_norms,
                     &mut parsed.embed_texts,
                     opts.verbose,
                     Some(&mut vectors),
@@ -829,10 +1092,16 @@ pub fn run_query(
                 .collect();
 
             let mut cands = Vec::with_capacity(total_symbols);
-            for b in &tree_blobs {
+            for b in tree_blobs {
+                if !matches_path_prefix(&b.path, opts.path.as_deref()) {
+                    continue;
+                }
                 let path_test = is_test_path(&b.path);
                 if let Some(syms) = parsed.symbols_by_oid.get(&b.oid) {
                     for s in syms {
+                        if !matches_kind_filter(&s.kind, opts.kind.as_deref()) {
+                            continue;
+                        }
                         let sym_is_test = s.is_test || path_test;
                         if opts.no_tests && sym_is_test {
                             continue;
@@ -858,6 +1127,8 @@ pub fn run_query(
                 store,
                 lex,
                 &norm_to_blob,
+                &snapshot.dirty_blobs,
+                &committed_norms,
                 parsed.local_vecs,
                 &mut parsed.embed_texts,
             )?;
@@ -877,17 +1148,26 @@ pub fn run_query(
                 .collect();
 
             // Weight down test-only norms in Stage 1 so production symbols enter the 256-candidate pool.
+            let mut norm_eligible: HashSet<&str> = HashSet::new();
             let mut norm_is_prod: HashSet<&str> = HashSet::new();
-            for b in &tree_blobs {
+            for b in tree_blobs {
+                if !matches_path_prefix(&b.path, opts.path.as_deref()) {
+                    continue;
+                }
                 let path_test = is_test_path(&b.path);
                 if let Some(syms) = parsed.symbols_by_oid.get(&b.oid) {
                     for s in syms {
+                        if !matches_kind_filter(&s.kind, opts.kind.as_deref()) {
+                            continue;
+                        }
+                        norm_eligible.insert(s.norm_hash.as_str());
                         if !(s.is_test || path_test) {
                             norm_is_prod.insert(s.norm_hash.as_str());
                         }
                     }
                 }
             }
+            norm_best.retain(|(nh, _)| norm_eligible.contains(nh));
             if opts.no_tests {
                 norm_best.retain(|(nh, _)| norm_is_prod.contains(nh));
             } else if !opts.include_tests {
@@ -927,6 +1207,8 @@ pub fn run_query(
                     embedder,
                     &cand_missing,
                     &norm_to_blob,
+                    &snapshot.dirty_blobs,
+                    &committed_norms,
                     &mut parsed.embed_texts,
                     opts.verbose,
                     Some(&mut neural_vecs),
@@ -935,10 +1217,16 @@ pub fn run_query(
 
             let cand_set: HashSet<&str> = cand_norms.iter().map(String::as_str).collect();
             let mut cands = Vec::new();
-            for b in &tree_blobs {
+            for b in tree_blobs {
+                if !matches_path_prefix(&b.path, opts.path.as_deref()) {
+                    continue;
+                }
                 let path_test = is_test_path(&b.path);
                 if let Some(syms) = parsed.symbols_by_oid.get(&b.oid) {
                     for s in syms {
+                        if !matches_kind_filter(&s.kind, opts.kind.as_deref()) {
+                            continue;
+                        }
                         if !cand_set.contains(s.norm_hash.as_str()) {
                             continue;
                         }
@@ -982,8 +1270,19 @@ pub fn run_query(
     candidates.truncate(k);
 
     let hit_oids: Vec<String> = candidates.iter().map(|c| c.blob.oid.clone()).collect();
-    let imports_by_oid = store.get_imports_for_blobs(&hit_oids)?;
-    let path_index = build_module_path_index(&tree_blobs);
+    let mut imports_by_oid = store.get_imports_for_blobs(&hit_oids)?;
+    for (oid, imps) in parsed.ephemeral_imports {
+        imports_by_oid.entry(oid).or_insert(imps);
+    }
+    let path_index = build_module_path_index(tree_blobs);
+
+    let mut blob_cache: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut tokens_used = 0usize;
+    let max_tokens = if opts.max_tokens == 0 {
+        4000
+    } else {
+        opts.max_tokens
+    };
 
     let mut results = Vec::with_capacity(candidates.len());
     for (idx, c) in candidates.into_iter().enumerate() {
@@ -992,6 +1291,20 @@ pub fn run_query(
             .cloned()
             .unwrap_or_default();
         let neighbor_files = resolve_neighbor_files(&c.blob.path, &imports, &path_index);
+        let source = if opts.include_source {
+            extract_source_with_budget(
+                repo,
+                &snapshot.dirty_blobs,
+                &mut blob_cache,
+                &c.blob.oid,
+                c.sym.start_line,
+                c.sym.end_line,
+                &mut tokens_used,
+                max_tokens,
+            )
+        } else {
+            None
+        };
         results.push(QueryHit {
             rank: idx + 1,
             score: c.score,
@@ -1004,12 +1317,13 @@ pub fn run_query(
             is_test: c.is_test,
             imports,
             neighbor_files,
+            source,
         });
     }
 
     Ok(QueryReport {
         query: query.to_string(),
-        rev: opts.rev.clone(),
+        rev: snapshot.label,
         model_id: embedder.model_id().to_string(),
         retrieval_mode,
         total_files,
@@ -1017,6 +1331,7 @@ pub fn run_query(
         blobs_parsed: parsed.blobs_parsed,
         blobs_cached: parsed.blobs_cached,
         parse_errors: parsed.parse_errors,
+        source_tokens_used: opts.include_source.then_some(tokens_used),
         results,
     })
 }
@@ -1029,8 +1344,87 @@ pub fn run_drift(
     embedder: &dyn Embedder,
     rev_range: &str,
 ) -> Result<DriftReport> {
-    let (rev_a, rev_b) = GitRepo::parse_rev_range(rev_range);
-    let changes = repo.diff_revs(&rev_a, &rev_b)?;
+    run_drift_with_options(repo, store, embedder, Some(rev_range), false, true)
+}
+
+/// Compute AST-level semantic drift with optional revision range and `--worktree` support.
+/// When `rev_range` is `None`: uses `HEAD..WORKTREE` when dirty (unless `no_worktree`), else `HEAD~1..HEAD`.
+pub fn run_drift_with_options(
+    repo: &GitRepo,
+    store: &mut Store,
+    embedder: &dyn Embedder,
+    rev_range: Option<&str>,
+    worktree: bool,
+    no_worktree: bool,
+) -> Result<DriftReport> {
+    let (rev_a, rev_b) = match rev_range {
+        None => {
+            if !no_worktree && (worktree || repo.has_dirty_worktree()?) {
+                ("HEAD".to_string(), "WORKTREE".to_string())
+            } else {
+                ("HEAD~1".to_string(), "HEAD".to_string())
+            }
+        }
+        Some(spec) => {
+            if !no_worktree && worktree && !spec.contains("..") {
+                (spec.to_string(), "WORKTREE".to_string())
+            } else {
+                GitRepo::parse_rev_range(spec)
+            }
+        }
+    };
+
+    let mut dirty_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+    let changes = if !no_worktree && rev_b.eq_ignore_ascii_case("WORKTREE") {
+        let base_blobs = repo.list_source_blobs(&rev_a)?;
+        let snapshot = repo.resolve_snapshot(Some("HEAD"), true, false)?;
+        dirty_blobs = snapshot.dirty_blobs;
+
+        let mut old_map: HashMap<String, TreeBlob> = HashMap::with_capacity(base_blobs.len());
+        for b in base_blobs {
+            old_map.insert(b.path.clone(), b);
+        }
+        let mut new_map: HashMap<String, TreeBlob> = HashMap::with_capacity(snapshot.blobs.len());
+        for b in snapshot.blobs {
+            new_map.insert(b.path.clone(), b);
+        }
+
+        let mut all_paths: Vec<String> = old_map
+            .keys()
+            .chain(new_map.keys())
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        all_paths.sort();
+
+        let mut diff_changes = Vec::new();
+        for p in all_paths {
+            match (old_map.get(&p), new_map.get(&p)) {
+                (Some(old_b), Some(new_b)) => {
+                    if old_b.oid != new_b.oid {
+                        diff_changes.push(SourceChange::Modified {
+                            path: p,
+                            old_oid: old_b.oid.clone(),
+                            new_oid: new_b.oid.clone(),
+                        });
+                    }
+                }
+                (None, Some(new_b)) => diff_changes.push(SourceChange::Added {
+                    path: p,
+                    new_oid: new_b.oid.clone(),
+                }),
+                (Some(old_b), None) => diff_changes.push(SourceChange::Deleted {
+                    path: p,
+                    old_oid: old_b.oid.clone(),
+                }),
+                (None, None) => {}
+            }
+        }
+        diff_changes
+    } else {
+        repo.diff_revs(&rev_a, &rev_b)?
+    };
     let files_changed = changes.len();
 
     let mut blob_refs = Vec::new();
@@ -1101,10 +1495,11 @@ pub fn run_drift(
         repo,
         store,
         &blob_refs,
+        &dirty_blobs,
         is_local.then_some(embedder),
         !is_local,
     )?;
-    ensure_blob_edges_indexed(repo, store, &blob_refs)?;
+    ensure_blob_edges_indexed(repo, store, &blob_refs, &dirty_blobs)?;
 
     let mut old_syms: Vec<SymOcc> = Vec::new();
     let mut new_syms: Vec<SymOcc> = Vec::new();
@@ -1188,7 +1583,11 @@ pub fn run_drift(
     }
 
     let mut norm_to_blob: HashMap<String, (String, String, &'static str)> = HashMap::new();
+    let mut committed_norms: HashSet<String> = HashSet::new();
     for occ in old_syms.iter().chain(new_syms.iter()) {
+        if !dirty_blobs.contains_key(&occ.oid) {
+            committed_norms.insert(occ.sym.norm_hash.clone());
+        }
         if let Some(lang) = GitRepo::language_for_path(&occ.path) {
             norm_to_blob
                 .entry(occ.sym.norm_hash.clone())
@@ -1202,6 +1601,8 @@ pub fn run_drift(
             store,
             embedder,
             &norm_to_blob,
+            &dirty_blobs,
+            &committed_norms,
             parsed.local_vecs,
             &mut parsed.embed_texts,
         )?
@@ -1223,6 +1624,8 @@ pub fn run_drift(
                 embedder,
                 &missing,
                 &norm_to_blob,
+                &dirty_blobs,
+                &committed_norms,
                 &mut parsed.embed_texts,
                 false,
                 Some(&mut vecs),
@@ -1233,7 +1636,7 @@ pub fn run_drift(
 
     store.checkpoint();
 
-    let mut blob_cache: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut blob_cache: HashMap<String, Vec<u8>> = dirty_blobs;
     let mut old_matched = vec![false; old_syms.len()];
     let mut new_matched = vec![false; new_syms.len()];
 
@@ -1851,16 +2254,30 @@ fn resolve_neighbor_files(
 #[derive(Debug, Clone)]
 pub struct BlastOptions {
     pub rev: String,
+    pub explicit_rev: bool,
+    pub worktree: bool,
+    pub no_worktree: bool,
     pub hops: usize,
     pub min_confidence: f32,
+    pub path: Option<String>,
+    pub kind: Option<String>,
+    pub include_source: bool,
+    pub max_tokens: usize,
 }
 
 impl Default for BlastOptions {
     fn default() -> Self {
         Self {
             rev: "HEAD".to_string(),
+            explicit_rev: false,
+            worktree: false,
+            no_worktree: false,
             hops: 2,
             min_confidence: 0.7,
+            path: None,
+            kind: None,
+            include_source: false,
+            max_tokens: 4000,
         }
     }
 }
@@ -1874,6 +2291,8 @@ pub struct BlastTargetSymbol {
     pub end_line: usize,
     pub signature: String,
     pub is_test: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1887,6 +2306,8 @@ pub struct BlastEdgeHit {
     pub hop: usize,
     pub confidence: f32,
     pub is_test: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1896,6 +2317,8 @@ pub struct BlastReport {
     pub hops: usize,
     pub min_confidence: f32,
     pub elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_tokens_used: Option<usize>,
     pub target_symbols: Vec<BlastTargetSymbol>,
     pub upstream_callers: Vec<BlastEdgeHit>,
     pub downstream_callees: Vec<BlastEdgeHit>,
@@ -1904,14 +2327,197 @@ pub struct BlastReport {
     pub config_links: Vec<BlastEdgeHit>,
 }
 
+#[derive(Debug, Clone)]
+pub struct StatusOptions {
+    pub rev: Option<String>,
+    pub worktree: bool,
+    pub no_worktree: bool,
+    pub no_ping: bool,
+}
+
+impl Default for StatusOptions {
+    fn default() -> Self {
+        Self {
+            rev: None,
+            worktree: false,
+            no_worktree: false,
+            no_ping: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PingReport {
+    pub status: String,
+    pub latency_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusReport {
+    pub git: GitHealth,
+    pub rev: String,
+    pub total_files: usize,
+    pub dirty_supported_files: usize,
+    pub languages: BTreeMap<String, usize>,
+    pub parsed_blobs: usize,
+    pub total_symbols: usize,
+    pub blob_edges: usize,
+    pub db_path: String,
+    pub db_exists: bool,
+    pub db_size_bytes: u64,
+    pub unique_symbols_for_embedding: usize,
+    pub embedded_symbols: usize,
+    pub embedding_coverage_pct: f64,
+    pub embedding_backend: String,
+    pub model_id: String,
+    pub dims: usize,
+    pub device_or_endpoint: String,
+    pub ping: PingReport,
+    pub tips: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MapOptions {
+    pub rev: Option<String>,
+    pub worktree: bool,
+    pub no_worktree: bool,
+    pub top: usize,
+    pub path: Option<String>,
+    pub kind: Option<String>,
+}
+
+impl Default for MapOptions {
+    fn default() -> Self {
+        Self {
+            rev: None,
+            worktree: false,
+            no_worktree: false,
+            top: 15,
+            path: None,
+            kind: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MapModuleSummary {
+    pub module: String,
+    pub files: usize,
+    pub symbols: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MapHubSymbol {
+    pub symbol_name: String,
+    pub kind: String,
+    pub path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub in_degree: usize,
+    pub caller_files: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MapSymbolEntry {
+    pub symbol_name: String,
+    pub kind: String,
+    pub path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub line_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MapReport {
+    pub rev: String,
+    pub elapsed_ms: f64,
+    pub total_files: usize,
+    pub total_symbols: usize,
+    pub total_edges: usize,
+    pub languages: BTreeMap<String, usize>,
+    pub top_modules: Vec<MapModuleSummary>,
+    pub hub_symbols: Vec<MapHubSymbol>,
+    pub entrypoints: Vec<MapSymbolEntry>,
+    pub largest_untested: Vec<MapSymbolEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TracePathOptions {
+    pub rev: Option<String>,
+    pub worktree: bool,
+    pub no_worktree: bool,
+    pub max_hops: usize,
+    pub min_confidence: f32,
+    pub path: Option<String>,
+    pub kind: Option<String>,
+    pub include_source: bool,
+    pub max_tokens: usize,
+}
+
+impl Default for TracePathOptions {
+    fn default() -> Self {
+        Self {
+            rev: None,
+            worktree: false,
+            no_worktree: false,
+            max_hops: 6,
+            min_confidence: 0.7,
+            path: None,
+            kind: None,
+            include_source: false,
+            max_tokens: 4000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TracePathHop {
+    pub step: usize,
+    pub from_symbol: String,
+    pub from_path: String,
+    pub from_start_line: usize,
+    pub from_end_line: usize,
+    pub edge_kind: String,
+    pub confidence: f32,
+    pub to_symbol: String,
+    pub to_path: String,
+    pub to_start_line: usize,
+    pub to_end_line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TracePathReport {
+    pub from_symbol: String,
+    pub to_symbol: String,
+    pub rev: String,
+    pub max_hops: usize,
+    pub min_confidence: f32,
+    pub found: bool,
+    pub hop_count: usize,
+    pub elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_tokens_used: Option<usize>,
+    pub hops: Vec<TracePathHop>,
+}
+
 fn ensure_blob_edges_indexed(
     repo: &GitRepo,
     store: &mut Store,
     blob_refs: &[BlobRef],
+    dirty_blobs: &HashMap<String, Vec<u8>>,
 ) -> Result<bool> {
     let mut unique_by_oid: HashMap<String, (String, &'static str)> =
         HashMap::with_capacity(blob_refs.len());
     for b in blob_refs {
+        if dirty_blobs.contains_key(&b.oid) {
+            continue;
+        }
         unique_by_oid
             .entry(b.oid.clone())
             .or_insert_with(|| (b.path.clone(), b.language));
@@ -1999,9 +2605,19 @@ fn read_symbol_signature(
         .unwrap_or_default()
 }
 
-/// Trace 1-to-3 hop upstream callers, downstream callees, implementations, covering tests,
-/// and config links for `symbol` in `opts.rev` using the indexed `blob_edges` graph.
+/// Backwards-compatible wrapper around `run_trace_radial`.
 pub fn run_blast(
+    repo: &GitRepo,
+    store: &mut Store,
+    symbol: &str,
+    opts: &BlastOptions,
+) -> Result<BlastReport> {
+    run_trace_radial(repo, store, symbol, opts)
+}
+
+/// Trace 1-to-3 hop upstream callers, downstream callees, implementations, covering tests,
+/// and config links for `symbol` using the resolved snapshot (`--rev` / `--worktree`).
+pub fn run_trace_radial(
     repo: &GitRepo,
     store: &mut Store,
     symbol: &str,
@@ -2009,7 +2625,13 @@ pub fn run_blast(
 ) -> Result<BlastReport> {
     let t0 = Instant::now();
     let hops = opts.hops.clamp(1, 3);
-    let tree_blobs = repo.list_source_blobs(&opts.rev)?;
+    let rev_arg = if opts.explicit_rev || opts.rev != "HEAD" {
+        Some(opts.rev.as_str())
+    } else {
+        None
+    };
+    let snapshot = repo.resolve_snapshot(rev_arg, opts.worktree, opts.no_worktree)?;
+    let tree_blobs = &snapshot.blobs;
     let blob_refs: Vec<BlobRef> = tree_blobs
         .iter()
         .map(|b| BlobRef {
@@ -2019,15 +2641,28 @@ pub fn run_blast(
         })
         .collect();
 
-    let parsed = ensure_blobs_parsed(repo, store, &blob_refs, None, false)?;
-    let edges_backfilled = ensure_blob_edges_indexed(repo, store, &blob_refs)?;
+    let parsed = ensure_blobs_parsed(
+        repo,
+        store,
+        &blob_refs,
+        &snapshot.dirty_blobs,
+        None,
+        false,
+    )?;
+    let edges_backfilled =
+        ensure_blob_edges_indexed(repo, store, &blob_refs, &snapshot.dirty_blobs)?;
 
     let mut allowed_oids: HashSet<String> = HashSet::with_capacity(tree_blobs.len());
     let mut oid_to_path: HashMap<&str, &str> = HashMap::with_capacity(tree_blobs.len());
-    for b in &tree_blobs {
+    for b in tree_blobs {
         allowed_oids.insert(b.oid.clone());
         oid_to_path.insert(b.oid.as_str(), b.path.as_str());
     }
+    let committed_oids: HashSet<String> = allowed_oids
+        .iter()
+        .filter(|oid| !snapshot.dirty_blobs.contains_key(*oid))
+        .cloned()
+        .collect();
 
     #[derive(Clone, Copy)]
     struct SymEntry<'a> {
@@ -2041,7 +2676,7 @@ pub fn run_blast(
     let mut by_bare: HashMap<String, Vec<SymEntry<'_>>> = HashMap::new();
     let mut all_entries: Vec<SymEntry<'_>> = Vec::new();
 
-    for b in &tree_blobs {
+    for b in tree_blobs {
         let path_test = is_test_path(&b.path);
         if let Some(syms) = parsed.symbols_by_oid.get(&b.oid) {
             for s in syms {
@@ -2095,7 +2730,14 @@ pub fn run_blast(
         }
     }
 
-    let mut blob_cache: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut blob_cache: HashMap<String, Vec<u8>> = snapshot.dirty_blobs.clone();
+    let max_tokens = if opts.max_tokens == 0 {
+        4000
+    } else {
+        opts.max_tokens
+    };
+    let mut tokens_used = 0usize;
+
     let mut target_symbols: Vec<BlastTargetSymbol> = targets
         .iter()
         .map(|t| BlastTargetSymbol {
@@ -2112,13 +2754,17 @@ pub fn run_blast(
                 t.sym.end_line,
             ),
             is_test: t.is_test,
+            source: None,
         })
         .collect();
     target_symbols.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.start_line.cmp(&b.start_line)));
 
     let all_oids_vec: Vec<String> = allowed_oids.iter().cloned().collect();
-    let imports_by_oid = store.get_imports_for_blobs(&all_oids_vec)?;
-    let path_index = build_module_path_index(&tree_blobs);
+    let mut imports_by_oid = store.get_imports_for_blobs(&all_oids_vec)?;
+    for (oid, imps) in &parsed.ephemeral_imports {
+        imports_by_oid.entry(oid.clone()).or_insert_with(|| imps.clone());
+    }
+    let path_index = build_module_path_index(tree_blobs);
 
     let caller_imports_target = |src_oid: &str, src_path: &str, target_path: &str| -> bool {
         if src_oid == target_path || src_path == target_path {
@@ -2183,8 +2829,17 @@ pub fn run_blast(
         }
         dst_names.sort();
         dst_names.dedup();
+        let dst_set: HashSet<&str> = dst_names.iter().map(String::as_str).collect();
 
-        let incoming = store.get_edges_by_dst(&dst_names, &allowed_oids)?;
+        let mut incoming = store.get_edges_by_dst(&dst_names, &committed_oids)?;
+        for edges in parsed.ephemeral_edges.values() {
+            for e in edges {
+                if dst_set.contains(e.dst_symbol.as_str()) {
+                    incoming.push(e.clone());
+                }
+            }
+        }
+
         for edge in incoming {
             let Some(src_path) = oid_to_path.get(edge.blob_oid.as_str()).copied() else {
                 continue;
@@ -2237,8 +2892,6 @@ pub fn run_blast(
                 edge.confidence
             } else if exact_match || bare_unique || imported_match {
                 1.0_f32.min(edge.confidence)
-            } else if !matching_targets.is_empty() {
-                0.75_f32.min(edge.confidence)
             } else {
                 0.75_f32.min(edge.confidence)
             };
@@ -2263,6 +2916,7 @@ pub fn run_blast(
                             hop,
                             confidence: conf,
                             is_test: true,
+                            source: None,
                         });
                     } else {
                         upstream_callers.push(BlastEdgeHit {
@@ -2275,6 +2929,7 @@ pub fn run_blast(
                             hop,
                             confidence: conf,
                             is_test: src_is_test,
+                            source: None,
                         });
                         if hop < hops && up_visited.insert(edge.src_symbol.clone()) {
                             let next_entries = by_exact
@@ -2296,6 +2951,7 @@ pub fn run_blast(
                         hop,
                         confidence: conf,
                         is_test: src_is_test,
+                        source: None,
                     });
                 }
                 "configures" => {
@@ -2309,6 +2965,7 @@ pub fn run_blast(
                         hop,
                         confidence: conf,
                         is_test: src_is_test,
+                        source: None,
                     });
                 }
                 _ => {}
@@ -2331,16 +2988,34 @@ pub fn run_blast(
             break;
         }
         let level_entries: Vec<SymEntry<'_>> = down_queue.drain(..).collect();
-        let src_keys: Vec<(String, String)> = level_entries
-            .iter()
-            .map(|e| (e.oid.to_string(), e.sym.symbol_name.clone()))
-            .collect();
+        let mut committed_src_keys: Vec<(String, String)> = Vec::new();
+        let mut dirty_src_set: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for e in &level_entries {
+            if snapshot.dirty_blobs.contains_key(e.oid) {
+                dirty_src_set
+                    .entry(e.oid)
+                    .or_default()
+                    .insert(e.sym.symbol_name.as_str());
+            } else {
+                committed_src_keys.push((e.oid.to_string(), e.sym.symbol_name.clone()));
+            }
+        }
         let src_lookup: HashMap<(String, String), SymEntry<'_>> = level_entries
             .iter()
             .map(|e| ((e.oid.to_string(), e.sym.symbol_name.clone()), *e))
             .collect();
 
-        let outgoing = store.get_edges_by_src(&src_keys)?;
+        let mut outgoing = store.get_edges_by_src(&committed_src_keys)?;
+        for (oid, syms) in dirty_src_set {
+            if let Some(edges) = parsed.ephemeral_edges.get(oid) {
+                for e in edges {
+                    if syms.contains(e.src_symbol.as_str()) {
+                        outgoing.push(e.clone());
+                    }
+                }
+            }
+        }
+
         for edge in outgoing {
             let src_entry = src_lookup.get(&(edge.blob_oid.clone(), edge.src_symbol.clone()));
             let src_path = src_entry.map(|e| e.path).unwrap_or("");
@@ -2392,6 +3067,7 @@ pub fn run_blast(
                             hop,
                             confidence: conf,
                             is_test: dst_entry.is_test,
+                            source: None,
                         });
                         if hop < hops
                             && down_visited.insert((
@@ -2429,6 +3105,7 @@ pub fn run_blast(
                             hop,
                             confidence: edge.confidence,
                             is_test: is_t,
+                            source: None,
                         });
                     }
                 }
@@ -2458,6 +3135,7 @@ pub fn run_blast(
                             hop,
                             confidence: edge.confidence,
                             is_test: is_t,
+                            source: None,
                         });
                     }
                 }
@@ -2472,6 +3150,65 @@ pub fn run_blast(
     dedup_and_sort_blast_hits(&mut covering_tests);
     dedup_and_sort_blast_hits(&mut config_links);
 
+    // Apply optional `--path` and `--kind` scoping filters.
+    let filter_hits = |hits: &mut Vec<BlastEdgeHit>| {
+        hits.retain(|h| {
+            matches_path_prefix(&h.path, opts.path.as_deref())
+                && matches_kind_filter(&h.kind, opts.kind.as_deref())
+        });
+    };
+    filter_hits(&mut upstream_callers);
+    filter_hits(&mut downstream_callees);
+    filter_hits(&mut implementations);
+    filter_hits(&mut covering_tests);
+    filter_hits(&mut config_links);
+
+    if opts.include_source {
+        let mut path_to_oid: HashMap<&str, &str> = HashMap::with_capacity(tree_blobs.len());
+        for b in tree_blobs {
+            path_to_oid.insert(b.path.as_str(), b.oid.as_str());
+        }
+        for t in &mut target_symbols {
+            if let Some(&oid) = path_to_oid.get(t.path.as_str()) {
+                t.source = extract_source_with_budget(
+                    repo,
+                    &snapshot.dirty_blobs,
+                    &mut blob_cache,
+                    oid,
+                    t.start_line,
+                    t.end_line,
+                    &mut tokens_used,
+                    max_tokens,
+                );
+            }
+        }
+        for group in [
+            &mut upstream_callers,
+            &mut downstream_callees,
+            &mut implementations,
+            &mut covering_tests,
+            &mut config_links,
+        ] {
+            for h in group.iter_mut() {
+                if h.path.is_empty() || h.start_line == 0 {
+                    continue;
+                }
+                if let Some(&oid) = path_to_oid.get(h.path.as_str()) {
+                    h.source = extract_source_with_budget(
+                        repo,
+                        &snapshot.dirty_blobs,
+                        &mut blob_cache,
+                        oid,
+                        h.start_line,
+                        h.end_line,
+                        &mut tokens_used,
+                        max_tokens,
+                    );
+                }
+            }
+        }
+    }
+
     if parsed.blobs_parsed > 0 || edges_backfilled {
         store.checkpoint();
     }
@@ -2479,10 +3216,11 @@ pub fn run_blast(
 
     Ok(BlastReport {
         symbol: symbol.to_string(),
-        rev: opts.rev.clone(),
+        rev: snapshot.label,
         hops,
         min_confidence: opts.min_confidence,
         elapsed_ms,
+        source_tokens_used: opts.include_source.then_some(tokens_used),
         target_symbols,
         upstream_callers,
         downstream_callees,
@@ -2519,4 +3257,742 @@ fn dedup_and_sort_blast_hits(hits: &mut Vec<BlastEdgeHit>) {
             .then_with(|| a.start_line.cmp(&b.start_line))
             .then_with(|| a.symbol_name.cmp(&b.symbol_name))
     });
+}
+
+/// Shortest directed path BFS between `from_symbol` and `to_symbol` over typed `blob_edges`
+/// (with `file_imports` bridge fallback if no direct symbol-edge path exists).
+pub fn run_trace_path(
+    repo: &GitRepo,
+    store: &mut Store,
+    from_symbol: &str,
+    to_symbol: &str,
+    opts: &TracePathOptions,
+) -> Result<TracePathReport> {
+    let t0 = Instant::now();
+    let max_hops = opts.max_hops.clamp(1, 10);
+    let snapshot = repo.resolve_snapshot(opts.rev.as_deref(), opts.worktree, opts.no_worktree)?;
+    let tree_blobs = &snapshot.blobs;
+    let blob_refs: Vec<BlobRef> = tree_blobs
+        .iter()
+        .map(|b| BlobRef {
+            oid: b.oid.clone(),
+            path: b.path.clone(),
+            language: b.language,
+        })
+        .collect();
+
+    let parsed = ensure_blobs_parsed(
+        repo,
+        store,
+        &blob_refs,
+        &snapshot.dirty_blobs,
+        None,
+        false,
+    )?;
+    let edges_backfilled =
+        ensure_blob_edges_indexed(repo, store, &blob_refs, &snapshot.dirty_blobs)?;
+
+    #[derive(Clone)]
+    struct NodeInfo<'a> {
+        id: usize,
+        oid: &'a str,
+        path: &'a str,
+        sym: &'a StoredSymbol,
+    }
+
+    let mut nodes: Vec<NodeInfo<'_>> = Vec::new();
+    let mut by_exact: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_bare: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_oid_sym: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    let mut by_path_nodes: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut committed_oids: Vec<String> = Vec::new();
+
+    for b in tree_blobs {
+        if !snapshot.dirty_blobs.contains_key(&b.oid) {
+            committed_oids.push(b.oid.clone());
+        }
+        if let Some(syms) = parsed.symbols_by_oid.get(&b.oid) {
+            for s in syms {
+                let id = nodes.len();
+                nodes.push(NodeInfo {
+                    id,
+                    oid: b.oid.as_str(),
+                    path: b.path.as_str(),
+                    sym: s,
+                });
+                by_exact.entry(s.symbol_name.clone()).or_default().push(id);
+                let stripped = strip_generic_args(&s.symbol_name);
+                if stripped != s.symbol_name {
+                    by_exact.entry(stripped).or_default().push(id);
+                }
+                let bare = bare_symbol_name(&s.symbol_name).to_string();
+                by_bare.entry(bare).or_default().push(id);
+                by_oid_sym
+                    .entry((b.oid.as_str(), s.symbol_name.as_str()))
+                    .or_default()
+                    .push(id);
+                by_path_nodes.entry(b.path.as_str()).or_default().push(id);
+            }
+        }
+    }
+
+    let resolve_query_nodes = |q: &str| -> Vec<usize> {
+        let q = q.trim();
+        if let Some(v) = by_exact.get(q) {
+            if !v.is_empty() {
+                return v.clone();
+            }
+        }
+        let stripped = strip_generic_args(q);
+        if let Some(v) = by_exact.get(&stripped) {
+            if !v.is_empty() {
+                return v.clone();
+            }
+        }
+        let suffix_colon = format!("::{q}");
+        let suffix_dot = format!(".{q}");
+        let suffix_hits: Vec<usize> = nodes
+            .iter()
+            .filter(|n| {
+                n.sym.symbol_name.ends_with(&suffix_colon)
+                    || n.sym.symbol_name.ends_with(&suffix_dot)
+            })
+            .map(|n| n.id)
+            .collect();
+        if !suffix_hits.is_empty() {
+            return suffix_hits;
+        }
+        by_bare
+            .get(bare_symbol_name(q))
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    let start_ids = resolve_query_nodes(from_symbol);
+    let end_ids: HashSet<usize> = resolve_query_nodes(to_symbol).into_iter().collect();
+
+    #[derive(Clone)]
+    struct GraphStep {
+        to: usize,
+        edge_kind: String,
+        confidence: f32,
+    }
+
+    let mut all_edges = store.get_edges_for_blobs(&committed_oids)?;
+    for edges in parsed.ephemeral_edges.values() {
+        all_edges.extend(edges.iter().cloned());
+    }
+
+    let mut adj: Vec<Vec<GraphStep>> = vec![Vec::new(); nodes.len()];
+    let mut impls_by_trait: HashMap<String, Vec<usize>> = HashMap::new();
+
+    for edge in &all_edges {
+        if edge.confidence < opts.min_confidence {
+            continue;
+        }
+        if !matches!(
+            edge.edge_kind.as_str(),
+            "calls" | "implements" | "configures"
+        ) {
+            continue;
+        }
+        let Some(src_ids) = by_oid_sym.get(&(edge.blob_oid.as_str(), edge.src_symbol.as_str()))
+        else {
+            continue;
+        };
+        let src_id = src_ids
+            .iter()
+            .copied()
+            .find(|&id| nodes[id].sym.start_line == edge.src_start_line)
+            .unwrap_or(src_ids[0]);
+
+        if !matches_path_prefix(nodes[src_id].path, opts.path.as_deref()) {
+            continue;
+        }
+
+        if edge.edge_kind == "implements" {
+            impls_by_trait
+                .entry(edge.dst_symbol.clone())
+                .or_default()
+                .push(src_id);
+        }
+
+        let dst_ids = by_exact
+            .get(&edge.dst_symbol)
+            .or_else(|| by_bare.get(bare_symbol_name(&edge.dst_symbol)))
+            .cloned()
+            .unwrap_or_default();
+
+        for dst_id in dst_ids {
+            if dst_id == src_id {
+                continue;
+            }
+            if !matches_path_prefix(nodes[dst_id].path, opts.path.as_deref())
+                || !matches_kind_filter(&nodes[dst_id].sym.kind, opts.kind.as_deref())
+            {
+                if !end_ids.contains(&dst_id) {
+                    continue;
+                }
+            }
+            adj[src_id].push(GraphStep {
+                to: dst_id,
+                edge_kind: edge.edge_kind.clone(),
+                confidence: edge.confidence,
+            });
+        }
+    }
+
+    // Allow trait -> concrete implementor traversal so dynamic dispatch chains can cross traits.
+    for (trait_name, impl_ids) in impls_by_trait {
+        if let Some(trait_nodes) = by_exact
+            .get(&trait_name)
+            .or_else(|| by_bare.get(bare_symbol_name(&trait_name)))
+        {
+            for &tid in trait_nodes {
+                for &imp_id in &impl_ids {
+                    if tid != imp_id {
+                        adj[tid].push(GraphStep {
+                            to: imp_id,
+                            edge_kind: "implemented_by".to_string(),
+                            confidence: 0.75_f32.max(opts.min_confidence),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let bfs_path = |adj_list: &[Vec<GraphStep>]| -> Option<Vec<(usize, GraphStep)>> {
+        if start_ids.is_empty() || end_ids.is_empty() {
+            return None;
+        }
+        let mut parent: Vec<Option<(usize, GraphStep)>> = vec![None; nodes.len()];
+        let mut depth = vec![usize::MAX; nodes.len()];
+        let mut q = VecDeque::new();
+        for &sid in &start_ids {
+            if depth[sid] == usize::MAX {
+                depth[sid] = 0;
+                q.push_back(sid);
+            }
+            if end_ids.contains(&sid) {
+                return Some(Vec::new());
+            }
+        }
+        let mut found_end: Option<usize> = None;
+        while let Some(u) = q.pop_front() {
+            let d = depth[u];
+            if d >= max_hops {
+                continue;
+            }
+            for step in &adj_list[u] {
+                if step.confidence < opts.min_confidence {
+                    continue;
+                }
+                if depth[step.to] == usize::MAX {
+                    depth[step.to] = d + 1;
+                    parent[step.to] = Some((u, step.clone()));
+                    if end_ids.contains(&step.to) {
+                        found_end = Some(step.to);
+                        break;
+                    }
+                    q.push_back(step.to);
+                }
+            }
+            if found_end.is_some() {
+                break;
+            }
+        }
+        let mut cur = found_end?;
+        let mut rev_chain = Vec::new();
+        while let Some((prev, step)) = parent[cur].clone() {
+            rev_chain.push((prev, step));
+            cur = prev;
+        }
+        rev_chain.reverse();
+        Some(rev_chain)
+    };
+
+    let mut path_steps = bfs_path(&adj);
+
+    // Phase 2: Fallback adding `file_imports` bridge edges if Phase 1 found no direct path.
+    if path_steps.is_none() && !start_ids.is_empty() && !end_ids.is_empty() {
+        let mut imports_by_oid = store.get_imports_for_blobs(&committed_oids)?;
+        for (oid, imps) in &parsed.ephemeral_imports {
+            imports_by_oid.entry(oid.clone()).or_insert_with(|| imps.clone());
+        }
+        let path_index = build_module_path_index(tree_blobs);
+        for b in tree_blobs {
+            let Some(imps) = imports_by_oid.get(&b.oid) else {
+                continue;
+            };
+            let nbr_files = resolve_neighbor_files(&b.path, imps, &path_index);
+            let Some(src_file_nodes) = by_path_nodes.get(b.path.as_str()) else {
+                continue;
+            };
+            let Some(&rep_src) = src_file_nodes.first() else {
+                continue;
+            };
+            for nbr_path in nbr_files {
+                if let Some(dst_file_nodes) = by_path_nodes.get(nbr_path.as_str()) {
+                    for &dst_id in dst_file_nodes.iter().take(4) {
+                        adj[rep_src].push(GraphStep {
+                            to: dst_id,
+                            edge_kind: "imports".to_string(),
+                            confidence: 0.75,
+                        });
+                    }
+                }
+            }
+        }
+        path_steps = bfs_path(&adj);
+    }
+
+    let mut blob_cache: HashMap<String, Vec<u8>> = snapshot.dirty_blobs.clone();
+    let max_tokens = if opts.max_tokens == 0 {
+        4000
+    } else {
+        opts.max_tokens
+    };
+    let mut tokens_used = 0usize;
+
+    let (found, hops) = match path_steps {
+        Some(chain) => {
+            let mut out = Vec::with_capacity(chain.len());
+            for (idx, (from_id, step)) in chain.into_iter().enumerate() {
+                let u = &nodes[from_id];
+                let v = &nodes[step.to];
+                let from_source = if opts.include_source {
+                    extract_source_with_budget(
+                        repo,
+                        &snapshot.dirty_blobs,
+                        &mut blob_cache,
+                        u.oid,
+                        u.sym.start_line,
+                        u.sym.end_line,
+                        &mut tokens_used,
+                        max_tokens,
+                    )
+                } else {
+                    None
+                };
+                let to_source = if opts.include_source {
+                    extract_source_with_budget(
+                        repo,
+                        &snapshot.dirty_blobs,
+                        &mut blob_cache,
+                        v.oid,
+                        v.sym.start_line,
+                        v.sym.end_line,
+                        &mut tokens_used,
+                        max_tokens,
+                    )
+                } else {
+                    None
+                };
+                out.push(TracePathHop {
+                    step: idx + 1,
+                    from_symbol: u.sym.symbol_name.clone(),
+                    from_path: u.path.to_string(),
+                    from_start_line: u.sym.start_line,
+                    from_end_line: u.sym.end_line,
+                    edge_kind: step.edge_kind,
+                    confidence: step.confidence,
+                    to_symbol: v.sym.symbol_name.clone(),
+                    to_path: v.path.to_string(),
+                    to_start_line: v.sym.start_line,
+                    to_end_line: v.sym.end_line,
+                    from_source,
+                    to_source,
+                });
+            }
+            (true, out)
+        }
+        None => (false, Vec::new()),
+    };
+
+    if parsed.blobs_parsed > 0 || edges_backfilled {
+        store.checkpoint();
+    }
+    let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+
+    Ok(TracePathReport {
+        from_symbol: from_symbol.to_string(),
+        to_symbol: to_symbol.to_string(),
+        rev: snapshot.label,
+        max_hops,
+        min_confidence: opts.min_confidence,
+        found,
+        hop_count: hops.len(),
+        elapsed_ms,
+        source_tokens_used: opts.include_source.then_some(tokens_used),
+        hops,
+    })
+}
+
+/// Produce a compact architectural overview of the repository in `< 15 ms`.
+pub fn run_map(repo: &GitRepo, store: &mut Store, opts: &MapOptions) -> Result<MapReport> {
+    let t0 = Instant::now();
+    let top_n = opts.top.clamp(1, 50);
+    let snapshot = repo.resolve_snapshot(opts.rev.as_deref(), opts.worktree, opts.no_worktree)?;
+    let filtered_blobs: Vec<TreeBlob> = snapshot
+        .blobs
+        .iter()
+        .filter(|b| matches_path_prefix(&b.path, opts.path.as_deref()))
+        .cloned()
+        .collect();
+    let blob_refs: Vec<BlobRef> = filtered_blobs
+        .iter()
+        .map(|b| BlobRef {
+            oid: b.oid.clone(),
+            path: b.path.clone(),
+            language: b.language,
+        })
+        .collect();
+
+    let parsed = ensure_blobs_parsed(
+        repo,
+        store,
+        &blob_refs,
+        &snapshot.dirty_blobs,
+        None,
+        false,
+    )?;
+    let edges_backfilled =
+        ensure_blob_edges_indexed(repo, store, &blob_refs, &snapshot.dirty_blobs)?;
+
+    let mut languages: BTreeMap<String, usize> = BTreeMap::new();
+    let mut mod_counts: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut total_symbols = 0usize;
+    let mut committed_oids: Vec<String> = Vec::new();
+    let mut sym_by_exact: HashMap<String, Vec<(String, String, usize, usize, bool)>> =
+        HashMap::new();
+    let mut test_src_keys: HashSet<(String, String, usize)> = HashSet::new();
+    let mut prod_fns: Vec<MapSymbolEntry> = Vec::new();
+    let mut entrypoints: Vec<MapSymbolEntry> = Vec::new();
+
+    for b in &filtered_blobs {
+        *languages.entry(b.language.to_string()).or_insert(0) += 1;
+        if !snapshot.dirty_blobs.contains_key(&b.oid) {
+            committed_oids.push(b.oid.clone());
+        }
+        let mod_name = module_bucket_for_path(&b.path);
+        let mod_entry = mod_counts.entry(mod_name).or_insert((0, 0));
+        mod_entry.0 += 1;
+
+        let path_test = is_test_path(&b.path);
+        if let Some(syms) = parsed.symbols_by_oid.get(&b.oid) {
+            for s in syms {
+                let is_t = s.is_test || path_test;
+                if is_t {
+                    test_src_keys.insert((b.oid.clone(), s.symbol_name.clone(), s.start_line));
+                }
+                if !matches_kind_filter(&s.kind, opts.kind.as_deref()) {
+                    continue;
+                }
+                total_symbols += 1;
+                mod_entry.1 += 1;
+                let line_count = s.end_line.saturating_sub(s.start_line) + 1;
+                sym_by_exact
+                    .entry(s.symbol_name.clone())
+                    .or_default()
+                    .push((
+                        s.kind.clone(),
+                        b.path.clone(),
+                        s.start_line,
+                        s.end_line,
+                        is_t,
+                    ));
+                if !is_t && matches!(s.kind.as_str(), "function" | "method") {
+                    prod_fns.push(MapSymbolEntry {
+                        symbol_name: s.symbol_name.clone(),
+                        kind: s.kind.clone(),
+                        path: b.path.clone(),
+                        start_line: s.start_line,
+                        end_line: s.end_line,
+                        line_count,
+                    });
+                    let bare = bare_symbol_name(&s.symbol_name);
+                    if matches!(
+                        bare,
+                        "main" | "run" | "serve" | "handler" | "cli" | "execute" | "handle_request"
+                    ) || s.symbol_name.starts_with("Commands::")
+                    {
+                        entrypoints.push(MapSymbolEntry {
+                            symbol_name: s.symbol_name.clone(),
+                            kind: s.kind.clone(),
+                            path: b.path.clone(),
+                            start_line: s.start_line,
+                            end_line: s.end_line,
+                            line_count,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut all_edges = store.get_edges_for_blobs(&committed_oids)?;
+    for edges in parsed.ephemeral_edges.values() {
+        all_edges.extend(edges.iter().cloned());
+    }
+    let total_edges = all_edges.len();
+
+    let mut oid_to_path: HashMap<&str, &str> = HashMap::with_capacity(filtered_blobs.len());
+    for b in &filtered_blobs {
+        oid_to_path.insert(b.oid.as_str(), b.path.as_str());
+    }
+
+    let mut in_deg: HashMap<String, (usize, HashSet<String>)> = HashMap::new();
+    let mut test_called: HashSet<String> = HashSet::new();
+
+    for e in &all_edges {
+        if matches!(e.edge_kind.as_str(), "calls" | "implements")
+            && sym_by_exact.contains_key(&e.dst_symbol)
+        {
+            let entry = in_deg
+                .entry(e.dst_symbol.clone())
+                .or_insert_with(|| (0, HashSet::new()));
+            entry.0 += 1;
+            if let Some(&p) = oid_to_path.get(e.blob_oid.as_str()) {
+                entry.1.insert(p.to_string());
+            }
+        }
+        if e.edge_kind == "calls"
+            && test_src_keys.contains(&(e.blob_oid.clone(), e.src_symbol.clone(), e.src_start_line))
+        {
+            test_called.insert(e.dst_symbol.clone());
+        }
+    }
+
+    let mut top_modules: Vec<MapModuleSummary> = mod_counts
+        .into_iter()
+        .map(|(module, (files, symbols))| MapModuleSummary {
+            module,
+            files,
+            symbols,
+        })
+        .collect();
+    top_modules.sort_by(|a, b| b.symbols.cmp(&a.symbols).then_with(|| a.module.cmp(&b.module)));
+    top_modules.truncate(top_n);
+
+    let mut hub_symbols: Vec<MapHubSymbol> = in_deg
+        .into_iter()
+        .filter_map(|(name, (deg, files))| {
+            let defs = sym_by_exact.get(&name)?;
+            let (kind, path, sl, el, _) = defs.first()?;
+            Some(MapHubSymbol {
+                symbol_name: name,
+                kind: kind.clone(),
+                path: path.clone(),
+                start_line: *sl,
+                end_line: *el,
+                in_degree: deg,
+                caller_files: files.len(),
+            })
+        })
+        .collect();
+    hub_symbols.sort_by(|a, b| {
+        b.in_degree
+            .cmp(&a.in_degree)
+            .then_with(|| b.caller_files.cmp(&a.caller_files))
+            .then_with(|| a.symbol_name.cmp(&b.symbol_name))
+    });
+    hub_symbols.truncate(top_n);
+
+    entrypoints.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.start_line.cmp(&b.start_line)));
+    entrypoints.truncate(top_n);
+
+    let mut largest_untested: Vec<MapSymbolEntry> = prod_fns
+        .into_iter()
+        .filter(|f| {
+            let bare = bare_symbol_name(&f.symbol_name);
+            !test_called.contains(&f.symbol_name) && !test_called.contains(bare)
+        })
+        .collect();
+    largest_untested.sort_by(|a, b| {
+        b.line_count
+            .cmp(&a.line_count)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    largest_untested.truncate(top_n);
+
+    if parsed.blobs_parsed > 0 || edges_backfilled {
+        store.checkpoint();
+    }
+    let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+
+    Ok(MapReport {
+        rev: snapshot.label,
+        elapsed_ms,
+        total_files: filtered_blobs.len(),
+        total_symbols,
+        total_edges,
+        languages,
+        top_modules,
+        hub_symbols,
+        entrypoints,
+        largest_untested,
+    })
+}
+
+fn module_bucket_for_path(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').collect();
+    match parts.as_slice() {
+        [single] => (*single).to_string(),
+        [a, _b] => (*a).to_string(),
+        [a, b, ..] => format!("{a}/{b}"),
+        [] => ".".to_string(),
+    }
+}
+
+/// Inspect Git health, `.lattice/index.db` coverage, active embedder status, live model ping,
+/// and actionable usability tips.
+pub fn run_status(
+    repo: &GitRepo,
+    embedder: &dyn Embedder,
+    opts: &StatusOptions,
+) -> Result<StatusReport> {
+    let git = repo.git_health()?;
+    let snapshot = repo.resolve_snapshot(opts.rev.as_deref(), opts.worktree, opts.no_worktree)?;
+    let mut languages: BTreeMap<String, usize> = BTreeMap::new();
+    let mut all_oids: Vec<String> = Vec::with_capacity(snapshot.blobs.len());
+    for b in &snapshot.blobs {
+        *languages.entry(b.language.to_string()).or_insert(0) += 1;
+        all_oids.push(b.oid.clone());
+    }
+
+    let db_path = repo.root_dir().join(".lattice").join("index.db");
+    let db_exists = db_path.exists();
+    let db_size_bytes = if db_exists {
+        std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut parsed_blobs = 0usize;
+    let mut total_symbols = 0usize;
+    let mut blob_edges = 0usize;
+    let mut unique_norms: HashSet<String> = HashSet::new();
+    let mut embedded_symbols = 0usize;
+
+    if db_exists {
+        let store = Store::open(&db_path)?;
+        let parsed_set = store.get_parsed_blob_set(&all_oids)?;
+        parsed_blobs = parsed_set.len();
+        let cached_oids: Vec<String> = all_oids
+            .iter()
+            .filter(|oid| parsed_set.contains(*oid))
+            .cloned()
+            .collect();
+        let syms_by_oid = store.get_symbols_for_blobs(&cached_oids)?;
+        for syms in syms_by_oid.values() {
+            total_symbols += syms.len();
+            for s in syms {
+                unique_norms.insert(s.norm_hash.clone());
+            }
+        }
+        blob_edges = store.count_edges_for_blobs(&cached_oids)?;
+        if !unique_norms.is_empty() {
+            let norm_list: Vec<String> = unique_norms.iter().cloned().collect();
+            let vec_keys = store.get_vector_key_set(
+                &norm_list,
+                embedder.model_id(),
+                embedder.configured_dims(),
+            )?;
+            embedded_symbols = vec_keys.len();
+        }
+    }
+
+    // Include dirty worktree symbols in counts without modifying SQLite.
+    for b in &snapshot.blobs {
+        if let Some(dirty_bytes) = snapshot.dirty_blobs.get(&b.oid) {
+            if let Ok(parsed) = parse_blob_thread_local_with_path(b.language, &b.path, dirty_bytes)
+            {
+                total_symbols += parsed.symbols.len();
+                blob_edges += parsed.edges.len();
+                for s in parsed.symbols {
+                    unique_norms.insert(s.norm_hash);
+                }
+            }
+        }
+    }
+
+    let unique_symbols_for_embedding = unique_norms.len();
+    let embedding_coverage_pct = if unique_symbols_for_embedding == 0 {
+        if snapshot.blobs.is_empty() || parsed_blobs == snapshot.blobs.len() {
+            100.0
+        } else {
+            0.0
+        }
+    } else {
+        ((embedded_symbols as f64 / unique_symbols_for_embedding as f64) * 1000.0).round() / 10.0
+    };
+
+    let ping = if opts.no_ping {
+        PingReport {
+            status: "skipped".to_string(),
+            latency_ms: 0.0,
+            error: None,
+        }
+    } else {
+        let pt0 = Instant::now();
+        match embedder.embed_query("lattice health ping") {
+            Ok(_) => PingReport {
+                status: "healthy".to_string(),
+                latency_ms: (pt0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                error: None,
+            },
+            Err(err) => PingReport {
+                status: "degraded".to_string(),
+                latency_ms: (pt0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                error: Some(format!("{err:#}")),
+            },
+        }
+    };
+
+    let mut tips = Vec::new();
+    if !db_exists {
+        tips.push("Index not initialized: run `lat init` to warm .lattice/index.db and install Git hooks.".to_string());
+    } else if embedded_symbols < unique_symbols_for_embedding || parsed_blobs < snapshot.blobs.len().saturating_sub(snapshot.dirty_blobs.len()) {
+        tips.push(format!(
+            "{} symbols missing embeddings for '{}': run `lat index` to warm 100% coverage.",
+            unique_symbols_for_embedding.saturating_sub(embedded_symbols),
+            embedder.model_id()
+        ));
+    }
+    if embedder.backend_name() == "DeterministicFeatureHasherEmbedder" {
+        tips.push("Using lexical fallback embedder: run `lat model install bge-small` (or set EMBEDDING_URL) for neural search.".to_string());
+    }
+    let root = repo.root_dir();
+    if !root.join(".agents/skills/lattice/SKILL.md").exists()
+        || !root.join(".github/skills/lattice/SKILL.md").exists()
+    {
+        tips.push("AI skill files missing or outdated: run `lat init-ai --force` to configure Copilot, Claude, Cursor, Codex, and Gemini.".to_string());
+    }
+    if git.hooks.iter().any(|h| h.status != "installed") {
+        tips.push("Auto-index Git hooks missing: run `lat init` to install background post-commit/post-checkout hooks.".to_string());
+    }
+
+    Ok(StatusReport {
+        git,
+        rev: snapshot.label,
+        total_files: snapshot.blobs.len(),
+        dirty_supported_files: snapshot.dirty_paths.len(),
+        languages,
+        parsed_blobs,
+        total_symbols,
+        blob_edges,
+        db_path: db_path.display().to_string(),
+        db_exists,
+        db_size_bytes,
+        unique_symbols_for_embedding,
+        embedded_symbols,
+        embedding_coverage_pct,
+        embedding_backend: embedder.backend_name().to_string(),
+        model_id: embedder.model_id().to_string(),
+        dims: embedder.dims(),
+        device_or_endpoint: embedder.backend_detail(),
+        ping,
+        tips,
+    })
 }

@@ -8,8 +8,10 @@ use crate::ast::{
     LanguageInfo, active_feature_mode, compiled_languages, parse_blob_thread_local_with_path,
 };
 use crate::drift::{
-    BlastEdgeHit, BlastOptions, BlastReport, DriftReport, IndexReport, InitReport, QueryOptions,
-    QueryReport, run_blast, run_drift, run_index, run_init, run_query, run_raw_query,
+    BlastEdgeHit, BlastOptions, BlastReport, DriftReport, IndexReport, InitReport, MapOptions,
+    MapReport, QueryOptions, QueryReport, StatusOptions, StatusReport, TracePathOptions,
+    TracePathReport, run_drift_with_options, run_index_with_options, run_init, run_map, run_query,
+    run_raw_query_with_options, run_status, run_trace_path, run_trace_radial,
 };
 use crate::embed::default_embedder;
 use crate::git::GitRepo;
@@ -64,7 +66,7 @@ pub enum Commands {
     /// Configure SKILL.md, MCP server configs, and agent routing pointers across AI coding tools
     #[command(name = "init-ai")]
     InitAi {
-        /// Comma-separated tools: all or subset of claude,cursor,codex,gemini,agents
+        /// Comma-separated tools: all or subset of copilot,claude,cursor,codex,gemini,agents
         #[arg(long, default_value = "all")]
         tools: String,
         /// Overwrite existing Lattice SKILL.md, MCP lattice entry, or marked routing block
@@ -74,19 +76,73 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Compute AST-level semantic drift between two Git revisions (<revA>..<revB>)
-    Drift {
-        /// Revision range, e.g. HEAD~5..HEAD
-        rev_range: String,
+    /// Show Git health, embedding coverage, active model status, live ping, and usability tips
+    Status {
+        /// Base Git revision to inspect (defaults to HEAD + dirty worktree unless --no-worktree)
+        #[arg(long)]
+        rev: Option<String>,
+        /// Overlay dirty/untracked worktree files in memory
+        #[arg(long, conflicts_with = "no_worktree")]
+        worktree: bool,
+        /// Ignore dirty worktree files and inspect pure revision
+        #[arg(long, conflicts_with = "worktree")]
+        no_worktree: bool,
+        /// Skip the live embedding health ping
+        #[arg(long)]
+        no_ping: bool,
         /// Emit strict machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
-    /// Eagerly parse and embed all symbols in a Git revision into .lattice/index.db
+    /// Produce a compact architectural overview of the repository (< 15 ms)
+    Map {
+        /// Base Git revision to inspect (defaults to HEAD + dirty worktree unless --no-worktree)
+        #[arg(long)]
+        rev: Option<String>,
+        /// Overlay dirty/untracked worktree files in memory
+        #[arg(long, conflicts_with = "no_worktree")]
+        worktree: bool,
+        /// Ignore dirty worktree files and inspect pure revision
+        #[arg(long, conflicts_with = "worktree")]
+        no_worktree: bool,
+        /// Maximum entries per section (modules, hubs, entrypoints, untested)
+        #[arg(long, default_value_t = 15)]
+        top: usize,
+        /// Filter to files matching this path prefix
+        #[arg(long)]
+        path: Option<String>,
+        /// Filter symbols by kind (comma-separated, e.g. function,method,struct)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Emit strict machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compute AST-level semantic drift between two revisions or HEAD..WORKTREE
+    Drift {
+        /// Optional revision range (e.g. HEAD~5..HEAD). Defaults to HEAD..WORKTREE when dirty, else HEAD~1..HEAD
+        rev_range: Option<String>,
+        /// Compare against dirty working-tree files
+        #[arg(long, conflicts_with = "no_worktree")]
+        worktree: bool,
+        /// Ignore dirty working-tree files
+        #[arg(long, conflicts_with = "worktree")]
+        no_worktree: bool,
+        /// Emit strict machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Eagerly parse and embed symbols in a Git revision into .lattice/index.db
     Index {
-        /// Target Git revision to index
-        #[arg(long, default_value = "HEAD")]
-        rev: String,
+        /// Target Git revision to index (default: HEAD)
+        #[arg(long)]
+        rev: Option<String>,
+        /// Include dirty worktree files in memory without persisting orphan dirty rows
+        #[arg(long, conflicts_with = "no_worktree")]
+        worktree: bool,
+        /// Ignore dirty worktree files
+        #[arg(long, conflicts_with = "worktree")]
+        no_worktree: bool,
         /// Suppress stdout summary output (used by background Git hooks)
         #[arg(long, short = 'q')]
         quiet: bool,
@@ -94,7 +150,7 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Semantically query symbols in a Git revision, or run read-only SQL with --raw
+    /// Semantically query symbols, or run read-only SQL with --raw
     #[command(after_long_help = QUERY_AFTER_LONG_HELP)]
     Query {
         /// Concept/natural-language search query, or read-only SQL query when --raw is set
@@ -102,9 +158,15 @@ pub enum Commands {
         /// Execute the positional argument as read-only SQL against .lattice/index.db + TEMP.rev_files
         #[arg(long)]
         raw: bool,
-        /// Target Git revision to index and search (or populate TEMP.rev_files for --raw)
-        #[arg(long, default_value = "HEAD")]
-        rev: String,
+        /// Base Git revision (defaults to HEAD + dirty worktree unless --no-worktree)
+        #[arg(long)]
+        rev: Option<String>,
+        /// Overlay dirty/untracked worktree files in memory
+        #[arg(long, conflicts_with = "no_worktree")]
+        worktree: bool,
+        /// Ignore dirty worktree files and inspect pure revision
+        #[arg(long, conflicts_with = "worktree")]
+        no_worktree: bool,
         /// Number of top results to return
         #[arg(long, default_value_t = 10)]
         top_k: usize,
@@ -117,23 +179,59 @@ pub enum Commands {
         /// Rank test symbols without the 0.85x production-first multiplier
         #[arg(long, conflicts_with = "no_tests")]
         include_tests: bool,
+        /// Filter results to files matching this path prefix
+        #[arg(long)]
+        path: Option<String>,
+        /// Filter results to symbol kinds (comma-separated, e.g. function,method,struct)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Include exact symbol source snippets from the active snapshot within --max-tokens
+        #[arg(long)]
+        include_source: bool,
+        /// Token budget (~bytes/4) for inline source snippets when --include-source is set
+        #[arg(long, default_value_t = 4000)]
+        max_tokens: usize,
         /// Emit strict machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
-    /// Trace 1-to-3 hop structural callers, callees, implementations, tests, and config links for a symbol
-    Blast {
-        /// Target symbol name (exact name or Type::method suffix)
+    /// Trace radial blast radius (1 arg) or shortest directed execution path (2 args)
+    #[command(alias = "blast")]
+    Trace {
+        /// Source/target symbol name (exact name or Type::method suffix)
         symbol: String,
-        /// Target Git revision to inspect
-        #[arg(long, default_value = "HEAD")]
-        rev: String,
-        /// Traversal hop depth (1..=3)
+        /// Optional destination symbol for 2-arg shortest directed path BFS
+        to_symbol: Option<String>,
+        /// Base Git revision (defaults to HEAD + dirty worktree unless --no-worktree)
+        #[arg(long)]
+        rev: Option<String>,
+        /// Overlay dirty/untracked worktree files in memory
+        #[arg(long, conflicts_with = "no_worktree")]
+        worktree: bool,
+        /// Ignore dirty worktree files and inspect pure revision
+        #[arg(long, conflicts_with = "worktree")]
+        no_worktree: bool,
+        /// Radial traversal hop depth (1..=3, 1-arg mode)
         #[arg(long, default_value_t = 2)]
         hops: usize,
+        /// Maximum path hop depth (1..=10, 2-arg mode)
+        #[arg(long, default_value_t = 6)]
+        max_hops: usize,
         /// Minimum edge confidence threshold (0.0..=1.0)
         #[arg(long, default_value_t = 0.7)]
         min_confidence: f32,
+        /// Filter hits/traversal to files matching this path prefix
+        #[arg(long)]
+        path: Option<String>,
+        /// Filter hits to symbol kinds (comma-separated, e.g. function,method,struct)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Include exact symbol source snippets within --max-tokens
+        #[arg(long)]
+        include_source: bool,
+        /// Token budget (~bytes/4) for inline source snippets when --include-source is set
+        #[arg(long, default_value_t = 4000)]
+        max_tokens: usize,
         /// Emit strict machine-readable JSON output
         #[arg(long)]
         json: bool,
@@ -281,24 +379,99 @@ pub fn run() -> Result<()> {
                 print_init_ai_human(&report);
             }
         }
-        Commands::Drift { rev_range, json } => {
+        Commands::Status {
+            rev,
+            worktree,
+            no_worktree,
+            no_ping,
+            json,
+        } => {
+            let repo = GitRepo::open(&cli.repo)?;
+            let embedder = default_embedder()?;
+            let opts = StatusOptions {
+                rev,
+                worktree,
+                no_worktree,
+                no_ping,
+            };
+            let report = run_status(&repo, embedder.as_ref(), &opts)?;
+            if json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                print_status_human(&report);
+            }
+        }
+        Commands::Map {
+            rev,
+            worktree,
+            no_worktree,
+            top,
+            path,
+            kind,
+            json,
+        } => {
+            let repo = GitRepo::open(&cli.repo)?;
+            let db_path = repo.ensure_lattice_dir()?;
+            let mut store = Store::open(&db_path)?;
+            let opts = MapOptions {
+                rev,
+                worktree,
+                no_worktree,
+                top,
+                path,
+                kind,
+            };
+            let report = run_map(&repo, &mut store, &opts)?;
+            if json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                print_map_human(&report);
+            }
+        }
+        Commands::Drift {
+            rev_range,
+            worktree,
+            no_worktree,
+            json,
+        } => {
             let repo = GitRepo::open(&cli.repo)?;
             let db_path = repo.ensure_lattice_dir()?;
             let mut store = Store::open(&db_path)?;
             let embedder = default_embedder()?;
-            let report = run_drift(&repo, &mut store, embedder.as_ref(), &rev_range)?;
+            let report = run_drift_with_options(
+                &repo,
+                &mut store,
+                embedder.as_ref(),
+                rev_range.as_deref(),
+                worktree,
+                no_worktree,
+            )?;
             if json {
                 println!("{}", serde_json::to_string(&report)?);
             } else {
                 print_drift_human(&report);
             }
         }
-        Commands::Index { rev, quiet, json } => {
+        Commands::Index {
+            rev,
+            worktree,
+            no_worktree,
+            quiet,
+            json,
+        } => {
             let repo = GitRepo::open(&cli.repo)?;
             let db_path = repo.ensure_lattice_dir()?;
             let mut store = Store::open(&db_path)?;
             let embedder = default_embedder()?;
-            let report = run_index(&repo, &mut store, embedder.as_ref(), &rev, cli.verbose)?;
+            let report = run_index_with_options(
+                &repo,
+                &mut store,
+                embedder.as_ref(),
+                rev.as_deref(),
+                worktree,
+                no_worktree,
+                cli.verbose,
+            )?;
             if json {
                 println!("{}", serde_json::to_string(&report)?);
             } else if !quiet {
@@ -309,16 +482,29 @@ pub fn run() -> Result<()> {
             concept,
             raw,
             rev,
+            worktree,
+            no_worktree,
             top_k,
             full_index,
             no_tests,
             include_tests,
+            path,
+            kind,
+            include_source,
+            max_tokens,
             json,
         } => {
             let repo = GitRepo::open(&cli.repo)?;
             if raw {
                 let db_path = repo.root_dir().join(".lattice").join("index.db");
-                let res = run_raw_query(&repo, &db_path, &concept, &rev)?;
+                let res = run_raw_query_with_options(
+                    &repo,
+                    &db_path,
+                    &concept,
+                    rev.as_deref(),
+                    worktree,
+                    no_worktree,
+                )?;
                 if json {
                     println!("{}", serde_json::to_string(&rows_as_json_objects(&res))?);
                 } else {
@@ -328,12 +514,20 @@ pub fn run() -> Result<()> {
                 let db_path = repo.ensure_lattice_dir()?;
                 let mut store = Store::open(&db_path)?;
                 let embedder = default_embedder()?;
+                let explicit_rev = rev.is_some();
                 let opts = QueryOptions {
-                    rev,
+                    rev: rev.unwrap_or_else(|| "HEAD".to_string()),
+                    explicit_rev,
+                    worktree,
+                    no_worktree,
                     top_k,
                     full_index,
                     no_tests,
                     include_tests,
+                    path,
+                    kind,
+                    include_source,
+                    max_tokens,
                     verbose: cli.verbose,
                 };
                 let report = run_query(&repo, &mut store, embedder.as_ref(), &concept, &opts)?;
@@ -344,26 +538,62 @@ pub fn run() -> Result<()> {
                 }
             }
         }
-        Commands::Blast {
+        Commands::Trace {
             symbol,
+            to_symbol,
             rev,
+            worktree,
+            no_worktree,
             hops,
+            max_hops,
             min_confidence,
+            path,
+            kind,
+            include_source,
+            max_tokens,
             json,
         } => {
             let repo = GitRepo::open(&cli.repo)?;
             let db_path = repo.ensure_lattice_dir()?;
             let mut store = Store::open(&db_path)?;
-            let opts = BlastOptions {
-                rev,
-                hops,
-                min_confidence,
-            };
-            let report = run_blast(&repo, &mut store, &symbol, &opts)?;
-            if json {
-                println!("{}", serde_json::to_string(&report)?);
+            if let Some(dest) = to_symbol {
+                let opts = TracePathOptions {
+                    rev,
+                    worktree,
+                    no_worktree,
+                    max_hops,
+                    min_confidence,
+                    path,
+                    kind,
+                    include_source,
+                    max_tokens,
+                };
+                let report = run_trace_path(&repo, &mut store, &symbol, &dest, &opts)?;
+                if json {
+                    println!("{}", serde_json::to_string(&report)?);
+                } else {
+                    print_trace_path_human(&report);
+                }
             } else {
-                print_blast_human(&report);
+                let explicit_rev = rev.is_some();
+                let opts = BlastOptions {
+                    rev: rev.unwrap_or_else(|| "HEAD".to_string()),
+                    explicit_rev,
+                    worktree,
+                    no_worktree,
+                    hops,
+                    min_confidence,
+                    path,
+                    kind,
+                    include_source,
+                    max_tokens,
+                };
+                let report = run_trace_radial(&repo, &mut store, &symbol, &opts)?;
+                if json {
+                    println!("{}", serde_json::to_string(&report)?);
+                } else {
+                    print_blast_human(&report);
+                }
             }
         }
         Commands::Model { action } => match action {
@@ -729,12 +959,174 @@ fn print_query_human(report: &QueryReport) {
         if !hit.neighbor_files.is_empty() {
             println!("      neighbors: {}", hit.neighbor_files.join(", "));
         }
+        if let Some(ref src) = hit.source {
+            println!("      --- source ---");
+            for line in src.lines() {
+                println!("      {line}");
+            }
+        }
+    }
+}
+
+fn print_status_human(report: &StatusReport) {
+    println!("Lattice Status @ {} ({})", report.rev, report.git.repo_root);
+    let hook_str: Vec<String> = report
+        .git
+        .hooks
+        .iter()
+        .map(|h| format!("{}={}", h.name, h.status))
+        .collect();
+    println!(
+        "  Git:      branch={} head={} dirty={} exclude={} hooks=[{}]",
+        report.git.branch,
+        report.git.head_sha,
+        report.git.dirty_files,
+        if report.git.exclude_configured {
+            "ok"
+        } else {
+            "missing"
+        },
+        hook_str.join(", ")
+    );
+    let lang_list: Vec<String> = report
+        .languages
+        .iter()
+        .map(|(k, v)| format!("{k}:{v}"))
+        .collect();
+    println!(
+        "  Scope:    {} files (dirty_supported: {}), parsed_blobs: {}, symbols: {}, edges: {}",
+        report.total_files,
+        report.dirty_supported_files,
+        report.parsed_blobs,
+        report.total_symbols,
+        report.blob_edges
+    );
+    if !lang_list.is_empty() {
+        println!("  Langs:    {}", lang_list.join(", "));
+    }
+    println!(
+        "  Index DB: {} ({} bytes) | embeddings: {}/{} ({:.1}%)",
+        report.db_path,
+        report.db_size_bytes,
+        report.embedded_symbols,
+        report.unique_symbols_for_embedding,
+        report.embedding_coverage_pct
+    );
+    println!(
+        "  Model:    {} ({}, dims={}, detail={})",
+        report.embedding_backend, report.model_id, report.dims, report.device_or_endpoint
+    );
+    match &report.ping.error {
+        Some(err) => println!(
+            "  Ping:     {} ({:.2} ms): {}",
+            report.ping.status, report.ping.latency_ms, err
+        ),
+        None => println!("  Ping:     {} ({:.2} ms)", report.ping.status, report.ping.latency_ms),
+    }
+    if !report.tips.is_empty() {
+        println!("  Tips:");
+        for tip in &report.tips {
+            println!("    - {tip}");
+        }
+    }
+}
+
+fn print_map_human(report: &MapReport) {
+    println!(
+        "Repo Map @ {} ({} files, {} symbols, {} edges, {:.2} ms)",
+        report.rev, report.total_files, report.total_symbols, report.total_edges, report.elapsed_ms
+    );
+    let langs: Vec<String> = report
+        .languages
+        .iter()
+        .map(|(k, v)| format!("{k}:{v}"))
+        .collect();
+    if !langs.is_empty() {
+        println!("  Languages: {}", langs.join(", "));
+    }
+    if !report.top_modules.is_empty() {
+        println!("\nTop Modules ({}):", report.top_modules.len());
+        for m in &report.top_modules {
+            println!("  {:<28} {:>3} files  {:>4} symbols", m.module, m.files, m.symbols);
+        }
+    }
+    if !report.hub_symbols.is_empty() {
+        println!("\nHub Symbols ({}):", report.hub_symbols.len());
+        for h in &report.hub_symbols {
+            println!(
+                "  {:<28} {:<10} in_deg={:<3} files={:<2} ({}:{}-{})",
+                h.symbol_name, h.kind, h.in_degree, h.caller_files, h.path, h.start_line, h.end_line
+            );
+        }
+    }
+    if !report.entrypoints.is_empty() {
+        println!("\nEntrypoints ({}):", report.entrypoints.len());
+        for e in &report.entrypoints {
+            println!(
+                "  {:<28} {:<10} ({}:{}-{}, {} L)",
+                e.symbol_name, e.kind, e.path, e.start_line, e.end_line, e.line_count
+            );
+        }
+    }
+    if !report.largest_untested.is_empty() {
+        println!("\nLargest Untested Production Functions ({}):", report.largest_untested.len());
+        for u in &report.largest_untested {
+            println!(
+                "  {:<28} {:<10} {:>4} L ({}:{}-{})",
+                u.symbol_name, u.kind, u.line_count, u.path, u.start_line, u.end_line
+            );
+        }
+    }
+}
+
+fn print_trace_path_human(report: &TracePathReport) {
+    println!(
+        "Trace Path \"{}\" -> \"{}\" @ {} (found: {}, hops: {}, max_hops: {}, {:.2} ms)",
+        report.from_symbol,
+        report.to_symbol,
+        report.rev,
+        report.found,
+        report.hop_count,
+        report.max_hops,
+        report.elapsed_ms
+    );
+    if !report.found {
+        println!("No directed call/impl/config/import path found within {} hops.", report.max_hops);
+        return;
+    }
+    for h in &report.hops {
+        println!(
+            "  [{}] {} ({}:{}-{}) --[{} {:.2}]--> {} ({}:{}-{})",
+            h.step,
+            h.from_symbol,
+            h.from_path,
+            h.from_start_line,
+            h.from_end_line,
+            h.edge_kind,
+            h.confidence,
+            h.to_symbol,
+            h.to_path,
+            h.to_start_line,
+            h.to_end_line
+        );
+        if let Some(ref src) = h.from_source {
+            println!("      --- from source ({}) ---", h.from_symbol);
+            for line in src.lines() {
+                println!("      {line}");
+            }
+        }
+        if let Some(ref src) = h.to_source {
+            println!("      --- to source ({}) ---", h.to_symbol);
+            for line in src.lines() {
+                println!("      {line}");
+            }
+        }
     }
 }
 
 fn print_blast_human(report: &BlastReport) {
     println!(
-        "Blast Radius \"{}\" @ {} (hops: {}, min_conf: {:.2}, {:.2} ms)",
+        "Trace Radial \"{}\" @ {} (hops: {}, min_conf: {:.2}, {:.2} ms)",
         report.symbol, report.rev, report.hops, report.min_confidence, report.elapsed_ms
     );
     if report.target_symbols.is_empty() {
@@ -747,6 +1139,12 @@ fn print_blast_human(report: &BlastReport) {
                 "  {:<10} {} ({}:{}-{}){} | {}",
                 t.kind, t.symbol_name, t.path, t.start_line, t.end_line, tag, t.signature
             );
+            if let Some(ref src) = t.source {
+                println!("      --- source ---");
+                for line in src.lines() {
+                    println!("      {line}");
+                }
+            }
         }
     }
     print_blast_group("Upstream Callers", &report.upstream_callers);
@@ -771,6 +1169,12 @@ fn print_blast_group(label: &str, hits: &[BlastEdgeHit]) {
             "  hop={} conf={:.2} [{:<13}] {:<10} {} ({})",
             h.hop, h.confidence, h.edge_kind, h.kind, h.symbol_name, loc
         );
+        if let Some(ref src) = h.source {
+            println!("      --- source ---");
+            for line in src.lines() {
+                println!("      {line}");
+            }
+        }
     }
 }
 
@@ -845,7 +1249,7 @@ struct HelpDocument {
 }
 
 fn available_help_topics() -> Vec<String> {
-    ["query", "raw", "blast", "drift", "init-ai", "init"]
+    ["map", "query", "raw", "trace", "drift", "status", "init-ai", "init"]
         .into_iter()
         .map(str::to_string)
         .collect()
@@ -861,84 +1265,103 @@ fn build_help_document(topic: Option<&str>) -> Result<HelpDocument> {
         None => Ok(HelpDocument {
             topic: "overview".to_string(),
             title: "Lattice (lat) — Semantic Git Sidecar & AST Graph".to_string(),
-            summary: "Locate symbols by intent, trace structural blast radius, audit behavioral drift, and run read-only SQL over AST symbols and typed edges in .lattice/index.db.".to_string(),
+            summary: "Onboard repositories, inspect architectural hubs (`lat map`), query intent (`lat query`), trace callers/paths (`lat trace`), audit drift (`lat drift`), and run read-only SQL (`lat query --raw`) over HEAD + uncommitted worktree edits.".to_string(),
             sections: vec![
                 HelpSection {
-                    heading: "1. Setup".to_string(),
+                    heading: "1. Setup & Health".to_string(),
                     items: vec![
                         "lat model install bge-small       Install fast local Q8_0 GGUF neural embedder (recommended)".to_string(),
                         "lat init                          Create .lattice/, exclude in Git, warm HEAD index, install hooks".to_string(),
-                        "lat init-ai                       Generate SKILL.md (.agents/.claude/.cursor), MCP configs, and rule pointers".to_string(),
+                        "lat init-ai                       Configure Copilot (.github/.vscode), Claude, Cursor, Codex & Gemini".to_string(),
+                        "lat status                        Show Git health, embedding coverage %, active model, and live ping".to_string(),
                     ],
                 },
                 HelpSection {
                     heading: "2. Daily Commands".to_string(),
                     items: vec![
-                        "lat query \"<concept>\" [--top-k 10] [--no-tests]   Semantic concept search + 1-hop imports".to_string(),
-                        "lat query --raw \"<sql>\" [--rev HEAD] [--json]      Read-only SQLite query joined with TEMP.rev_files".to_string(),
-                        "lat blast <symbol> [--hops 2] [--json]             1-to-3 hop callers, callees, impls, tests, configs".to_string(),
-                        "lat drift <revA>..<revB> [--json]                  Rank symbols by AST semantic drift vs formatting churn".to_string(),
-                        "lat languages [--json]                             List compiled Tree-sitter language extractors".to_string(),
-                        "lat mcp                                            Run stdio JSON-RPC 2.0 MCP server".to_string(),
+                        "lat map [--top 15] [--path p] [--kind k]           Architectural overview (<15 ms)".to_string(),
+                        "lat query \"<concept>\" [--include-source] [--path p] Semantic search + optional inline code".to_string(),
+                        "lat query --raw \"<sql>\" [--worktree] [--json]      Read-only SQLite query joined with TEMP.rev_files".to_string(),
+                        "lat trace <symbol> [--include-source] [--hops 2]   1-to-3 hop radial callers, callees, impls, tests".to_string(),
+                        "lat trace <from> <to> [--max-hops 6]               Shortest directed execution/dependency path BFS".to_string(),
+                        "lat drift [revA..revB] [--worktree] [--json]       AST behavioral drift (defaults to HEAD..WORKTREE if dirty)".to_string(),
+                        "lat languages [--json] | lat mcp | lat --version   Language list, stdio MCP server, version".to_string(),
                     ],
                 },
                 HelpSection {
                     heading: "4. Topic Drill-Downs".to_string(),
                     items: vec![
-                        "Run `lat help <topic>` for detailed examples: query | raw | blast | drift | init-ai | init".to_string(),
+                        "Run `lat help <topic>` for examples: map | query | raw | trace | drift | status | init-ai | init".to_string(),
                         "Run `lat query --help` for the full SQLite table & column reference.".to_string(),
                     ],
                 },
             ],
             tool_matrix: vec![
                 ToolMatrixRow {
-                    task: "Concept discovery / unfamiliar modules".to_string(),
-                    tool: "lat query \"<concept>\"".to_string(),
-                    notes: "Read only returned path:start-end line spans".to_string(),
+                    task: "Repo onboarding / hubs / entrypoints".to_string(),
+                    tool: "lat map".to_string(),
+                    notes: "Languages, top modules, hub symbols, untested large functions".to_string(),
                 },
                 ToolMatrixRow {
-                    task: "Callers, callees, impls, tests, configs".to_string(),
-                    tool: "lat blast <symbol> + rg".to_string(),
-                    notes: "Sub-5 ms graph; pair with rg/grep for 100% literal recall".to_string(),
+                    task: "Concept discovery / bug localization".to_string(),
+                    tool: "lat query \"<c>\" --include-source".to_string(),
+                    notes: "Filter with --path/--kind; avoids follow-up read_file calls".to_string(),
                 },
                 ToolMatrixRow {
-                    task: "Structural metrics, top-N, untested symbols".to_string(),
+                    task: "Callers, callees, impls, tests".to_string(),
+                    tool: "lat trace <sym> [--include-source]".to_string(),
+                    notes: "Sub-5 ms radial blast; pair with 1 rg/grep for literal recall".to_string(),
+                },
+                ToolMatrixRow {
+                    task: "Call chain from X to Y".to_string(),
+                    tool: "lat trace <from> <to>".to_string(),
+                    notes: "Shortest directed BFS across calls/implements/configures/imports".to_string(),
+                },
+                ToolMatrixRow {
+                    task: "Structural metrics & untested code".to_string(),
                     tool: "lat query --raw \"<sql>\"".to_string(),
                     notes: "Read-only SQL joining TEMP.rev_files with blob_symbols/blob_edges".to_string(),
                 },
                 ToolMatrixRow {
-                    task: "Commit-range behavioral audit".to_string(),
-                    tool: "lat drift <revA>..<revB>".to_string(),
-                    notes: "Separates logic drift from formatting & version-bump churn".to_string(),
-                },
-                ToolMatrixRow {
-                    task: "Exact regex / macro / string literal sweep".to_string(),
-                    tool: "rg / grep".to_string(),
-                    notes: "Never repeat `lat query` to enumerate callers of a known name".to_string(),
+                    task: "Commit or uncommitted drift audit".to_string(),
+                    tool: "lat drift [revA..revB]".to_string(),
+                    notes: "Auto-diffs HEAD..WORKTREE when uncommitted changes exist".to_string(),
                 },
             ],
             available_topics,
         }),
+        Some("map") => Ok(HelpDocument {
+            topic: "map".to_string(),
+            title: "lat map — Repository Architectural Overview".to_string(),
+            summary: "Inspect language distribution, top directories/modules, top hub symbols by incoming calls+implements, entrypoints, and largest untested production functions in < 15 ms.".to_string(),
+            sections: vec![HelpSection {
+                heading: "Usage & Flags".to_string(),
+                items: vec![
+                    "lat map [--rev <REV>] [--worktree | --no-worktree] [--top 15] [--path <prefix>] [--kind <kind>] [--json]".to_string(),
+                    "Note: includes uncommitted worktree edits automatically when --rev is omitted.".to_string(),
+                ],
+            }],
+            tool_matrix: Vec::new(),
+            available_topics,
+        }),
         Some("query") => Ok(HelpDocument {
             topic: "query".to_string(),
-            title: "lat query — Semantic Symbol Search".to_string(),
-            summary: "Find symbols by intent/behavior without knowing exact identifier names, returning ranked file:start-end line spans and 1-hop imports.".to_string(),
+            title: "lat query — Semantic Symbol Search & Inline Source".to_string(),
+            summary: "Find symbols by intent/behavior, scoped optionally with --path and --kind, and embed exact source bodies via --include-source within --max-tokens.".to_string(),
             sections: vec![
                 HelpSection {
                     heading: "Usage & Flags".to_string(),
                     items: vec![
-                        "lat query \"<concept>\" [--rev HEAD] [--top-k 10] [--no-tests] [--include-tests] [--full-index] [--json]".to_string(),
-                        "--no-tests       Exclude test functions and test files".to_string(),
-                        "--include-tests  Remove the 0.85x production-first multiplier on tests".to_string(),
-                        "--full-index     Embed all missing symbols instead of two-stage cold retrieval".to_string(),
+                        "lat query \"<concept>\" [--top-k 10] [--path src/] [--kind function,method] [--include-source] [--max-tokens 4000] [--no-tests] [--json]".to_string(),
+                        "--include-source Slices exact symbol bodies from active TreeSnapshot (includes --worktree edits)".to_string(),
+                        "--worktree / --no-worktree Override automatic dirty-worktree overlay".to_string(),
                     ],
                 },
                 HelpSection {
                     heading: "Agent Best Practices".to_string(),
                     items: vec![
-                        "Use ONE well-phrased query with --top-k 10..15 rather than 10 narrow sweeps.".to_string(),
-                        "Read only the exact [start_line..end_line] span returned by lat query.".to_string(),
-                        "Do NOT use repeated `lat query` calls to list every caller of a known symbol; use `lat blast` + `rg`.".to_string(),
+                        "Use ONE well-phrased query with --include-source to avoid extra read_file turns.".to_string(),
+                        "Do NOT repeat `lat query` to list callers of a known symbol; use `lat trace <symbol>` + `rg`.".to_string(),
                     ],
                 },
             ],
@@ -953,7 +1376,7 @@ fn build_help_document(topic: Option<&str>) -> Result<HelpDocument> {
                 HelpSection {
                     heading: "Core Tables (see `lat query --help` for full DDL)".to_string(),
                     items: vec![
-                        "rev_files (TEMP): path TEXT, blob_oid BLOB, language TEXT  (populated from git --rev)".to_string(),
+                        "rev_files (TEMP): path TEXT, blob_oid BLOB, language TEXT  (from --rev / --worktree)".to_string(),
                         "blob_symbols:     blob_oid BLOB, symbol_name TEXT, kind TEXT, start_line INT, end_line INT, raw_hash BLOB, norm_hash BLOB, is_test INT".to_string(),
                         "blob_edges:       blob_oid BLOB, src_symbol TEXT, src_start_line INT, dst_symbol TEXT, edge_kind TEXT, confidence REAL".to_string(),
                         "file_imports:     blob_oid BLOB, import_target TEXT".to_string(),
@@ -965,30 +1388,23 @@ fn build_help_document(topic: Option<&str>) -> Result<HelpDocument> {
                     items: vec![
                         "lat query --raw \"SELECT rf.path, bs.symbol_name, (bs.end_line - bs.start_line + 1) AS lines FROM rev_files rf JOIN blob_symbols bs USING(blob_oid) WHERE bs.is_test = 0 ORDER BY lines DESC LIMIT 10\"".to_string(),
                         "lat query --raw \"SELECT be.dst_symbol, COUNT(*) AS refs FROM rev_files rf JOIN blob_edges be USING(blob_oid) WHERE be.edge_kind='calls' GROUP BY be.dst_symbol ORDER BY refs DESC LIMIT 15\" --json".to_string(),
-                        "Note: SQLite runs with SQLITE_OPEN_READ_ONLY + PRAGMA query_only = ON; writes/DDL are rejected.".to_string(),
                     ],
                 },
             ],
             tool_matrix: Vec::new(),
             available_topics,
         }),
-        Some("blast") => Ok(HelpDocument {
-            topic: "blast".to_string(),
-            title: "lat blast — Multi-Hop Structural Call & Dependency Graph".to_string(),
-            summary: "Trace 1-to-3 hop upstream callers, downstream callees, trait/interface implementations, covering tests, and config links in < 5 ms.".to_string(),
+        Some("trace") | Some("blast") => Ok(HelpDocument {
+            topic: "trace".to_string(),
+            title: "lat trace — Unified Radial Blast Radius & Shortest Directed Path".to_string(),
+            summary: "Single-symbol mode traces 1–3 hop callers/callees/impls/tests/configs (`lat trace <symbol>`). Two-symbol mode finds the shortest directed call/impl/import path (`lat trace <from> <to>`).".to_string(),
             sections: vec![
                 HelpSection {
                     heading: "Usage & Flags".to_string(),
                     items: vec![
-                        "lat blast <symbol> [--rev HEAD] [--hops 2] [--min-confidence 0.7] [--json]".to_string(),
-                        "Supports exact symbol names (e.g. `ExtractedSymbol`) or `Type::method` suffixes.".to_string(),
-                    ],
-                },
-                HelpSection {
-                    heading: "Pairing with `rg` / `grep`".to_string(),
-                    items: vec![
-                        "Run `lat blast <symbol>` FIRST to map structural callers, covering tests, and trait impls.".to_string(),
-                        "Follow with one `rg` / `grep` sweep when 100%-recall literal or macro token matches across all files are required.".to_string(),
+                        "lat trace <symbol> [--hops 2] [--path <prefix>] [--kind <kind>] [--include-source] [--max-tokens 4000] [--json]".to_string(),
+                        "lat trace <from_symbol> <to_symbol> [--max-hops 6] [--min-confidence 0.7] [--include-source] [--json]".to_string(),
+                        "Legacy alias: `lat blast <symbol>` forwards cleanly to `lat trace <symbol>`.".to_string(),
                     ],
                 },
             ],
@@ -997,32 +1413,45 @@ fn build_help_document(topic: Option<&str>) -> Result<HelpDocument> {
         }),
         Some("drift") => Ok(HelpDocument {
             topic: "drift".to_string(),
-            title: "lat drift — AST Semantic Drift Between Git Revisions".to_string(),
-            summary: "Compare two Git trees (<revA>..<revB>), detect cross-file symbol moves, and rank genuine behavioral logic changes above formatting, comment, or Cargo/version churn.".to_string(),
+            title: "lat drift — AST Semantic Drift (Committed & Uncommitted Worktree)".to_string(),
+            summary: "Compare two Git trees (<revA>..<revB>) or `HEAD..WORKTREE` (default when dirty) to rank behavioral logic changes above formatting and version-bump churn.".to_string(),
             sections: vec![
                 HelpSection {
                     heading: "Usage & Output".to_string(),
                     items: vec![
-                        "lat drift HEAD~5..HEAD [--json]".to_string(),
-                        "Statuses: modified | moved_and_modified | moved | formatting_only | added | removed".to_string(),
+                        "lat drift [revA..revB] [--worktree | --no-worktree] [--json]".to_string(),
+                        "When <rev_range> is omitted: diffs HEAD..WORKTREE if uncommitted changes exist, else HEAD~1..HEAD.".to_string(),
                     ],
                 },
             ],
             tool_matrix: Vec::new(),
             available_topics,
         }),
+        Some("status") => Ok(HelpDocument {
+            topic: "status".to_string(),
+            title: "lat status — Git Health, Embedding Coverage & Live Model Ping".to_string(),
+            summary: "Inspect Git branch/dirty count/exclude/hooks, per-language symbol & edge counts, embedding coverage %, and run a live 1-phrase model ping.".to_string(),
+            sections: vec![HelpSection {
+                heading: "Usage & Flags".to_string(),
+                items: vec![
+                    "lat status [--rev <REV>] [--worktree | --no-worktree] [--no-ping] [--json]".to_string(),
+                ],
+            }],
+            tool_matrix: Vec::new(),
+            available_topics,
+        }),
         Some("init-ai") | Some("init_ai") | Some("ai") => Ok(HelpDocument {
             topic: "init-ai".to_string(),
             title: "lat init-ai — Configure AI Coding Agents, Skills & MCP".to_string(),
-            summary: "Install standardized `SKILL.md` skills, non-destructively merge MCP server entries, and append idempotent routing pointers in AGENTS.md and CLAUDE.md.".to_string(),
+            summary: "Install standardized `SKILL.md` skills, merge MCP configs (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`), and append idempotent routing pointers across Copilot, Claude, Cursor, Codex, and Gemini.".to_string(),
             sections: vec![
                 HelpSection {
                     heading: "Usage & Generated Files".to_string(),
                     items: vec![
-                        "lat init-ai [--tools all|claude,cursor,codex,gemini,agents] [--force] [--json]".to_string(),
-                        "Skills:  .agents/skills/lattice/SKILL.md, .claude/skills/lattice/SKILL.md, .cursor/skills/lattice/SKILL.md".to_string(),
-                        "MCP:     .mcp.json, .cursor/mcp.json (preserves existing mcpServers entries)".to_string(),
-                        "Rules:   AGENTS.md, CLAUDE.md (idempotent <!-- lattice-routing-rules --> block)".to_string(),
+                        "lat init-ai [--tools all|copilot,claude,cursor,codex,gemini,agents] [--force] [--json]".to_string(),
+                        "Skills:  .agents/skills/lattice/, .claude/skills/lattice/, .cursor/skills/lattice/, .github/skills/lattice/".to_string(),
+                        "MCP:     .mcp.json (type=local), .cursor/mcp.json, .vscode/mcp.json (servers.lattice type=stdio)".to_string(),
+                        "Rules:   AGENTS.md, CLAUDE.md, .github/copilot-instructions.md (<!-- lattice-routing-rules -->)".to_string(),
                     ],
                 },
             ],
@@ -1039,7 +1468,6 @@ fn build_help_document(topic: Option<&str>) -> Result<HelpDocument> {
                     items: vec![
                         "lat init [--rev HEAD] [--no-hooks] [--json]".to_string(),
                         "Installs idempotent # lattice-auto-index post-commit and post-checkout hooks running `nice -n 15 lat index --quiet >/dev/null 2>&1 &`.".to_string(),
-                        "Offline-safe: works with DeterministicFeatureHasherEmbedder if no GGUF model or EMBEDDING_URL is configured.".to_string(),
                     ],
                 },
             ],

@@ -425,10 +425,21 @@ fn mcp_stdio_json_rpc_roundtrip() {
     assert_eq!(responses.len(), 4, "notification must not emit response");
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(responses[0]["result"]["serverInfo"]["name"], "lattice");
+    assert_eq!(responses[0]["result"]["serverInfo"]["version"], "0.9.0");
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 3);
-    assert!(tools.iter().any(|t| t["name"] == "get_symbol_blast_radius"));
+    assert_eq!(tools.len(), 4);
+    for expected in [
+        "get_repo_overview",
+        "query_semantic_graph",
+        "trace_symbols",
+        "get_semantic_drift",
+    ] {
+        assert!(
+            tools.iter().any(|t| t["name"] == expected),
+            "missing v0.9 MCP tool {expected}"
+        );
+    }
 
     let q_text = responses[2]["result"]["content"][0]["text"].as_str().unwrap();
     let q_json: Value = serde_json::from_str(q_text).unwrap();
@@ -2113,6 +2124,7 @@ pub fn validate_crc(x: i32) -> i32 {
             rev: "HEAD".to_string(),
             hops: 2,
             min_confidence: 0.7,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -2251,7 +2263,7 @@ pub fn validate_crc(x: i32) -> i32 {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     let tools = lines[0]["result"]["tools"].as_array().unwrap();
-    assert!(tools.iter().any(|t| t["name"] == "get_symbol_blast_radius"));
+    assert!(tools.iter().any(|t| t["name"] == "trace_symbols"));
     let blast_text = lines[1]["result"]["content"][0]["text"].as_str().unwrap();
     let blast_payload: Value = serde_json::from_str(blast_text).unwrap();
     assert!(
@@ -2536,8 +2548,10 @@ fn help_and_query_long_help_output_docs() {
     let h_out = String::from_utf8_lossy(&h.stdout);
     assert!(h_out.contains("lat init"));
     assert!(h_out.contains("lat init-ai"));
+    assert!(h_out.contains("lat status"));
+    assert!(h_out.contains("lat map"));
     assert!(h_out.contains("lat query --raw"));
-    assert!(h_out.contains("lat blast"));
+    assert!(h_out.contains("lat trace"));
     assert!(h_out.contains("Tool Selection Matrix"));
 
     let h_json = Command::new(bin).args(["help", "--json"]).output().unwrap();
@@ -2546,7 +2560,9 @@ fn help_and_query_long_help_output_docs() {
     assert_eq!(hj["topic"], json!("overview"));
     assert!(!hj["tool_matrix"].as_array().unwrap().is_empty());
 
-    for topic in ["query", "raw", "blast", "drift", "init-ai", "init"] {
+    for topic in [
+        "map", "query", "raw", "trace", "drift", "status", "init-ai", "init",
+    ] {
         let res = Command::new(bin).args(["help", topic]).output().unwrap();
         assert!(res.status.success(), "topic {topic} failed");
     }
@@ -2702,17 +2718,20 @@ fn init_ai_generates_skills_merges_mcp_and_updates_docs_idempotently() {
         String::from_utf8_lossy(&out1.stderr)
     );
     let rep1: Value = serde_json::from_slice(&out1.stdout).unwrap();
-    assert!(rep1["actions"].as_array().unwrap().len() >= 7);
+    assert!(rep1["actions"].as_array().unwrap().len() >= 10);
 
     for skill_rel in [
         ".agents/skills/lattice/SKILL.md",
         ".claude/skills/lattice/SKILL.md",
         ".cursor/skills/lattice/SKILL.md",
+        ".github/skills/lattice/SKILL.md",
     ] {
         let content = fs::read_to_string(dir.path().join(skill_rel)).unwrap();
         assert!(content.starts_with("---\nname: lattice\n"));
         assert!(content.contains("lat query --raw"));
-        assert!(content.contains("lat blast"));
+        assert!(content.contains("lat trace"));
+        assert!(content.contains("lat map"));
+        assert!(content.contains("lat status"));
     }
 
     for mcp_rel in [".mcp.json", ".cursor/mcp.json"] {
@@ -2724,6 +2743,21 @@ fn init_ai_generates_skills_merges_mcp_and_updates_docs_idempotently() {
     let root_mcp: Value =
         serde_json::from_str(&fs::read_to_string(dir.path().join(".mcp.json")).unwrap()).unwrap();
     assert_eq!(root_mcp["mcpServers"]["existing"]["command"], json!("foo"));
+    assert_eq!(root_mcp["mcpServers"]["lattice"]["type"], json!("local"));
+
+    let vscode_mcp: Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join(".vscode/mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(vscode_mcp["servers"]["lattice"]["type"], json!("stdio"));
+    assert_eq!(vscode_mcp["servers"]["lattice"]["command"], json!("lat"));
+    assert_eq!(vscode_mcp["servers"]["lattice"]["args"], json!(["mcp"]));
+
+    let copilot_md =
+        fs::read_to_string(dir.path().join(".github/copilot-instructions.md")).unwrap();
+    assert_eq!(
+        copilot_md.matches("<!-- lattice-routing-rules -->").count(),
+        1
+    );
 
     let agents_md = fs::read_to_string(dir.path().join("AGENTS.md")).unwrap();
     assert!(agents_md.contains("Always run unit tests before committing."));
@@ -2740,5 +2774,480 @@ fn init_ai_generates_skills_merges_mcp_and_updates_docs_idempotently() {
     for action in rep2["actions"].as_array().unwrap() {
         assert_eq!(action["status"], json!("unchanged"), "action {action:?} should be unchanged");
     }
+}
+
+#[test]
+fn version_and_status_reports_git_coverage_and_ping() {
+    let bin = env!("CARGO_BIN_EXE_lattice");
+
+    let ver_long = Command::new(bin).args(["--version"]).output().unwrap();
+    assert!(ver_long.status.success());
+    assert_eq!(String::from_utf8_lossy(&ver_long.stdout).trim(), "lattice 0.9.0");
+
+    let ver_short = Command::new(bin).args(["-V"]).output().unwrap();
+    assert!(ver_short.status.success());
+    assert_eq!(String::from_utf8_lossy(&ver_short.stdout).trim(), "lattice 0.9.0");
+
+    let dir = init_repo();
+    commit_file(
+        dir.path(),
+        "src/lib.rs",
+        br#"
+pub fn compute_hash(v: i32) -> i32 { v + 42 }
+pub fn entry_point(v: i32) -> i32 { compute_hash(v) }
+"#,
+        "init status repo",
+    );
+
+    // Before indexing: `lat status --no-ping --json` must not create `.lattice/index.db`
+    let pre_status = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "status",
+            "--no-ping",
+            "--json",
+        ])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .unwrap();
+    assert!(
+        pre_status.status.success(),
+        "pre status failed: {}",
+        String::from_utf8_lossy(&pre_status.stderr)
+    );
+    let pre_json: Value = serde_json::from_slice(&pre_status.stdout).unwrap();
+    assert_eq!(pre_json["db_exists"], json!(false));
+    assert!(!dir.path().join(".lattice/index.db").exists());
+    assert_eq!(pre_json["ping"]["status"], json!("skipped"));
+    assert!(pre_json["total_files"].as_u64().unwrap() >= 1);
+
+    // Warm via `lat init` (with hooks) and verify `lat status --json`
+    let init_out = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "init"])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .unwrap();
+    assert!(init_out.status.success());
+
+    let post_status = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "status", "--json"])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .unwrap();
+    assert!(post_status.status.success());
+    let sj: Value = serde_json::from_slice(&post_status.stdout).unwrap();
+    assert_eq!(sj["db_exists"], json!(true));
+    assert!(sj["db_size_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(sj["git"]["exclude_configured"], json!(true));
+    let hooks = sj["git"]["hooks"].as_array().unwrap();
+    assert!(hooks.iter().any(|h| h["name"] == "post-commit" && h["status"] == "installed"));
+    assert!(hooks.iter().any(|h| h["name"] == "post-checkout" && h["status"] == "installed"));
+    assert_eq!(sj["git"]["dirty_files"], json!(0));
+    assert!(sj["total_symbols"].as_u64().unwrap() >= 2);
+    assert!(sj["blob_edges"].as_u64().unwrap() >= 1);
+    assert_eq!(sj["embedded_symbols"], sj["unique_symbols_for_embedding"]);
+    assert!((sj["embedding_coverage_pct"].as_f64().unwrap() - 100.0).abs() < 0.01);
+    assert_eq!(sj["embedding_backend"], json!("DeterministicFeatureHasherEmbedder"));
+    assert_eq!(sj["ping"]["status"], json!("healthy"));
+}
+
+#[test]
+fn init_ai_copilot_generates_github_skills_instructions_and_vscode_mcp() {
+    let dir = init_repo();
+    commit_file(dir.path(), "src/lib.rs", b"pub fn copilot_ok() {}\n", "init");
+
+    fs::create_dir_all(dir.path().join(".vscode")).unwrap();
+    fs::write(
+        dir.path().join(".vscode/mcp.json"),
+        r#"{"inputs":[{"id":"existing_token"}],"servers":{"other":{"type":"stdio","command":"other-mcp"}}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join(".github")).unwrap();
+    fs::write(
+        dir.path().join(".github/copilot-instructions.md"),
+        "# Existing Copilot Rules\n\nPrefer Result over unwrap.\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join(".github/mcp.json"),
+        r#"{"mcpServers":{"gh":{"command":"gh-mcp","args":[]}}}"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let out = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "init-ai",
+            "--tools",
+            "copilot",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "copilot init-ai failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Must not create unrelated tool files when `--tools copilot` is passed
+    assert!(!dir.path().join(".claude/skills/lattice/SKILL.md").exists());
+    assert!(!dir.path().join(".cursor/mcp.json").exists());
+
+    // `.github/skills/lattice/SKILL.md`
+    let skill = fs::read_to_string(dir.path().join(".github/skills/lattice/SKILL.md")).unwrap();
+    assert!(skill.starts_with("---\nname: lattice\n"));
+    assert!(skill.contains("lat map"));
+    assert!(skill.contains("lat trace"));
+
+    // `.github/copilot-instructions.md` preserves user prose + injects single marker block
+    let instr = fs::read_to_string(dir.path().join(".github/copilot-instructions.md")).unwrap();
+    assert!(instr.contains("Prefer Result over unwrap."));
+    assert_eq!(instr.matches("<!-- lattice-routing-rules -->").count(), 1);
+    assert_eq!(instr.matches("<!-- /lattice-routing-rules -->").count(), 1);
+
+    // `.vscode/mcp.json` preserves inputs and sibling servers while merging `servers.lattice`
+    let vscode: Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join(".vscode/mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(vscode["inputs"][0]["id"], json!("existing_token"));
+    assert_eq!(vscode["servers"]["other"]["command"], json!("other-mcp"));
+    assert_eq!(vscode["servers"]["lattice"]["type"], json!("stdio"));
+    assert_eq!(vscode["servers"]["lattice"]["command"], json!("lat"));
+    assert_eq!(vscode["servers"]["lattice"]["args"], json!(["mcp"]));
+
+    // `.github/mcp.json` merged because it existed
+    let gh_mcp: Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join(".github/mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(gh_mcp["mcpServers"]["gh"]["command"], json!("gh-mcp"));
+    assert_eq!(gh_mcp["mcpServers"]["lattice"]["type"], json!("local"));
+    assert_eq!(gh_mcp["mcpServers"]["lattice"]["command"], json!("lat"));
+
+    // Idempotent second run
+    let out2 = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "init-ai",
+            "--tools",
+            "copilot",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    let rep2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    for action in rep2["actions"].as_array().unwrap() {
+        assert_eq!(action["status"], json!("unchanged"));
+    }
+}
+
+#[test]
+fn universal_worktree_overlay_without_db_pollution() {
+    let dir = init_repo();
+    commit_file(
+        dir.path(),
+        "src/lib.rs",
+        br#"
+pub fn committed_helper() -> i32 { 1 }
+pub fn stable_api() -> i32 { committed_helper() }
+"#,
+        "base commit",
+    );
+
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let init_out = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "init", "--no-hooks"])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .unwrap();
+    assert!(init_out.status.success());
+
+    let db_path = dir.path().join(".lattice/index.db");
+    let count_blobs = || -> i64 {
+        let out = Command::new(bin)
+            .args([
+                "--repo",
+                dir.path().to_str().unwrap(),
+                "query",
+                "--raw",
+                "SELECT COUNT(*) AS cnt FROM parsed_blobs",
+                "--no-worktree",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+        rows[0]["cnt"].as_i64().unwrap()
+    };
+    let baseline_blobs = count_blobs();
+    assert!(db_path.exists());
+
+    // Edit tracked file + create brand-new untracked file (both uncommitted)
+    fs::write(
+        dir.path().join("src/lib.rs"),
+        br#"
+pub fn committed_helper() -> i32 { 2 }
+pub fn dirty_modified_logic() -> i32 { committed_helper() + 10 }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/untracked_mod.rs"),
+        br#"
+pub fn brand_new_untracked_fn() -> i32 { crate::committed_helper() + 99 }
+"#,
+    )
+    .unwrap();
+
+    // 1. Default `lat drift` (no args) automatically inspects HEAD..WORKTREE when dirty
+    let drift_out = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "drift", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        drift_out.status.success(),
+        "auto-worktree drift failed: {}",
+        String::from_utf8_lossy(&drift_out.stderr)
+    );
+    let drift_json: Value = serde_json::from_slice(&drift_out.stdout).unwrap();
+    assert_eq!(drift_json["rev_a"], json!("HEAD"));
+    assert_eq!(drift_json["rev_b"], json!("WORKTREE"));
+    let entries = drift_json["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["symbol_name"] == "dirty_modified_logic"));
+    assert!(entries.iter().any(|e| e["symbol_name"] == "brand_new_untracked_fn"));
+
+    // 2. Default `lat query` sees dirty/untracked symbols while `--no-worktree` ignores them
+    let q_wt = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "query",
+            "brand_new_untracked_fn",
+            "--json",
+        ])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .unwrap();
+    assert!(q_wt.status.success());
+    let q_wt_json: Value = serde_json::from_slice(&q_wt.stdout).unwrap();
+    assert!(
+        q_wt_json["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["symbol_name"] == "brand_new_untracked_fn")
+    );
+
+    let q_clean = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "query",
+            "brand_new_untracked_fn",
+            "--no-worktree",
+            "--json",
+        ])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .unwrap();
+    assert!(q_clean.status.success());
+    let q_clean_json: Value = serde_json::from_slice(&q_clean.stdout).unwrap();
+    assert!(
+        !q_clean_json["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["symbol_name"] == "brand_new_untracked_fn")
+    );
+
+    // 3. `lat trace` and `lat query --raw` with worktree overlay see untracked file
+    let tr_wt = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "trace",
+            "brand_new_untracked_fn",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(tr_wt.status.success());
+    let tr_json: Value = serde_json::from_slice(&tr_wt.stdout).unwrap();
+    assert!(
+        tr_json["downstream_callees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["symbol_name"] == "committed_helper")
+    );
+
+    let raw_wt = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "query",
+            "--raw",
+            "SELECT path FROM rev_files ORDER BY path",
+            "--worktree",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(raw_wt.status.success());
+    let raw_rows: Vec<Value> = serde_json::from_slice(&raw_wt.stdout).unwrap();
+    assert!(raw_rows.iter().any(|r| r["path"] == "src/untracked_mod.rs"));
+
+    // 4. SQLite `parsed_blobs` count must NOT grow from dirty/untracked overlay queries
+    assert_eq!(count_blobs(), baseline_blobs);
+}
+
+#[test]
+fn map_and_unified_trace_radial_path_filters_and_inline_source() {
+    let dir = init_repo();
+    commit_file(
+        dir.path(),
+        "src/api/handler.rs",
+        br#"
+use crate::core::auth::verify_session;
+
+pub fn handle_request(token: &str) -> bool {
+    verify_session(token)
+}
+"#,
+        "add api",
+    );
+    commit_file(
+        dir.path(),
+        "src/core/auth.rs",
+        br#"
+use crate::db::store::load_user_row;
+
+pub fn verify_session(token: &str) -> bool {
+    load_user_row(token) > 0
+}
+"#,
+        "add auth",
+    );
+    commit_file(
+        dir.path(),
+        "src/db/store.rs",
+        br#"
+pub fn load_user_row(key: &str) -> i32 {
+    key.len() as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_load_user_row() {
+        assert_eq!(load_user_row("abc"), 3);
+    }
+}
+"#,
+        "add store",
+    );
+
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let init_out = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "init", "--no-hooks"])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .unwrap();
+    assert!(init_out.status.success());
+
+    // 1. `lat map --json` summarizes modules, entrypoints, hub symbols, untested symbols
+    let map_out = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "map", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        map_out.status.success(),
+        "lat map failed: {}",
+        String::from_utf8_lossy(&map_out.stderr)
+    );
+    let mj: Value = serde_json::from_slice(&map_out.stdout).unwrap();
+    assert_eq!(mj["total_files"], json!(3));
+    assert!(mj["total_symbols"].as_u64().unwrap() >= 4);
+    assert!(!mj["top_modules"].as_array().unwrap().is_empty());
+    assert!(
+        mj["entrypoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["symbol_name"] == "handle_request")
+    );
+
+    // 2. 2-arg `lat trace handle_request load_user_row --include-source --json` finds shortest path with source
+    let path_out = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "trace",
+            "handle_request",
+            "load_user_row",
+            "--include-source",
+            "--max-tokens",
+            "2000",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        path_out.status.success(),
+        "lat trace path failed: {}",
+        String::from_utf8_lossy(&path_out.stderr)
+    );
+    let pj: Value = serde_json::from_slice(&path_out.stdout).unwrap();
+    assert_eq!(pj["found"], json!(true));
+    assert_eq!(pj["hop_count"], json!(2));
+    let hops = pj["hops"].as_array().unwrap();
+    assert_eq!(hops[0]["from_symbol"], json!("handle_request"));
+    assert_eq!(hops[0]["to_symbol"], json!("verify_session"));
+    assert_eq!(hops[1]["from_symbol"], json!("verify_session"));
+    assert_eq!(hops[1]["to_symbol"], json!("load_user_row"));
+    assert!(hops[0]["from_source"].as_str().unwrap().contains("verify_session"));
+    assert!(pj["source_tokens_used"].as_u64().unwrap() > 0);
+
+    // 3. `lat query --path src/core --kind function --include-source --max-tokens 1500 --json`
+    let q_filt = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "query",
+            "verify",
+            "--path",
+            "src/core",
+            "--kind",
+            "function",
+            "--include-source",
+            "--max-tokens",
+            "1500",
+            "--json",
+        ])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .unwrap();
+    assert!(q_filt.status.success());
+    let qfj: Value = serde_json::from_slice(&q_filt.stdout).unwrap();
+    let res = qfj["results"].as_array().unwrap();
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0]["symbol_name"], json!("verify_session"));
+    assert_eq!(res[0]["path"], json!("src/core/auth.rs"));
+    assert!(res[0]["source"].as_str().unwrap().contains("load_user_row"));
 }
 

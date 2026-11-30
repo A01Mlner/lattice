@@ -6,8 +6,9 @@ This repository develops **`lattice` (`lat`)**, a Rust semantic Git sidecar and 
 
 <!-- lattice-routing-rules -->
 ## Lattice (`lat`) Tool-Routing Rules
-1. **Concept Discovery & Bug Localization:** Run `lat query "<concept>"` (or MCP `query_semantic_graph`) FIRST; read only the returned `path:start-end` line spans instead of whole files.
-2. **Blast Radius & Callers:** Run `lat blast <symbol>` (or MCP `get_symbol_blast_radius`) FIRST for 1–3 hop callers/callees/impls/tests/configs; pair with `rg` when 100% literal/macro recall is needed. Never repeat `lat query` to enumerate callers.
-3. **Behavioral Drift Audit:** Run `lat drift <revA>..<revB>` (or MCP `get_semantic_drift`) FIRST to isolate logic changes from formatting or version-bump churn.
-4. **Structural & Metric Audits:** Run `lat query --raw "<sql>"` (joins `TEMP.rev_files` with `blob_symbols`/`blob_edges`); run `lat help` or read `.agents/skills/lattice/SKILL.md` for schema & examples.
+1. **Repo Map & Onboarding:** Run `lat map` (or MCP `get_repo_overview`) FIRST on unfamiliar codebases for modules, hubs, entrypoints, and untested functions.
+2. **Concept Discovery & Inline Code:** Run `lat query "<concept>" --include-source` (or MCP `query_semantic_graph`) FIRST; scope with `--path`/`--kind` instead of broad sweeps or full-file reads.
+3. **Blast Radius & Execution Paths:** Run `lat trace <symbol>` for callers/callees/impls/tests (pair with `rg` for 100% literal recall; never repeat `lat query` for callers) or `lat trace <from> <to>` for shortest directed call chains (`trace_symbols`).
+4. **Behavioral & Worktree Drift:** Run `lat drift [revA..revB]` (`get_semantic_drift`) FIRST to audit commits or uncommitted `HEAD..WORKTREE` edits (all commands auto-overlay dirty worktree files unless `--no-worktree`).
+5. **Structural SQL & Health:** Run `lat query --raw "<sql>"` (`TEMP.rev_files` + `blob_symbols`/`blob_edges`) or `lat status`; check `.agents/skills/lattice/SKILL.md` (or `.github/skills/lattice/SKILL.md`) for full schema & patterns.
 <!-- /lattice-routing-rules -->

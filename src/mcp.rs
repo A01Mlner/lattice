@@ -5,7 +5,10 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::drift::{BlastOptions, QueryOptions, run_blast, run_drift, run_query};
+use crate::drift::{
+    BlastOptions, MapOptions, QueryOptions, TracePathOptions, run_drift_with_options, run_map,
+    run_query, run_trace_path, run_trace_radial,
+};
 use crate::embed::default_embedder;
 use crate::git::GitRepo;
 use crate::store::Store;
@@ -119,8 +122,43 @@ fn dispatch_request(
             result: Some(json!({
                 "tools": [
                     {
+                        "name": "get_repo_overview",
+                        "description": "Repository architectural overview (< 15 ms): returns language counts, top modules/directories, hub symbols ranked by incoming calls+implements degree, main entrypoints, and largest untested production functions. Run FIRST when onboarding to an unfamiliar codebase.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "rev": {
+                                    "type": "string",
+                                    "description": "Optional base Git revision (defaults to HEAD + dirty worktree unless worktree=false)"
+                                },
+                                "worktree": {
+                                    "type": "boolean",
+                                    "description": "Overlay uncommitted working-tree files in memory (defaults to true when rev is omitted, false when rev is specified)"
+                                },
+                                "top": {
+                                    "type": "integer",
+                                    "description": "Max entries per section (default: 15)",
+                                    "default": 15,
+                                    "minimum": 1
+                                },
+                                "path": {
+                                    "type": "string",
+                                    "description": "Optional file path prefix filter"
+                                },
+                                "kind": {
+                                    "type": "string",
+                                    "description": "Optional comma-separated symbol kind filter (e.g. function,method,struct)"
+                                },
+                                "repo_path": {
+                                    "type": "string",
+                                    "description": "Path inside the target Git repository (default: server working repo)"
+                                }
+                            }
+                        }
+                    },
+                    {
                         "name": "query_semantic_graph",
-                        "description": "Concept discovery & bug localization: semantically search symbols by intent/behavior in a Git revision and return top-K symbols with line spans and 1-hop import neighbors. Use FIRST when searching by concept or locating unfamiliar modules; NEVER run repeated query_semantic_graph calls to enumerate all callers of a known identifier (use get_symbol_blast_radius + rg instead).",
+                        "description": "Concept discovery & bug localization: semantically search symbols by intent/behavior, optionally scoped by path/kind and returning inline source code snippets within max_tokens. Use FIRST for concept search or bug localization; NEVER repeat query_semantic_graph to enumerate callers of a known symbol (use trace_symbols + rg).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -130,8 +168,11 @@ fn dispatch_request(
                                 },
                                 "rev": {
                                     "type": "string",
-                                    "description": "Git revision to search (default: HEAD)",
-                                    "default": "HEAD"
+                                    "description": "Optional Git revision to search (defaults to HEAD + dirty worktree unless worktree=false)"
+                                },
+                                "worktree": {
+                                    "type": "boolean",
+                                    "description": "Overlay uncommitted working-tree files in memory (defaults to true when rev is omitted, false when rev is specified)"
                                 },
                                 "top_k": {
                                     "type": "integer",
@@ -149,6 +190,24 @@ fn dispatch_request(
                                     "description": "Disable the 0.85x production-first ranking multiplier on test symbols",
                                     "default": false
                                 },
+                                "path": {
+                                    "type": "string",
+                                    "description": "Optional file path prefix filter"
+                                },
+                                "kind": {
+                                    "type": "string",
+                                    "description": "Optional comma-separated symbol kind filter (e.g. function,method,struct)"
+                                },
+                                "include_source": {
+                                    "type": "boolean",
+                                    "description": "Include exact symbol source code bodies from the active snapshot",
+                                    "default": false
+                                },
+                                "max_tokens": {
+                                    "type": "integer",
+                                    "description": "Token budget for inline source snippets when include_source=true (default: 4000)",
+                                    "default": 4000
+                                },
                                 "full_index": {
                                     "type": "boolean",
                                     "description": "Embed all missing symbols instead of using two-stage cold retrieval",
@@ -163,31 +222,63 @@ fn dispatch_request(
                         }
                     },
                     {
-                        "name": "get_symbol_blast_radius",
-                        "description": "Blast radius & refactor impact (<5 ms): trace 1-to-3 hop structural upstream callers, downstream callees, trait/interface implementations, covering tests, and config dependencies for a known symbol from the typed blob_edges graph. Use FIRST for refactor impact analysis; pair with rg when 100%-recall literal string/macro reference enumeration across the entire repo is required.",
+                        "name": "trace_symbols",
+                        "description": "Structural dependency & execution path tracing (< 5 ms): when only `symbol` is passed, returns 1-to-3 hop radial blast radius (callers, callees, implementations, covering tests, config links). When `to_symbol` is also passed, finds the shortest directed execution/dependency path between `symbol` and `to_symbol`. Supports path/kind scoping, uncommitted worktree edits, and inline source snippets.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "symbol": {
                                     "type": "string",
-                                    "description": "Target symbol name (exact name or Type::method suffix)"
+                                    "description": "Target symbol name (or starting symbol when to_symbol is provided)"
+                                },
+                                "to_symbol": {
+                                    "type": "string",
+                                    "description": "Optional destination symbol to compute shortest directed path BFS"
                                 },
                                 "rev": {
                                     "type": "string",
-                                    "description": "Git revision to inspect (default: HEAD)",
-                                    "default": "HEAD"
+                                    "description": "Optional Git revision to inspect (defaults to HEAD + dirty worktree unless worktree=false)"
+                                },
+                                "worktree": {
+                                    "type": "boolean",
+                                    "description": "Overlay uncommitted working-tree files in memory"
                                 },
                                 "hops": {
                                     "type": "integer",
-                                    "description": "Traversal depth in hops (1..=3, default: 2)",
+                                    "description": "Radial hop depth (1..=3, default: 2)",
                                     "default": 2,
                                     "minimum": 1,
                                     "maximum": 3
+                                },
+                                "max_hops": {
+                                    "type": "integer",
+                                    "description": "Maximum path hops when to_symbol is set (1..=10, default: 6)",
+                                    "default": 6,
+                                    "minimum": 1,
+                                    "maximum": 10
                                 },
                                 "min_confidence": {
                                     "type": "number",
                                     "description": "Minimum edge confidence threshold (0.0..=1.0, default: 0.7)",
                                     "default": 0.7
+                                },
+                                "path": {
+                                    "type": "string",
+                                    "description": "Optional file path prefix filter"
+                                },
+                                "kind": {
+                                    "type": "string",
+                                    "description": "Optional comma-separated symbol kind filter"
+                                },
+                                "include_source": {
+                                    "type": "boolean",
+                                    "description": "Include exact symbol source code bodies within max_tokens",
+                                    "default": false
+                                },
+                                "max_tokens": {
+                                    "type": "integer",
+                                    "description": "Token budget for inline source snippets (default: 4000)",
+                                    "default": 4000
                                 },
                                 "repo_path": {
                                     "type": "string",
@@ -199,20 +290,23 @@ fn dispatch_request(
                     },
                     {
                         "name": "get_semantic_drift",
-                        "description": "Behavioral change audit: compute AST-level semantic drift and cross-file symbol moves between two Git revisions, ranking logic changes above formatting, comment, or dependency version-bump churn. Use FIRST when auditing commit ranges (revA..revB).",
+                        "description": "Behavioral change audit: compute AST-level semantic drift and cross-file symbol moves between two Git revisions or uncommitted worktree edits (`HEAD..WORKTREE` when rev_range is omitted and repo is dirty), ranking logic changes above formatting and version-bump churn.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "rev_range": {
                                     "type": "string",
-                                    "description": "Git revision range such as HEAD~5..HEAD or revA..revB"
+                                    "description": "Optional Git revision range such as HEAD~5..HEAD or HEAD..WORKTREE"
+                                },
+                                "worktree": {
+                                    "type": "boolean",
+                                    "description": "Diff base revision against uncommitted working-tree files"
                                 },
                                 "repo_path": {
                                     "type": "string",
                                     "description": "Path inside the target Git repository (default: server working repo)"
                                 }
-                            },
-                            "required": ["rev_range"]
+                            }
                         }
                     }
                 ]
@@ -252,6 +346,31 @@ fn handle_tool_call(id: Value, params: &Value, default_repo_path: &Path) -> RpcR
         .unwrap_or(default_repo_path);
 
     let result_json = match name {
+        "get_repo_overview" => {
+            let rev = args.get("rev").and_then(Value::as_str).map(str::to_string);
+            let worktree_flag = args.get("worktree").and_then(Value::as_bool);
+            let (worktree, no_worktree) = match worktree_flag {
+                Some(true) => (true, false),
+                Some(false) => (false, true),
+                None => (false, false),
+            };
+            let top = args
+                .get("top")
+                .and_then(Value::as_u64)
+                .map(|v| v.max(1) as usize)
+                .unwrap_or(15);
+            let path = args.get("path").and_then(Value::as_str).map(str::to_string);
+            let kind = args.get("kind").and_then(Value::as_str).map(str::to_string);
+            let opts = MapOptions {
+                rev,
+                worktree,
+                no_worktree,
+                top,
+                path,
+                kind,
+            };
+            execute_map(repo_path, &opts)
+        }
         "query_semantic_graph" => {
             let Some(query) = args.get("query").and_then(Value::as_str) else {
                 return RpcResponse {
@@ -264,7 +383,13 @@ fn handle_tool_call(id: Value, params: &Value, default_repo_path: &Path) -> RpcR
                     }),
                 };
             };
-            let rev = args.get("rev").and_then(Value::as_str).unwrap_or("HEAD");
+            let rev_arg = args.get("rev").and_then(Value::as_str);
+            let worktree_flag = args.get("worktree").and_then(Value::as_bool);
+            let (worktree, no_worktree) = match worktree_flag {
+                Some(true) => (true, false),
+                Some(false) => (false, true),
+                None => (false, false),
+            };
             let top_k = args
                 .get("top_k")
                 .and_then(Value::as_u64)
@@ -282,18 +407,36 @@ fn handle_tool_call(id: Value, params: &Value, default_repo_path: &Path) -> RpcR
                 .get("full_index")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let path = args.get("path").and_then(Value::as_str).map(str::to_string);
+            let kind = args.get("kind").and_then(Value::as_str).map(str::to_string);
+            let include_source = args
+                .get("include_source")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let max_tokens = args
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(4000);
 
             let opts = QueryOptions {
-                rev: rev.to_string(),
+                rev: rev_arg.unwrap_or("HEAD").to_string(),
+                explicit_rev: rev_arg.is_some(),
+                worktree,
+                no_worktree,
                 top_k,
                 full_index,
                 no_tests,
                 include_tests,
+                path,
+                kind,
+                include_source,
+                max_tokens,
                 verbose: false,
             };
             execute_query(repo_path, query, &opts)
         }
-        "get_symbol_blast_radius" => {
+        "trace_symbols" | "get_symbol_blast_radius" => {
             let Some(symbol) = args.get("symbol").and_then(Value::as_str) else {
                 return RpcResponse {
                     jsonrpc: "2.0",
@@ -305,37 +448,79 @@ fn handle_tool_call(id: Value, params: &Value, default_repo_path: &Path) -> RpcR
                     }),
                 };
             };
-            let rev = args.get("rev").and_then(Value::as_str).unwrap_or("HEAD");
-            let hops = args
-                .get("hops")
-                .and_then(Value::as_u64)
-                .map(|v| (v as usize).clamp(1, 3))
-                .unwrap_or(2);
+            let to_symbol = args.get("to_symbol").and_then(Value::as_str);
+            let rev_arg = args.get("rev").and_then(Value::as_str);
+            let worktree_flag = args.get("worktree").and_then(Value::as_bool);
+            let (worktree, no_worktree) = match worktree_flag {
+                Some(true) => (true, false),
+                Some(false) => (false, true),
+                None => (false, false),
+            };
             let min_confidence = args
                 .get("min_confidence")
                 .and_then(Value::as_f64)
                 .map(|v| v as f32)
                 .unwrap_or(0.7);
-            let opts = BlastOptions {
-                rev: rev.to_string(),
-                hops,
-                min_confidence,
-            };
-            execute_blast(repo_path, symbol, &opts)
+            let path = args.get("path").and_then(Value::as_str).map(str::to_string);
+            let kind = args.get("kind").and_then(Value::as_str).map(str::to_string);
+            let include_source = args
+                .get("include_source")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let max_tokens = args
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(4000);
+
+            if let Some(dest) = to_symbol {
+                let max_hops = args
+                    .get("max_hops")
+                    .and_then(Value::as_u64)
+                    .map(|v| (v as usize).clamp(1, 10))
+                    .unwrap_or(6);
+                let opts = TracePathOptions {
+                    rev: rev_arg.map(str::to_string),
+                    worktree,
+                    no_worktree,
+                    max_hops,
+                    min_confidence,
+                    path,
+                    kind,
+                    include_source,
+                    max_tokens,
+                };
+                execute_trace_path(repo_path, symbol, dest, &opts)
+            } else {
+                let hops = args
+                    .get("hops")
+                    .and_then(Value::as_u64)
+                    .map(|v| (v as usize).clamp(1, 3))
+                    .unwrap_or(2);
+                let opts = BlastOptions {
+                    rev: rev_arg.unwrap_or("HEAD").to_string(),
+                    explicit_rev: rev_arg.is_some(),
+                    worktree,
+                    no_worktree,
+                    hops,
+                    min_confidence,
+                    path,
+                    kind,
+                    include_source,
+                    max_tokens,
+                };
+                execute_blast(repo_path, symbol, &opts)
+            }
         }
         "get_semantic_drift" => {
-            let Some(rev_range) = args.get("rev_range").and_then(Value::as_str) else {
-                return RpcResponse {
-                    jsonrpc: "2.0",
-                    id,
-                    result: None,
-                    error: Some(RpcError {
-                        code: -32602,
-                        message: "Missing required argument 'rev_range'".to_string(),
-                    }),
-                };
+            let rev_range = args.get("rev_range").and_then(Value::as_str);
+            let worktree_flag = args.get("worktree").and_then(Value::as_bool);
+            let (worktree, no_worktree) = match worktree_flag {
+                Some(true) => (true, false),
+                Some(false) => (false, true),
+                None => (false, false),
             };
-            execute_drift(repo_path, rev_range)
+            execute_drift(repo_path, rev_range, worktree, no_worktree)
         }
         _ => {
             return RpcResponse {
@@ -382,6 +567,14 @@ fn handle_tool_call(id: Value, params: &Value, default_repo_path: &Path) -> RpcR
     }
 }
 
+fn execute_map(repo_path: &Path, opts: &MapOptions) -> Result<Value> {
+    let repo = GitRepo::open(repo_path)?;
+    let db_path = repo.ensure_lattice_dir()?;
+    let mut store = Store::open(&db_path)?;
+    let report = run_map(&repo, &mut store, opts)?;
+    Ok(serde_json::to_value(report)?)
+}
+
 fn execute_query(repo_path: &Path, query: &str, opts: &QueryOptions) -> Result<Value> {
     let repo = GitRepo::open(repo_path)?;
     let db_path = repo.ensure_lattice_dir()?;
@@ -391,12 +584,24 @@ fn execute_query(repo_path: &Path, query: &str, opts: &QueryOptions) -> Result<V
     Ok(serde_json::to_value(report)?)
 }
 
-fn execute_drift(repo_path: &Path, rev_range: &str) -> Result<Value> {
+fn execute_drift(
+    repo_path: &Path,
+    rev_range: Option<&str>,
+    worktree: bool,
+    no_worktree: bool,
+) -> Result<Value> {
     let repo = GitRepo::open(repo_path)?;
     let db_path = repo.ensure_lattice_dir()?;
     let mut store = Store::open(&db_path)?;
     let embedder = default_embedder()?;
-    let report = run_drift(&repo, &mut store, embedder.as_ref(), rev_range)?;
+    let report = run_drift_with_options(
+        &repo,
+        &mut store,
+        embedder.as_ref(),
+        rev_range,
+        worktree,
+        no_worktree,
+    )?;
     Ok(serde_json::to_value(report)?)
 }
 
@@ -404,6 +609,19 @@ fn execute_blast(repo_path: &Path, symbol: &str, opts: &BlastOptions) -> Result<
     let repo = GitRepo::open(repo_path)?;
     let db_path = repo.ensure_lattice_dir()?;
     let mut store = Store::open(&db_path)?;
-    let report = run_blast(&repo, &mut store, symbol, opts)?;
+    let report = run_trace_radial(&repo, &mut store, symbol, opts)?;
+    Ok(serde_json::to_value(report)?)
+}
+
+fn execute_trace_path(
+    repo_path: &Path,
+    from_symbol: &str,
+    to_symbol: &str,
+    opts: &TracePathOptions,
+) -> Result<Value> {
+    let repo = GitRepo::open(repo_path)?;
+    let db_path = repo.ensure_lattice_dir()?;
+    let mut store = Store::open(&db_path)?;
+    let report = run_trace_path(&repo, &mut store, from_symbol, to_symbol, opts)?;
     Ok(serde_json::to_value(report)?)
 }
