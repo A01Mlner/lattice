@@ -1,7 +1,9 @@
 # Agent Instructions
 
 <!-- lattice-routing-rules -->
-## Lattice (`lat`) Tool-Routing Rules
+## Lattice (`lat`) Tool-Routing Rules (MANDATORY)
+> **MANDATORY: Always query `lattice` before running `rg`, `Grep`, or `Glob`, or reading full files.**
+
 1. **Repo Map & Onboarding:** Run `lat map` (or MCP `get_repo_overview`) FIRST on unfamiliar codebases for modules, hubs, entrypoints, and untested functions.
 2. **Concept Discovery & Inline Code:** Run `lat query "<concept>" --include-source` (or MCP `query_semantic_graph`) FIRST; scope with `--path`/`--kind` instead of broad sweeps or full-file reads.
 3. **Blast Radius & Execution Paths:** Run `lat trace <symbol>` for callers/callees/impls/tests (pair with `rg` for 100% literal recall; never repeat `lat query` for callers) or `lat trace <from> <to>` for shortest directed call chains (`trace_symbols`).

@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "command": "lat hook prompt-submit",
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  }
+}
