@@ -33,6 +33,7 @@ impl LanguageExtractor for TomlExtractor {
         ExtractedFile {
             symbols,
             imports: Vec::new(),
+            edges: Vec::new(),
             had_errors: tree.root_node().has_error(),
         }
     }

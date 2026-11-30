@@ -31,6 +31,7 @@ impl LanguageExtractor for GraphqlExtractor {
         ExtractedFile {
             symbols,
             imports: Vec::new(),
+            edges: Vec::new(),
             had_errors: tree.root_node().has_error(),
         }
     }

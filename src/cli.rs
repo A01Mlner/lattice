@@ -7,7 +7,8 @@ use crate::ast::{
     LanguageInfo, active_feature_mode, compiled_languages, parse_blob_thread_local_with_path,
 };
 use crate::drift::{
-    DriftReport, IndexReport, QueryOptions, QueryReport, run_drift, run_index, run_query,
+    BlastEdgeHit, BlastOptions, BlastReport, DriftReport, IndexReport, QueryOptions, QueryReport,
+    run_blast, run_drift, run_index, run_query,
 };
 use crate::embed::default_embedder;
 use crate::git::GitRepo;
@@ -81,6 +82,23 @@ pub enum Commands {
         /// Rank test symbols without the 0.85x production-first multiplier
         #[arg(long, conflicts_with = "no_tests")]
         include_tests: bool,
+        /// Emit strict machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Trace 1-to-3 hop structural callers, callees, implementations, tests, and config links for a symbol
+    Blast {
+        /// Target symbol name (exact name or Type::method suffix)
+        symbol: String,
+        /// Target Git revision to inspect
+        #[arg(long, default_value = "HEAD")]
+        rev: String,
+        /// Traversal hop depth (1..=3)
+        #[arg(long, default_value_t = 2)]
+        hops: usize,
+        /// Minimum edge confidence threshold (0.0..=1.0)
+        #[arg(long, default_value_t = 0.7)]
+        min_confidence: f32,
         /// Emit strict machine-readable JSON output
         #[arg(long)]
         json: bool,
@@ -245,6 +263,28 @@ pub fn run() -> Result<()> {
                 println!("{}", serde_json::to_string(&report)?);
             } else {
                 print_query_human(&report);
+            }
+        }
+        Commands::Blast {
+            symbol,
+            rev,
+            hops,
+            min_confidence,
+            json,
+        } => {
+            let repo = GitRepo::open(&cli.repo)?;
+            let db_path = repo.ensure_lattice_dir()?;
+            let mut store = Store::open(&db_path)?;
+            let opts = BlastOptions {
+                rev,
+                hops,
+                min_confidence,
+            };
+            let report = run_blast(&repo, &mut store, &symbol, &opts)?;
+            if json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                print_blast_human(&report);
             }
         }
         Commands::Model { action } => match action {
@@ -555,5 +595,47 @@ fn print_query_human(report: &QueryReport) {
         if !hit.neighbor_files.is_empty() {
             println!("      neighbors: {}", hit.neighbor_files.join(", "));
         }
+    }
+}
+
+fn print_blast_human(report: &BlastReport) {
+    println!(
+        "Blast Radius \"{}\" @ {} (hops: {}, min_conf: {:.2}, {:.2} ms)",
+        report.symbol, report.rev, report.hops, report.min_confidence, report.elapsed_ms
+    );
+    if report.target_symbols.is_empty() {
+        println!("No matching target symbols found.");
+    } else {
+        println!("Targets ({}):", report.target_symbols.len());
+        for t in &report.target_symbols {
+            let tag = if t.is_test { " [test]" } else { "" };
+            println!(
+                "  {:<10} {} ({}:{}-{}){} | {}",
+                t.kind, t.symbol_name, t.path, t.start_line, t.end_line, tag, t.signature
+            );
+        }
+    }
+    print_blast_group("Upstream Callers", &report.upstream_callers);
+    print_blast_group("Downstream Callees", &report.downstream_callees);
+    print_blast_group("Implementations", &report.implementations);
+    print_blast_group("Covering Tests", &report.covering_tests);
+    print_blast_group("Config Links", &report.config_links);
+}
+
+fn print_blast_group(label: &str, hits: &[BlastEdgeHit]) {
+    if hits.is_empty() {
+        return;
+    }
+    println!("{label} ({}):", hits.len());
+    for h in hits {
+        let loc = if h.path.is_empty() {
+            "external".to_string()
+        } else {
+            format!("{}:{}-{}", h.path, h.start_line, h.end_line)
+        };
+        println!(
+            "  hop={} conf={:.2} [{:<13}] {:<10} {} ({})",
+            h.hop, h.confidence, h.edge_kind, h.kind, h.symbol_name, loc
+        );
     }
 }

@@ -2,9 +2,9 @@ use tree_sitter::{Language, Node, Tree};
 
 use super::common::{
     NormOptions, build_standard_symbol, compact_ws, is_comment_kind, node_text, qualify_dot,
-    summarize_brace_container,
+    strip_generic_args, summarize_brace_container,
 };
-use super::{ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
 
 pub struct KotlinExtractor;
 
@@ -30,6 +30,7 @@ impl LanguageExtractor for KotlinExtractor {
     fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
         let mut symbols = Vec::new();
         let mut imports = Vec::new();
+        let mut edges = Vec::new();
         let path_is_test = is_test_path(path);
         walk_kotlin(
             tree.root_node(),
@@ -39,10 +40,12 @@ impl LanguageExtractor for KotlinExtractor {
             path_is_test,
             &mut symbols,
             &mut imports,
+            &mut edges,
         );
         ExtractedFile {
             symbols,
             imports,
+            edges,
             had_errors: tree.root_node().has_error(),
         }
     }
@@ -66,6 +69,7 @@ fn kt_has_test_annotation(node: Node<'_>, bytes: &[u8]) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_kotlin(
     node: Node<'_>,
     path: &str,
@@ -74,6 +78,7 @@ fn walk_kotlin(
     in_test: bool,
     symbols: &mut Vec<ExtractedSymbol>,
     imports: &mut Vec<String>,
+    edges: &mut Vec<ExtractedEdge>,
 ) {
     let opts = NormOptions::default();
     let mut cursor = node.walk();
@@ -115,25 +120,33 @@ fn walk_kotlin(
                         &full_name,
                         child,
                         b,
-                        &["function_declaration", "secondary_constructor", "property_declaration"],
+                        &[
+                            "function_declaration",
+                            "secondary_constructor",
+                            "property_declaration",
+                        ],
                         "function_body",
                         bytes,
                     )
                 });
-                symbols.push(build_standard_symbol(
-                    path,
-                    child,
-                    bytes,
-                    full_name,
-                    kind,
-                    is_test,
-                    opts,
-                    summary,
-                ));
+                let sym = build_standard_symbol(
+                    path, child, bytes, full_name, kind, is_test, opts, summary,
+                );
+                collect_kotlin_delegation(child, bytes, &sym.symbol_name, sym.start_line, edges);
+                symbols.push(sym);
                 if let Some(b) = body {
                     let mut next_scope = scope.to_vec();
                     next_scope.push(name);
-                    walk_kotlin(b, path, bytes, &next_scope, is_test, symbols, imports);
+                    walk_kotlin(
+                        b,
+                        path,
+                        bytes,
+                        &next_scope,
+                        is_test,
+                        symbols,
+                        imports,
+                        edges,
+                    );
                 }
             }
             "function_declaration" => {
@@ -169,8 +182,41 @@ fn walk_kotlin(
             }
             _ => {
                 if child.named_child_count() > 0 {
-                    walk_kotlin(child, path, bytes, scope, in_test, symbols, imports);
+                    walk_kotlin(child, path, bytes, scope, in_test, symbols, imports, edges);
                 }
+            }
+        }
+    }
+}
+
+fn collect_kotlin_delegation(
+    node: Node<'_>,
+    bytes: &[u8],
+    src_symbol: &str,
+    src_start_line: usize,
+    edges: &mut Vec<ExtractedEdge>,
+) {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == "delegation_specifier" {
+            let raw = strip_generic_args(&node_text(child, bytes));
+            let base = raw
+                .split('(')
+                .next()
+                .unwrap_or(&raw)
+                .rsplit('.')
+                .next()
+                .unwrap_or(&raw)
+                .trim()
+                .to_string();
+            if !base.is_empty() {
+                edges.push(ExtractedEdge {
+                    src_symbol: src_symbol.to_string(),
+                    src_start_line,
+                    dst_symbol: base,
+                    edge_kind: "implements".to_string(),
+                    confidence: 1.0,
+                });
             }
         }
     }

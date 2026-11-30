@@ -71,11 +71,22 @@ pub struct ExtractedSymbol {
     pub is_test: bool,
 }
 
-/// Result of extracting symbols and import/reference edges from a source file.
+/// Typed intra-file/cross-file dependency edge extracted from AST nodes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtractedEdge {
+    pub src_symbol: String,
+    pub src_start_line: usize,
+    pub dst_symbol: String,
+    pub edge_kind: String,
+    pub confidence: f32,
+}
+
+/// Result of extracting symbols, import edges, and typed symbol edges from a source file.
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedFile {
     pub symbols: Vec<ExtractedSymbol>,
     pub imports: Vec<String>,
+    pub edges: Vec<ExtractedEdge>,
     pub had_errors: bool,
 }
 
@@ -320,6 +331,7 @@ pub fn parse_with_extractor(
         return Ok(ExtractedFile {
             symbols: Vec::new(),
             imports: Vec::new(),
+            edges: Vec::new(),
             had_errors: true,
         });
     }
@@ -347,6 +359,7 @@ pub fn parse_with_extractor(
         return Ok(ExtractedFile {
             symbols: Vec::new(),
             imports: Vec::new(),
+            edges: Vec::new(),
             had_errors: true,
         });
     };
@@ -354,6 +367,7 @@ pub fn parse_with_extractor(
     let mut extracted = extractor.extract(&tree, bytes, path);
     extracted.had_errors = extracted.had_errors || std::str::from_utf8(bytes).is_err();
     common::deduplicate_imports(&mut extracted.imports);
+    common::deduplicate_edges(&mut extracted.edges);
     Ok(extracted)
 }
 

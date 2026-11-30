@@ -43,6 +43,7 @@ impl LanguageExtractor for RubyExtractor {
         ExtractedFile {
             symbols,
             imports,
+            edges: Vec::new(),
             had_errors: tree.root_node().has_error(),
         }
     }

@@ -1,10 +1,12 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::IsTerminal;
+use std::time::Instant;
 
 use anyhow::Result;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::ast::common::strip_generic_args;
 use crate::ast::{is_test_path, parse_blob_thread_local_with_path};
 use crate::embed::{
     DeterministicFeatureHasherEmbedder, Embedder, QuantizedVec, cosine_similarity_i8,
@@ -271,6 +273,7 @@ fn ensure_blobs_parsed(
                             had_errors,
                             symbols: parsed.symbols,
                             imports: parsed.imports,
+                            edges: parsed.edges,
                         };
                         for sym in &mut entry.symbols {
                             sym.embed_text = String::new();
@@ -522,6 +525,7 @@ pub fn run_index(
         is_local.then_some(embedder),
         !is_local,
     )?;
+    ensure_blob_edges_indexed(repo, store, &blob_refs)?;
 
     let total_symbols: usize = tree_blobs
         .iter()
@@ -1016,6 +1020,7 @@ pub fn run_drift(
         is_local.then_some(embedder),
         !is_local,
     )?;
+    ensure_blob_edges_indexed(repo, store, &blob_refs)?;
 
     let mut old_syms: Vec<SymOcc> = Vec::new();
     let mut new_syms: Vec<SymOcc> = Vec::new();
@@ -1757,4 +1762,677 @@ fn resolve_neighbor_files(
     let mut out: Vec<String> = neighbors.into_iter().collect();
     out.sort();
     out
+}
+
+#[derive(Debug, Clone)]
+pub struct BlastOptions {
+    pub rev: String,
+    pub hops: usize,
+    pub min_confidence: f32,
+}
+
+impl Default for BlastOptions {
+    fn default() -> Self {
+        Self {
+            rev: "HEAD".to_string(),
+            hops: 2,
+            min_confidence: 0.7,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlastTargetSymbol {
+    pub symbol_name: String,
+    pub kind: String,
+    pub path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub signature: String,
+    pub is_test: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlastEdgeHit {
+    pub symbol_name: String,
+    pub kind: String,
+    pub path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub edge_kind: String,
+    pub hop: usize,
+    pub confidence: f32,
+    pub is_test: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlastReport {
+    pub symbol: String,
+    pub rev: String,
+    pub hops: usize,
+    pub min_confidence: f32,
+    pub elapsed_ms: f64,
+    pub target_symbols: Vec<BlastTargetSymbol>,
+    pub upstream_callers: Vec<BlastEdgeHit>,
+    pub downstream_callees: Vec<BlastEdgeHit>,
+    pub implementations: Vec<BlastEdgeHit>,
+    pub covering_tests: Vec<BlastEdgeHit>,
+    pub config_links: Vec<BlastEdgeHit>,
+}
+
+fn ensure_blob_edges_indexed(
+    repo: &GitRepo,
+    store: &mut Store,
+    blob_refs: &[BlobRef],
+) -> Result<bool> {
+    let mut unique_by_oid: HashMap<String, (String, &'static str)> =
+        HashMap::with_capacity(blob_refs.len());
+    for b in blob_refs {
+        unique_by_oid
+            .entry(b.oid.clone())
+            .or_insert_with(|| (b.path.clone(), b.language));
+    }
+    let all_oids: Vec<String> = unique_by_oid.keys().cloned().collect();
+    let indexed_set = store.get_edge_indexed_blob_set(&all_oids)?;
+    let missing: Vec<(String, String, &'static str)> = unique_by_oid
+        .into_iter()
+        .filter(|(oid, _)| !indexed_set.contains(oid))
+        .map(|(oid, (path, lang))| (oid, path, lang))
+        .collect();
+    if missing.is_empty() {
+        return Ok(false);
+    }
+
+    let sync_repo = repo.to_sync();
+    for chunk in missing.chunks(1024) {
+        let edge_results: Vec<Result<(String, Vec<crate::ast::ExtractedEdge>)>> = chunk
+            .par_iter()
+            .map_init(
+                || sync_repo.to_thread_local(),
+                |local_repo, (oid, path, lang)| {
+                    let bytes = GitRepo::read_blob_from(local_repo, oid)?;
+                    let parsed = parse_blob_thread_local_with_path(lang, path, &bytes)?;
+                    Ok((oid.clone(), parsed.edges))
+                },
+            )
+            .collect();
+        let mut batch = Vec::with_capacity(edge_results.len());
+        for res in edge_results {
+            batch.push(res?);
+        }
+        store.put_blob_edges_batch(&batch)?;
+    }
+    Ok(true)
+}
+
+fn bare_symbol_name(name: &str) -> &str {
+    let no_gen = match name.find('<') {
+        Some(idx) => name[..idx].trim(),
+        None => name,
+    };
+    no_gen
+        .rsplit("::")
+        .next()
+        .unwrap_or(no_gen)
+        .rsplit('.')
+        .next()
+        .unwrap_or(no_gen)
+}
+
+fn read_symbol_signature(
+    repo: &GitRepo,
+    blob_cache: &mut HashMap<String, Vec<u8>>,
+    oid: &str,
+    start_line: usize,
+    end_line: usize,
+) -> String {
+    if !blob_cache.contains_key(oid) {
+        if let Ok(bytes) = repo.read_blob(oid) {
+            blob_cache.insert(oid.to_string(), bytes);
+        }
+    }
+    let Some(bytes) = blob_cache.get(oid) else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let idx0 = start_line.saturating_sub(1);
+    let idx1 = end_line.min(lines.len());
+    for line in &lines[idx0.min(lines.len())..idx1] {
+        let trimmed = line.trim();
+        if !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && !trimmed.starts_with("//")
+            && !trimmed.starts_with("///")
+            && !trimmed.starts_with('@')
+        {
+            return trimmed.chars().take(200).collect();
+        }
+    }
+    lines
+        .get(idx0)
+        .map(|s| s.trim().chars().take(200).collect())
+        .unwrap_or_default()
+}
+
+/// Trace 1-to-3 hop upstream callers, downstream callees, implementations, covering tests,
+/// and config links for `symbol` in `opts.rev` using the indexed `blob_edges` graph.
+pub fn run_blast(
+    repo: &GitRepo,
+    store: &mut Store,
+    symbol: &str,
+    opts: &BlastOptions,
+) -> Result<BlastReport> {
+    let t0 = Instant::now();
+    let hops = opts.hops.clamp(1, 3);
+    let tree_blobs = repo.list_source_blobs(&opts.rev)?;
+    let blob_refs: Vec<BlobRef> = tree_blobs
+        .iter()
+        .map(|b| BlobRef {
+            oid: b.oid.clone(),
+            path: b.path.clone(),
+            language: b.language,
+        })
+        .collect();
+
+    let parsed = ensure_blobs_parsed(repo, store, &blob_refs, None, false)?;
+    let edges_backfilled = ensure_blob_edges_indexed(repo, store, &blob_refs)?;
+
+    let mut allowed_oids: HashSet<String> = HashSet::with_capacity(tree_blobs.len());
+    let mut oid_to_path: HashMap<&str, &str> = HashMap::with_capacity(tree_blobs.len());
+    for b in &tree_blobs {
+        allowed_oids.insert(b.oid.clone());
+        oid_to_path.insert(b.oid.as_str(), b.path.as_str());
+    }
+
+    #[derive(Clone, Copy)]
+    struct SymEntry<'a> {
+        oid: &'a str,
+        path: &'a str,
+        sym: &'a StoredSymbol,
+        is_test: bool,
+    }
+
+    let mut by_exact: HashMap<String, Vec<SymEntry<'_>>> = HashMap::new();
+    let mut by_bare: HashMap<String, Vec<SymEntry<'_>>> = HashMap::new();
+    let mut all_entries: Vec<SymEntry<'_>> = Vec::new();
+
+    for b in &tree_blobs {
+        let path_test = is_test_path(&b.path);
+        if let Some(syms) = parsed.symbols_by_oid.get(&b.oid) {
+            for s in syms {
+                let entry = SymEntry {
+                    oid: b.oid.as_str(),
+                    path: b.path.as_str(),
+                    sym: s,
+                    is_test: s.is_test || path_test,
+                };
+                all_entries.push(entry);
+                by_exact
+                    .entry(s.symbol_name.clone())
+                    .or_default()
+                    .push(entry);
+                let stripped = strip_generic_args(&s.symbol_name);
+                if stripped != s.symbol_name {
+                    by_exact.entry(stripped).or_default().push(entry);
+                }
+                let bare = bare_symbol_name(&s.symbol_name).to_string();
+                by_bare.entry(bare).or_default().push(entry);
+            }
+        }
+    }
+
+    let sym_query = symbol.trim();
+    let mut targets: Vec<SymEntry<'_>> = by_exact.get(sym_query).cloned().unwrap_or_default();
+    if targets.is_empty() {
+        let stripped_q = strip_generic_args(sym_query);
+        if let Some(hits) = by_exact.get(&stripped_q) {
+            targets = hits.clone();
+        }
+    }
+    if targets.is_empty() {
+        let suffix_colon = format!("::{sym_query}");
+        let suffix_dot = format!(".{sym_query}");
+        targets = all_entries
+            .iter()
+            .copied()
+            .filter(|e| {
+                e.sym.symbol_name.ends_with(&suffix_colon)
+                    || e.sym.symbol_name.ends_with(&suffix_dot)
+            })
+            .collect();
+        if targets.len() > 1 && targets.iter().any(|e| e.sym.kind != "impl") {
+            targets.retain(|e| e.sym.kind != "impl");
+        }
+    }
+    if targets.is_empty() {
+        if let Some(hits) = by_bare.get(bare_symbol_name(sym_query)) {
+            targets = hits.clone();
+        }
+    }
+
+    let mut blob_cache: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut target_symbols: Vec<BlastTargetSymbol> = targets
+        .iter()
+        .map(|t| BlastTargetSymbol {
+            symbol_name: t.sym.symbol_name.clone(),
+            kind: t.sym.kind.clone(),
+            path: t.path.to_string(),
+            start_line: t.sym.start_line,
+            end_line: t.sym.end_line,
+            signature: read_symbol_signature(
+                repo,
+                &mut blob_cache,
+                t.oid,
+                t.sym.start_line,
+                t.sym.end_line,
+            ),
+            is_test: t.is_test,
+        })
+        .collect();
+    target_symbols.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.start_line.cmp(&b.start_line)));
+
+    let all_oids_vec: Vec<String> = allowed_oids.iter().cloned().collect();
+    let imports_by_oid = store.get_imports_for_blobs(&all_oids_vec)?;
+    let path_index = build_module_path_index(&tree_blobs);
+
+    let caller_imports_target = |src_oid: &str, src_path: &str, target_path: &str| -> bool {
+        if src_oid == target_path || src_path == target_path {
+            return true;
+        }
+        if let Some(imps) = imports_by_oid.get(src_oid) {
+            let nbrs = resolve_neighbor_files(src_path, imps, &path_index);
+            if nbrs.iter().any(|n| n == target_path) {
+                return true;
+            }
+        }
+        false
+    };
+
+    let target_key_set: HashSet<(String, String, usize)> = targets
+        .iter()
+        .map(|t| (t.oid.to_string(), t.sym.symbol_name.clone(), t.sym.start_line))
+        .collect();
+
+    let mut upstream_callers: Vec<BlastEdgeHit> = Vec::new();
+    let mut downstream_callees: Vec<BlastEdgeHit> = Vec::new();
+    let mut implementations: Vec<BlastEdgeHit> = Vec::new();
+    let mut covering_tests: Vec<BlastEdgeHit> = Vec::new();
+    let mut config_links: Vec<BlastEdgeHit> = Vec::new();
+
+    // Upstream BFS (callers, implementors, configuring resources)
+    let mut up_visited: HashSet<String> = HashSet::new();
+    let mut up_queue: VecDeque<(String, Vec<SymEntry<'_>>)> = VecDeque::new();
+    up_queue.push_back((sym_query.to_string(), targets.clone()));
+    up_visited.insert(sym_query.to_string());
+
+    for hop in 1..=hops {
+        if up_queue.is_empty() {
+            break;
+        }
+        let level_items: Vec<(String, Vec<SymEntry<'_>>)> = up_queue.drain(..).collect();
+        let mut dst_names: Vec<String> = Vec::new();
+        let mut dst_to_targets: HashMap<String, Vec<SymEntry<'_>>> = HashMap::new();
+        for (qname, qtargets) in &level_items {
+            let mut aliases = vec![qname.clone(), strip_generic_args(qname)];
+            let bare = bare_symbol_name(qname).to_string();
+            if !bare.is_empty() {
+                aliases.push(bare);
+            }
+            for qt in qtargets {
+                aliases.push(qt.sym.symbol_name.clone());
+                aliases.push(strip_generic_args(&qt.sym.symbol_name));
+                let qbare = bare_symbol_name(&qt.sym.symbol_name).to_string();
+                if !qbare.is_empty() {
+                    aliases.push(qbare);
+                }
+            }
+            for a in aliases {
+                if !a.is_empty() {
+                    dst_names.push(a.clone());
+                    dst_to_targets
+                        .entry(a)
+                        .or_default()
+                        .extend(qtargets.iter().copied());
+                }
+            }
+        }
+        dst_names.sort();
+        dst_names.dedup();
+
+        let incoming = store.get_edges_by_dst(&dst_names, &allowed_oids)?;
+        for edge in incoming {
+            let Some(src_path) = oid_to_path.get(edge.blob_oid.as_str()).copied() else {
+                continue;
+            };
+            let src_entry = parsed
+                .symbols_by_oid
+                .get(&edge.blob_oid)
+                .and_then(|syms| {
+                    syms.iter()
+                        .find(|s| {
+                            s.symbol_name == edge.src_symbol && s.start_line == edge.src_start_line
+                        })
+                        .or_else(|| syms.iter().find(|s| s.symbol_name == edge.src_symbol))
+                });
+            let (src_kind, src_start, src_end, src_is_test) = match src_entry {
+                Some(s) => (
+                    s.kind.clone(),
+                    s.start_line,
+                    s.end_line,
+                    s.is_test || is_test_path(src_path),
+                ),
+                None => (
+                    "symbol".to_string(),
+                    edge.src_start_line,
+                    edge.src_start_line,
+                    is_test_path(src_path),
+                ),
+            };
+
+            if target_key_set.contains(&(edge.blob_oid.clone(), edge.src_symbol.clone(), src_start))
+            {
+                continue;
+            }
+
+            let matching_targets = dst_to_targets
+                .get(&edge.dst_symbol)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let bare_dst = bare_symbol_name(&edge.dst_symbol);
+            let bare_unique = by_bare.get(bare_dst).is_some_and(|v| v.len() == 1);
+            let exact_match = matching_targets.iter().any(|t| {
+                t.sym.symbol_name == edge.dst_symbol
+                    || strip_generic_args(&t.sym.symbol_name) == edge.dst_symbol
+            });
+            let imported_match = matching_targets
+                .iter()
+                .any(|t| caller_imports_target(&edge.blob_oid, src_path, t.path));
+
+            let conf = if edge.edge_kind != "calls" {
+                edge.confidence
+            } else if exact_match || bare_unique || imported_match {
+                1.0_f32.min(edge.confidence)
+            } else if !matching_targets.is_empty() {
+                0.75_f32.min(edge.confidence)
+            } else {
+                0.75_f32.min(edge.confidence)
+            };
+
+            if conf < opts.min_confidence {
+                continue;
+            }
+
+            let target_has_prod = matching_targets.is_empty()
+                || matching_targets.iter().any(|t| !t.is_test);
+
+            match edge.edge_kind.as_str() {
+                "calls" => {
+                    if src_is_test && target_has_prod {
+                        covering_tests.push(BlastEdgeHit {
+                            symbol_name: edge.src_symbol.clone(),
+                            kind: src_kind,
+                            path: src_path.to_string(),
+                            start_line: src_start,
+                            end_line: src_end,
+                            edge_kind: "tested_by".to_string(),
+                            hop,
+                            confidence: conf,
+                            is_test: true,
+                        });
+                    } else {
+                        upstream_callers.push(BlastEdgeHit {
+                            symbol_name: edge.src_symbol.clone(),
+                            kind: src_kind,
+                            path: src_path.to_string(),
+                            start_line: src_start,
+                            end_line: src_end,
+                            edge_kind: "calls".to_string(),
+                            hop,
+                            confidence: conf,
+                            is_test: src_is_test,
+                        });
+                        if hop < hops && up_visited.insert(edge.src_symbol.clone()) {
+                            let next_entries = by_exact
+                                .get(&edge.src_symbol)
+                                .cloned()
+                                .unwrap_or_default();
+                            up_queue.push_back((edge.src_symbol, next_entries));
+                        }
+                    }
+                }
+                "implements" => {
+                    implementations.push(BlastEdgeHit {
+                        symbol_name: edge.src_symbol,
+                        kind: src_kind,
+                        path: src_path.to_string(),
+                        start_line: src_start,
+                        end_line: src_end,
+                        edge_kind: "implemented_by".to_string(),
+                        hop,
+                        confidence: conf,
+                        is_test: src_is_test,
+                    });
+                }
+                "configures" => {
+                    config_links.push(BlastEdgeHit {
+                        symbol_name: edge.src_symbol,
+                        kind: src_kind,
+                        path: src_path.to_string(),
+                        start_line: src_start,
+                        end_line: src_end,
+                        edge_kind: "configured_by".to_string(),
+                        hop,
+                        confidence: conf,
+                        is_test: src_is_test,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Downstream BFS (callees, implemented traits/bases, configured keys)
+    let mut down_visited: HashSet<(String, String)> = HashSet::new();
+    let mut down_queue: VecDeque<SymEntry<'_>> = VecDeque::new();
+    for t in &targets {
+        let key = (t.oid.to_string(), t.sym.symbol_name.clone());
+        if down_visited.insert(key) {
+            down_queue.push_back(*t);
+        }
+    }
+
+    for hop in 1..=hops {
+        if down_queue.is_empty() {
+            break;
+        }
+        let level_entries: Vec<SymEntry<'_>> = down_queue.drain(..).collect();
+        let src_keys: Vec<(String, String)> = level_entries
+            .iter()
+            .map(|e| (e.oid.to_string(), e.sym.symbol_name.clone()))
+            .collect();
+        let src_lookup: HashMap<(String, String), SymEntry<'_>> = level_entries
+            .iter()
+            .map(|e| ((e.oid.to_string(), e.sym.symbol_name.clone()), *e))
+            .collect();
+
+        let outgoing = store.get_edges_by_src(&src_keys)?;
+        for edge in outgoing {
+            let src_entry = src_lookup.get(&(edge.blob_oid.clone(), edge.src_symbol.clone()));
+            let src_path = src_entry.map(|e| e.path).unwrap_or("");
+            let exact_cands = by_exact.get(&edge.dst_symbol);
+            let bare_cands = by_bare.get(bare_symbol_name(&edge.dst_symbol));
+
+            match edge.edge_kind.as_str() {
+                "calls" => {
+                    let resolved: Vec<(SymEntry<'_>, f32)> = if let Some(cands) = exact_cands {
+                        cands.iter().map(|c| (*c, 1.0)).collect()
+                    } else if let Some(cands) = bare_cands {
+                        if cands.len() == 1 {
+                            vec![(cands[0], 1.0)]
+                        } else {
+                            cands
+                                .iter()
+                                .map(|c| {
+                                    let imported = caller_imports_target(
+                                        &edge.blob_oid,
+                                        src_path,
+                                        c.path,
+                                    );
+                                    (*c, if imported { 1.0 } else { 0.75 })
+                                })
+                                .collect()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+
+                    for (dst_entry, conf) in resolved {
+                        if conf < opts.min_confidence {
+                            continue;
+                        }
+                        if target_key_set.contains(&(
+                            dst_entry.oid.to_string(),
+                            dst_entry.sym.symbol_name.clone(),
+                            dst_entry.sym.start_line,
+                        )) {
+                            continue;
+                        }
+                        downstream_callees.push(BlastEdgeHit {
+                            symbol_name: dst_entry.sym.symbol_name.clone(),
+                            kind: dst_entry.sym.kind.clone(),
+                            path: dst_entry.path.to_string(),
+                            start_line: dst_entry.sym.start_line,
+                            end_line: dst_entry.sym.end_line,
+                            edge_kind: "calls".to_string(),
+                            hop,
+                            confidence: conf,
+                            is_test: dst_entry.is_test,
+                        });
+                        if hop < hops
+                            && down_visited.insert((
+                                dst_entry.oid.to_string(),
+                                dst_entry.sym.symbol_name.clone(),
+                            ))
+                        {
+                            down_queue.push_back(dst_entry);
+                        }
+                    }
+                }
+                "implements" => {
+                    let resolved = exact_cands
+                        .or(bare_cands)
+                        .and_then(|v| v.first())
+                        .copied();
+                    let (kind, path, sl, el, is_t) = match resolved {
+                        Some(d) => (
+                            d.sym.kind.clone(),
+                            d.path.to_string(),
+                            d.sym.start_line,
+                            d.sym.end_line,
+                            d.is_test,
+                        ),
+                        None => ("trait".to_string(), String::new(), 0, 0, false),
+                    };
+                    if edge.confidence >= opts.min_confidence {
+                        implementations.push(BlastEdgeHit {
+                            symbol_name: edge.dst_symbol,
+                            kind,
+                            path,
+                            start_line: sl,
+                            end_line: el,
+                            edge_kind: "implements".to_string(),
+                            hop,
+                            confidence: edge.confidence,
+                            is_test: is_t,
+                        });
+                    }
+                }
+                "configures" => {
+                    let resolved = exact_cands
+                        .or(bare_cands)
+                        .and_then(|v| v.first())
+                        .copied();
+                    let (kind, path, sl, el, is_t) = match resolved {
+                        Some(d) => (
+                            d.sym.kind.clone(),
+                            d.path.to_string(),
+                            d.sym.start_line,
+                            d.sym.end_line,
+                            d.is_test,
+                        ),
+                        None => ("config_key".to_string(), String::new(), 0, 0, false),
+                    };
+                    if edge.confidence >= opts.min_confidence {
+                        config_links.push(BlastEdgeHit {
+                            symbol_name: edge.dst_symbol,
+                            kind,
+                            path,
+                            start_line: sl,
+                            end_line: el,
+                            edge_kind: "configures".to_string(),
+                            hop,
+                            confidence: edge.confidence,
+                            is_test: is_t,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    dedup_and_sort_blast_hits(&mut upstream_callers);
+    dedup_and_sort_blast_hits(&mut downstream_callees);
+    dedup_and_sort_blast_hits(&mut implementations);
+    dedup_and_sort_blast_hits(&mut covering_tests);
+    dedup_and_sort_blast_hits(&mut config_links);
+
+    if parsed.blobs_parsed > 0 || edges_backfilled {
+        store.checkpoint();
+    }
+    let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+
+    Ok(BlastReport {
+        symbol: symbol.to_string(),
+        rev: opts.rev.clone(),
+        hops,
+        min_confidence: opts.min_confidence,
+        elapsed_ms,
+        target_symbols,
+        upstream_callers,
+        downstream_callees,
+        implementations,
+        covering_tests,
+        config_links,
+    })
+}
+
+fn dedup_and_sort_blast_hits(hits: &mut Vec<BlastEdgeHit>) {
+    let mut best: HashMap<(String, String, usize, String), BlastEdgeHit> =
+        HashMap::with_capacity(hits.len());
+    for h in hits.drain(..) {
+        let key = (
+            h.symbol_name.clone(),
+            h.path.clone(),
+            h.start_line,
+            h.edge_kind.clone(),
+        );
+        best.entry(key)
+            .and_modify(|cur| {
+                if h.hop < cur.hop || (h.hop == cur.hop && h.confidence > cur.confidence) {
+                    *cur = h.clone();
+                }
+            })
+            .or_insert(h);
+    }
+    hits.extend(best.into_values());
+    hits.sort_by(|a, b| {
+        a.hop
+            .cmp(&b.hop)
+            .then_with(|| b.confidence.total_cmp(&a.confidence))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.start_line.cmp(&b.start_line))
+            .then_with(|| a.symbol_name.cmp(&b.symbol_name))
+    });
 }

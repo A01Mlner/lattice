@@ -39,6 +39,7 @@ impl LanguageExtractor for MarkdownExtractor {
         ExtractedFile {
             symbols,
             imports,
+            edges: Vec::new(),
             had_errors: tree.root_node().has_error(),
         }
     }

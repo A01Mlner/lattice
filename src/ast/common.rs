@@ -1,9 +1,9 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use super::ExtractedSymbol;
+use super::{ExtractedEdge, ExtractedSymbol};
 
 pub const MAX_EMBED_CHARS: usize = 1500;
 
@@ -413,4 +413,203 @@ pub fn deduplicate_imports(imports: &mut Vec<String>) {
     let mut seen = HashSet::with_capacity(imports.len());
     imports.retain(|s| !s.is_empty() && seen.insert(s.clone()));
     imports.sort();
+}
+
+/// Strip trailing generic parameters (`<...>`) and whitespace from a type/symbol name.
+pub fn strip_generic_args(s: &str) -> String {
+    let trimmed = compact_ws(s);
+    match trimmed.find('<') {
+        Some(idx) => trimmed[..idx].trim().to_string(),
+        None => trimmed,
+    }
+}
+
+/// Return true for common language builtins, macros, and stdlib noise that shouldn't pollute `blob_edges`.
+pub fn is_noise_callee(name: &str) -> bool {
+    let bare = name
+        .rsplit("::")
+        .next()
+        .unwrap_or(name)
+        .rsplit('.')
+        .next()
+        .unwrap_or(name);
+    matches!(
+        name,
+        "console.log"
+            | "console.error"
+            | "console.warn"
+            | "console.info"
+            | "JSON.stringify"
+            | "JSON.parse"
+            | "std::mem::take"
+            | "std::mem::replace"
+            | "std::mem::drop"
+            | "String::new"
+            | "String::from"
+            | "String::with_capacity"
+            | "Vec::new"
+            | "Vec::with_capacity"
+            | "HashMap::new"
+            | "HashMap::with_capacity"
+            | "HashSet::new"
+            | "HashSet::with_capacity"
+            | "fmt.Sprintf"
+            | "fmt.Println"
+            | "fmt.Printf"
+            | "fmt.Errorf"
+    ) || matches!(
+        bare,
+        "println"
+            | "eprintln"
+            | "print"
+            | "eprint"
+            | "format"
+            | "panic"
+            | "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "vec"
+            | "Ok"
+            | "Err"
+            | "Some"
+            | "None"
+            | "len"
+            | "str"
+            | "int"
+            | "float"
+            | "bool"
+            | "list"
+            | "dict"
+            | "set"
+            | "tuple"
+            | "range"
+            | "enumerate"
+            | "zip"
+            | "isinstance"
+            | "issubclass"
+            | "hasattr"
+            | "getattr"
+            | "setattr"
+            | "super"
+            | "type"
+            | "repr"
+            | "min"
+            | "max"
+            | "sum"
+            | "any"
+            | "all"
+            | "sorted"
+            | "reversed"
+            | "map"
+            | "filter"
+            | "require"
+            | "setTimeout"
+            | "clearTimeout"
+            | "setInterval"
+            | "make"
+            | "append"
+            | "cap"
+            | "close"
+            | "copy"
+            | "delete"
+            | "printf"
+            | "fprintf"
+            | "sprintf"
+            | "snprintf"
+            | "malloc"
+            | "calloc"
+            | "realloc"
+            | "free"
+            | "memcpy"
+            | "memset"
+            | "sizeof"
+            | "to_string"
+            | "to_owned"
+            | "clone"
+            | "unwrap"
+            | "expect"
+            | "unwrap_or"
+            | "unwrap_or_else"
+            | "unwrap_or_default"
+            | "into"
+            | "as_str"
+            | "as_bytes"
+            | "as_ref"
+            | "as_mut"
+            | "is_empty"
+            | "is_some"
+            | "is_none"
+            | "is_ok"
+            | "is_err"
+            | "push"
+            | "pop"
+            | "insert"
+            | "get"
+            | "contains"
+            | "iter"
+            | "into_iter"
+            | "collect"
+            | "trim"
+            | "split"
+            | "join"
+            | "chars"
+            | "bytes"
+            | "lines"
+            | "find"
+            | "strip"
+            | "replace"
+            | "starts_with"
+            | "ends_with"
+            | "to_vec"
+            | "copied"
+            | "cloned"
+            | "ok"
+            | "err"
+            | "map_err"
+            | "and_then"
+            | "or_else"
+            | "ok_or"
+            | "ok_or_else"
+            | "with_context"
+            | "context"
+            | "anyhow"
+            | "from"
+            | "default"
+            | "new"
+    )
+}
+
+/// Deduplicate extracted edges keeping the highest confidence for identical keys, sorted deterministically.
+pub fn deduplicate_edges(edges: &mut Vec<ExtractedEdge>) {
+    let mut best: HashMap<(String, usize, String, String), f32> = HashMap::with_capacity(edges.len());
+    for e in edges.drain(..) {
+        if e.src_symbol.is_empty() || e.dst_symbol.is_empty() {
+            continue;
+        }
+        let key = (e.src_symbol, e.src_start_line, e.dst_symbol, e.edge_kind);
+        best.entry(key)
+            .and_modify(|conf| {
+                if e.confidence > *conf {
+                    *conf = e.confidence;
+                }
+            })
+            .or_insert(e.confidence);
+    }
+    edges.extend(best.into_iter().map(
+        |((src_symbol, src_start_line, dst_symbol, edge_kind), confidence)| ExtractedEdge {
+            src_symbol,
+            src_start_line,
+            dst_symbol,
+            edge_kind,
+            confidence,
+        },
+    ));
+    edges.sort_by(|a, b| {
+        a.src_start_line
+            .cmp(&b.src_start_line)
+            .then_with(|| a.src_symbol.cmp(&b.src_symbol))
+            .then_with(|| a.edge_kind.cmp(&b.edge_kind))
+            .then_with(|| a.dst_symbol.cmp(&b.dst_symbol))
+    });
 }

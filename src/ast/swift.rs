@@ -2,9 +2,9 @@ use tree_sitter::{Language, Node, Tree};
 
 use super::common::{
     NormOptions, build_standard_symbol, compact_ws, is_comment_kind, node_text, qualify_dot,
-    summarize_brace_container,
+    strip_generic_args, summarize_brace_container,
 };
-use super::{ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
 
 pub struct SwiftExtractor;
 
@@ -30,6 +30,7 @@ impl LanguageExtractor for SwiftExtractor {
     fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
         let mut symbols = Vec::new();
         let mut imports = Vec::new();
+        let mut edges = Vec::new();
         let path_is_test = is_test_path(path);
         walk_swift(
             tree.root_node(),
@@ -39,15 +40,18 @@ impl LanguageExtractor for SwiftExtractor {
             path_is_test,
             &mut symbols,
             &mut imports,
+            &mut edges,
         );
         ExtractedFile {
             symbols,
             imports,
+            edges,
             had_errors: tree.root_node().has_error(),
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_swift(
     node: Node<'_>,
     path: &str,
@@ -56,6 +60,7 @@ fn walk_swift(
     in_test: bool,
     symbols: &mut Vec<ExtractedSymbol>,
     imports: &mut Vec<String>,
+    edges: &mut Vec<ExtractedEdge>,
 ) {
     let opts = NormOptions::default();
     let mut cursor = node.walk();
@@ -106,20 +111,24 @@ fn walk_swift(
                         bytes,
                     )
                 });
-                symbols.push(build_standard_symbol(
-                    path,
-                    child,
-                    bytes,
-                    full_name,
-                    &kind,
-                    is_test,
-                    opts,
-                    summary,
-                ));
+                let sym = build_standard_symbol(
+                    path, child, bytes, full_name, &kind, is_test, opts, summary,
+                );
+                collect_swift_inheritance(child, bytes, &sym.symbol_name, sym.start_line, edges);
+                symbols.push(sym);
                 if let Some(body) = child.child_by_field_name("body") {
                     let mut next_scope = scope.to_vec();
                     next_scope.push(name);
-                    walk_swift(body, path, bytes, &next_scope, is_test, symbols, imports);
+                    walk_swift(
+                        body,
+                        path,
+                        bytes,
+                        &next_scope,
+                        is_test,
+                        symbols,
+                        imports,
+                        edges,
+                    );
                 }
             }
             "function_declaration" | "protocol_function_declaration" | "init_declaration" => {
@@ -148,8 +157,33 @@ fn walk_swift(
             }
             _ => {
                 if child.named_child_count() > 0 {
-                    walk_swift(child, path, bytes, scope, in_test, symbols, imports);
+                    walk_swift(child, path, bytes, scope, in_test, symbols, imports, edges);
                 }
+            }
+        }
+    }
+}
+
+fn collect_swift_inheritance(
+    node: Node<'_>,
+    bytes: &[u8],
+    src_symbol: &str,
+    src_start_line: usize,
+    edges: &mut Vec<ExtractedEdge>,
+) {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == "inheritance_specifier" {
+            let raw = strip_generic_args(&node_text(child, bytes));
+            let base = raw.rsplit('.').next().unwrap_or(&raw).trim().to_string();
+            if !base.is_empty() {
+                edges.push(ExtractedEdge {
+                    src_symbol: src_symbol.to_string(),
+                    src_start_line,
+                    dst_symbol: base,
+                    edge_kind: "implements".to_string(),
+                    confidence: 1.0,
+                });
             }
         }
     }

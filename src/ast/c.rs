@@ -1,9 +1,10 @@
 use tree_sitter::{Language, Node, Tree};
 
 use super::common::{
-    NormOptions, build_standard_symbol, is_comment_kind, node_text, qualify_colons, unquote_string,
+    NormOptions, build_standard_symbol, is_comment_kind, is_noise_callee, node_text,
+    qualify_colons, unquote_string,
 };
-use super::{ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
 
 pub struct CExtractor;
 
@@ -29,6 +30,7 @@ impl LanguageExtractor for CExtractor {
     fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
         let mut symbols = Vec::new();
         let mut imports = Vec::new();
+        let mut edges = Vec::new();
         let path_is_test = is_test_path(path);
         walk_c(
             tree.root_node(),
@@ -38,15 +40,18 @@ impl LanguageExtractor for CExtractor {
             path_is_test,
             &mut symbols,
             &mut imports,
+            &mut edges,
         );
         ExtractedFile {
             symbols,
             imports,
+            edges,
             had_errors: tree.root_node().has_error(),
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_c(
     node: Node<'_>,
     path: &str,
@@ -55,6 +60,7 @@ fn walk_c(
     in_test: bool,
     symbols: &mut Vec<ExtractedSymbol>,
     imports: &mut Vec<String>,
+    edges: &mut Vec<ExtractedEdge>,
 ) {
     let opts = NormOptions::default();
     let mut cursor = node.walk();
@@ -75,9 +81,13 @@ fn walk_c(
                 let name = extract_c_declarator_name(child, bytes)
                     .unwrap_or_else(|| format!("anon_fn_{}", child.start_position().row + 1));
                 let full_name = qualify_colons(scope, &name);
-                symbols.push(build_standard_symbol(
+                let sym = build_standard_symbol(
                     path, child, bytes, full_name, "function", in_test, opts, None,
-                ));
+                );
+                if let Some(body) = child.child_by_field_name("body") {
+                    collect_c_calls(body, bytes, &sym.symbol_name, sym.start_line, edges);
+                }
+                symbols.push(sym);
             }
             "struct_specifier" => {
                 if child.child_by_field_name("body").is_some() {
@@ -105,10 +115,43 @@ fn walk_c(
             }
             _ => {
                 if child.named_child_count() > 0 {
-                    walk_c(child, path, bytes, scope, in_test, symbols, imports);
+                    walk_c(child, path, bytes, scope, in_test, symbols, imports, edges);
                 }
             }
         }
+    }
+}
+
+fn collect_c_calls(
+    node: Node<'_>,
+    bytes: &[u8],
+    src_symbol: &str,
+    src_start_line: usize,
+    edges: &mut Vec<ExtractedEdge>,
+) {
+    if node.kind() == "call_expression" {
+        if let Some(func) = node.child_by_field_name("function") {
+            let dst = match func.kind() {
+                "identifier" => Some(node_text(func, bytes)),
+                "field_expression" => func.child_by_field_name("field").map(|n| node_text(n, bytes)),
+                _ => None,
+            };
+            if let Some(d) = dst {
+                if !is_noise_callee(&d) {
+                    edges.push(ExtractedEdge {
+                        src_symbol: src_symbol.to_string(),
+                        src_start_line,
+                        dst_symbol: d,
+                        edge_kind: "calls".to_string(),
+                        confidence: 1.0,
+                    });
+                }
+            }
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_c_calls(child, bytes, src_symbol, src_start_line, edges);
     }
 }
 

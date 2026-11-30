@@ -3,7 +3,7 @@ use tree_sitter::{Language, Node, Tree};
 use super::common::{
     NormOptions, build_standard_symbol, is_comment_kind, node_text, unquote_string,
 };
-use super::{ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
 
 pub struct TerraformExtractor;
 
@@ -29,6 +29,7 @@ impl LanguageExtractor for TerraformExtractor {
     fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
         let mut symbols = Vec::new();
         let mut imports = Vec::new();
+        let mut edges = Vec::new();
         let path_is_test = is_test_path(path) || path.ends_with(".tftest.hcl");
         walk_hcl(
             tree.root_node(),
@@ -37,10 +38,12 @@ impl LanguageExtractor for TerraformExtractor {
             path_is_test,
             &mut symbols,
             &mut imports,
+            &mut edges,
         );
         ExtractedFile {
             symbols,
             imports,
+            edges,
             had_errors: tree.root_node().has_error(),
         }
     }
@@ -53,6 +56,7 @@ fn walk_hcl(
     in_test: bool,
     symbols: &mut Vec<ExtractedSymbol>,
     imports: &mut Vec<String>,
+    edges: &mut Vec<ExtractedEdge>,
 ) {
     let opts = NormOptions::default();
     let mut cursor = node.walk();
@@ -90,7 +94,7 @@ fn walk_hcl(
                         collect_hcl_module_sources(body, bytes, imports);
                     }
                 }
-                symbols.push(build_standard_symbol(
+                let sym = build_standard_symbol(
                     path,
                     child,
                     bytes,
@@ -99,7 +103,11 @@ fn walk_hcl(
                     in_test,
                     opts,
                     None,
-                ));
+                );
+                if let Some(body) = block_body {
+                    collect_hcl_config_edges(body, bytes, &sym.symbol_name, sym.start_line, edges);
+                }
+                symbols.push(sym);
             }
             "attribute" => {
                 // Top-level attributes (e.g., .tfvars assignments)
@@ -120,9 +128,55 @@ fn walk_hcl(
             }
             _ => {
                 if child.named_child_count() > 0 {
-                    walk_hcl(child, path, bytes, in_test, symbols, imports);
+                    walk_hcl(child, path, bytes, in_test, symbols, imports, edges);
                 }
             }
+        }
+    }
+}
+
+fn collect_hcl_config_edges(
+    body: Node<'_>,
+    bytes: &[u8],
+    src_symbol: &str,
+    src_start_line: usize,
+    edges: &mut Vec<ExtractedEdge>,
+) {
+    let text = String::from_utf8_lossy(&bytes[body.start_byte()..body.end_byte()]);
+    for (prefix, dst_prefix) in [
+        ("var.", "variable."),
+        ("module.", "module."),
+        ("local.", "locals"),
+    ] {
+        let mut rest = text.as_ref();
+        while let Some(pos) = rest.find(prefix) {
+            let before_ok = pos == 0
+                || !rest[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.');
+            let tail = &rest[pos + prefix.len()..];
+            let len = tail
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .unwrap_or(tail.len());
+            if before_ok && len > 0 {
+                let ident = &tail[..len];
+                let dst = if dst_prefix == "locals" {
+                    "locals".to_string()
+                } else {
+                    format!("{dst_prefix}{ident}")
+                };
+                if dst != src_symbol {
+                    edges.push(ExtractedEdge {
+                        src_symbol: src_symbol.to_string(),
+                        src_start_line,
+                        dst_symbol: dst,
+                        edge_kind: "configures".to_string(),
+                        confidence: 1.0,
+                    });
+                }
+            }
+            rest = &tail[len..];
         }
     }
 }

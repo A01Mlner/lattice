@@ -53,6 +53,7 @@ impl LanguageExtractor for JsonExtractor {
         ExtractedFile {
             symbols,
             imports,
+            edges: Vec::new(),
             had_errors: root.has_error(),
         }
     }

@@ -6,7 +6,7 @@ use super::common::{
     NormOptions, build_span_symbol, build_standard_symbol, compact_ws, file_basename,
     is_comment_kind, node_text, unquote_string,
 };
-use super::{ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
 
 pub struct YamlExtractor;
 
@@ -42,6 +42,7 @@ impl LanguageExtractor for YamlExtractor {
     fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
         let mut symbols = Vec::new();
         let mut imports = Vec::new();
+        let mut edges = Vec::new();
         let path_is_test = is_test_path(path);
         let is_helm = is_helm_source(path, src);
         let is_values = is_values_yaml(path);
@@ -66,12 +67,14 @@ impl LanguageExtractor for YamlExtractor {
                         doc,
                         path,
                         src,
+                        is_helm,
                         is_values,
                         is_chart,
                         path_is_test,
                         opts,
                         &mut symbols,
                         &mut imports,
+                        &mut edges,
                     );
                 }
             }
@@ -80,6 +83,7 @@ impl LanguageExtractor for YamlExtractor {
         ExtractedFile {
             symbols,
             imports,
+            edges,
             had_errors: !path.ends_with(".tpl") && root.has_error(),
         }
     }
@@ -335,12 +339,14 @@ fn extract_yaml_document(
     doc: Node<'_>,
     path: &str,
     src: &[u8],
+    is_helm: bool,
     is_values: bool,
     is_chart: bool,
     in_test: bool,
     opts: NormOptions,
     symbols: &mut Vec<ExtractedSymbol>,
     imports: &mut Vec<String>,
+    edges: &mut Vec<ExtractedEdge>,
 ) {
     let Some(mapping) = find_root_block_mapping(doc) else {
         return;
@@ -416,7 +422,7 @@ fn extract_yaml_document(
     }
 
     if let (Some(k), Some(name)) = (kind_val, metadata_name) {
-        symbols.push(build_standard_symbol(
+        let sym = build_standard_symbol(
             path,
             doc,
             src,
@@ -425,7 +431,41 @@ fn extract_yaml_document(
             in_test,
             opts,
             None,
-        ));
+        );
+        if is_helm {
+            let doc_slice = &src[doc.start_byte()..doc.end_byte()];
+            let doc_text = String::from_utf8_lossy(doc_slice);
+            let mut val_refs = Vec::new();
+            let mut tpl_refs = Vec::new();
+            for &(s, e) in &find_helm_spans(doc_slice) {
+                let inner = &doc_text[s..e];
+                extract_values_refs(inner, &mut val_refs);
+                extract_quoted_template_calls(inner, "include", &mut tpl_refs);
+                extract_quoted_template_calls(inner, "template", &mut tpl_refs);
+            }
+            for vr in val_refs {
+                let key_name = vr.strip_prefix(".Values.").unwrap_or(&vr).to_string();
+                if !key_name.is_empty() {
+                    edges.push(ExtractedEdge {
+                        src_symbol: sym.symbol_name.clone(),
+                        src_start_line: sym.start_line,
+                        dst_symbol: key_name,
+                        edge_kind: "configures".to_string(),
+                        confidence: 1.0,
+                    });
+                }
+            }
+            for tr in tpl_refs {
+                edges.push(ExtractedEdge {
+                    src_symbol: sym.symbol_name.clone(),
+                    src_start_line: sym.start_line,
+                    dst_symbol: tr,
+                    edge_kind: "calls".to_string(),
+                    confidence: 1.0,
+                });
+            }
+        }
+        symbols.push(sym);
     }
 
     collect_yaml_refs(mapping, src, is_chart, imports);

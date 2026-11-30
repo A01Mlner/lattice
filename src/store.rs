@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params_from_iter};
 
-use crate::ast::ExtractedSymbol;
+use crate::ast::{ExtractedEdge, ExtractedSymbol};
 use crate::embed::QuantizedVec;
 
 const SQLITE_PARAM_CHUNK: usize = 490;
@@ -22,7 +22,18 @@ pub struct StoredSymbol {
     pub is_test: bool,
 }
 
-/// Batch entry for writing parsed blob symbols and imports in a single transaction.
+/// Typed dependency edge persisted in `.lattice/index.db` keyed by `blob_oid`.
+#[derive(Debug, Clone)]
+pub struct StoredEdge {
+    pub blob_oid: String,
+    pub src_symbol: String,
+    pub src_start_line: usize,
+    pub dst_symbol: String,
+    pub edge_kind: String,
+    pub confidence: f32,
+}
+
+/// Batch entry for writing parsed blob symbols, imports, and typed edges in a single transaction.
 #[derive(Debug, Clone)]
 pub struct BlobWriteEntry {
     pub blob_oid: String,
@@ -30,6 +41,7 @@ pub struct BlobWriteEntry {
     pub had_errors: bool,
     pub symbols: Vec<ExtractedSymbol>,
     pub imports: Vec<String>,
+    pub edges: Vec<ExtractedEdge>,
 }
 
 /// Contiguous `i8`-quantized vector slab avoiding per-symbol `Vec` heap allocations.
@@ -146,6 +158,8 @@ impl Store {
                  DROP TABLE IF EXISTS file_imports;
                  DROP TABLE IF EXISTS parsed_blobs;
                  DROP TABLE IF EXISTS query_vectors;
+                 DROP TABLE IF EXISTS blob_edges;
+                 DROP TABLE IF EXISTS edge_indexed_blobs;
                  PRAGMA wal_checkpoint(TRUNCATE);",
             )
             .context("failed to drop older cache tables during v0.3 migration")?;
@@ -189,9 +203,23 @@ impl Store {
                 import_target TEXT NOT NULL,
                 PRIMARY KEY (blob_oid, import_target)
             ) WITHOUT ROWID;
-            PRAGMA user_version = 4;",
+            CREATE TABLE IF NOT EXISTS blob_edges (
+                blob_oid BLOB NOT NULL,
+                src_symbol TEXT NOT NULL,
+                src_start_line INTEGER NOT NULL,
+                dst_symbol TEXT NOT NULL,
+                edge_kind TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                PRIMARY KEY (blob_oid, src_symbol, src_start_line, dst_symbol, edge_kind)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS idx_blob_edges_dst
+                ON blob_edges (dst_symbol, edge_kind);
+            CREATE TABLE IF NOT EXISTS edge_indexed_blobs (
+                blob_oid BLOB PRIMARY KEY
+            ) WITHOUT ROWID;
+            PRAGMA user_version = 5;",
         )
-        .context("failed to initialize lattice v0.5 SQLite schema")?;
+        .context("failed to initialize lattice v0.7 SQLite schema")?;
 
         Ok(Self { conn })
     }
@@ -507,7 +535,159 @@ impl Store {
         Ok(out)
     }
 
-    /// Persist parsed blobs, their symbols, and their import edges in a single SQLite transaction.
+    /// Return the subset of `oids` that already have `blob_edges` indexed.
+    pub fn get_edge_indexed_blob_set(&self, oids: &[String]) -> Result<HashSet<String>> {
+        let mut found = HashSet::new();
+        if oids.is_empty() {
+            return Ok(found);
+        }
+        if oids.len() > 1500 {
+            let wanted: HashSet<Vec<u8>> = oids.iter().map(|s| encode_hex_or_raw(s)).collect();
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT blob_oid FROM edge_indexed_blobs")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let raw: Vec<u8> = row.get(0)?;
+                if wanted.contains(&raw) {
+                    found.insert(decode_hex_or_raw(&raw));
+                }
+            }
+            return Ok(found);
+        }
+        for chunk in oids.chunks(SQLITE_PARAM_CHUNK) {
+            let encoded: Vec<Vec<u8>> = chunk.iter().map(|s| encode_hex_or_raw(s)).collect();
+            let placeholders = vec!["?"; encoded.len()].join(",");
+            let sql = format!(
+                "SELECT blob_oid FROM edge_indexed_blobs WHERE blob_oid IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(encoded.iter()))?;
+            while let Some(row) = rows.next()? {
+                let raw: Vec<u8> = row.get(0)?;
+                found.insert(decode_hex_or_raw(&raw));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Backfill `blob_edges` for blobs that were parsed prior to v0.7 schema migration.
+    pub fn put_blob_edges_batch(&mut self, entries: &[(String, Vec<ExtractedEdge>)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut ins_edge = tx.prepare_cached(
+                "INSERT OR REPLACE INTO blob_edges
+                 (blob_oid, src_symbol, src_start_line, dst_symbol, edge_kind, confidence)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )?;
+            let mut ins_done = tx.prepare_cached(
+                "INSERT OR REPLACE INTO edge_indexed_blobs (blob_oid) VALUES (?)",
+            )?;
+            for (oid, edges) in entries {
+                let oid_bytes = encode_hex_or_raw(oid);
+                ins_done.execute((&oid_bytes,))?;
+                for e in edges {
+                    ins_edge.execute((
+                        &oid_bytes,
+                        &e.src_symbol,
+                        e.src_start_line as i64,
+                        &e.dst_symbol,
+                        &e.edge_kind,
+                        e.confidence as f64,
+                    ))?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Query `blob_edges` by destination symbol name(s), filtering to blobs in `allowed_oids`.
+    pub fn get_edges_by_dst(
+        &self,
+        dst_symbols: &[String],
+        allowed_oids: &HashSet<String>,
+    ) -> Result<Vec<StoredEdge>> {
+        let mut out = Vec::new();
+        if dst_symbols.is_empty() || allowed_oids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in dst_symbols.chunks(SQLITE_PARAM_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT blob_oid, src_symbol, src_start_line, dst_symbol, edge_kind, confidence
+                 FROM blob_edges
+                 WHERE dst_symbol IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
+            while let Some(row) = rows.next()? {
+                let raw_oid: Vec<u8> = row.get(0)?;
+                let oid = decode_hex_or_raw(&raw_oid);
+                if !allowed_oids.contains(&oid) {
+                    continue;
+                }
+                out.push(StoredEdge {
+                    blob_oid: oid,
+                    src_symbol: row.get(1)?,
+                    src_start_line: row.get::<_, i64>(2)? as usize,
+                    dst_symbol: row.get(3)?,
+                    edge_kind: row.get(4)?,
+                    confidence: row.get::<_, f64>(5)? as f32,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Query `blob_edges` by source `(blob_oid, src_symbol)` pairs using the primary key index.
+    pub fn get_edges_by_src(&self, src_keys: &[(String, String)]) -> Result<Vec<StoredEdge>> {
+        let mut out = Vec::new();
+        if src_keys.is_empty() {
+            return Ok(out);
+        }
+        let mut by_oid: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for (oid, sym) in src_keys {
+            by_oid.entry(oid.as_str()).or_default().insert(sym.as_str());
+        }
+        let unique_oids: Vec<String> = by_oid.keys().map(|s| (*s).to_string()).collect();
+        for chunk in unique_oids.chunks(SQLITE_PARAM_CHUNK) {
+            let encoded: Vec<Vec<u8>> = chunk.iter().map(|s| encode_hex_or_raw(s)).collect();
+            let placeholders = vec!["?"; encoded.len()].join(",");
+            let sql = format!(
+                "SELECT blob_oid, src_symbol, src_start_line, dst_symbol, edge_kind, confidence
+                 FROM blob_edges
+                 WHERE blob_oid IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(encoded.iter()))?;
+            while let Some(row) = rows.next()? {
+                let raw_oid: Vec<u8> = row.get(0)?;
+                let oid = decode_hex_or_raw(&raw_oid);
+                let src_symbol: String = row.get(1)?;
+                let keep = by_oid
+                    .get(oid.as_str())
+                    .is_some_and(|syms| syms.contains(src_symbol.as_str()));
+                if !keep {
+                    continue;
+                }
+                out.push(StoredEdge {
+                    blob_oid: oid,
+                    src_symbol,
+                    src_start_line: row.get::<_, i64>(2)? as usize,
+                    dst_symbol: row.get(3)?,
+                    edge_kind: row.get(4)?,
+                    confidence: row.get::<_, f64>(5)? as f32,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Persist parsed blobs, their symbols, import edges, and typed symbol edges in a single SQLite transaction.
     pub fn put_parsed_blobs_batch(&mut self, entries: &[BlobWriteEntry]) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
@@ -525,6 +705,14 @@ impl Store {
             let mut ins_imp = tx.prepare_cached(
                 "INSERT OR REPLACE INTO file_imports (blob_oid, import_target) VALUES (?, ?)",
             )?;
+            let mut ins_edge = tx.prepare_cached(
+                "INSERT OR REPLACE INTO blob_edges
+                 (blob_oid, src_symbol, src_start_line, dst_symbol, edge_kind, confidence)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )?;
+            let mut ins_edge_done = tx.prepare_cached(
+                "INSERT OR REPLACE INTO edge_indexed_blobs (blob_oid) VALUES (?)",
+            )?;
 
             for entry in entries {
                 let oid_bytes = encode_hex_or_raw(&entry.blob_oid);
@@ -533,6 +721,7 @@ impl Store {
                     &entry.language,
                     if entry.had_errors { 1i64 } else { 0i64 },
                 ))?;
+                ins_edge_done.execute((&oid_bytes,))?;
                 for sym in &entry.symbols {
                     let raw_h = encode_hex_or_raw(&sym.raw_hash);
                     let norm_h = encode_hex_or_raw(&sym.norm_hash);
@@ -549,6 +738,16 @@ impl Store {
                 }
                 for imp in &entry.imports {
                     ins_imp.execute((&oid_bytes, imp))?;
+                }
+                for edge in &entry.edges {
+                    ins_edge.execute((
+                        &oid_bytes,
+                        &edge.src_symbol,
+                        edge.src_start_line as i64,
+                        &edge.dst_symbol,
+                        &edge.edge_kind,
+                        edge.confidence as f64,
+                    ))?;
                 }
             }
         }
@@ -802,5 +1001,104 @@ mod tests {
             .expect("query vector should be cached");
         assert_eq!(cached_dims, 4);
         assert_eq!(cached_qv.data, qv.data);
+    }
+
+    #[test]
+    fn store_migrates_v4_non_destructively_to_v5_and_persists_blob_edges() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("index.db");
+        let nh = "1111111111111111111111111111111111111111111111111111111111111111".to_string();
+        let oid = "2222222222222222222222222222222222222222".to_string();
+        let qv = quantize_f32_to_i8(&[0.5_f32, 0.5_f32, -0.5_f32, 0.5_f32]);
+        let qh = blake3::hash(b"blast query");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE parsed_blobs (blob_oid BLOB PRIMARY KEY, language TEXT NOT NULL, had_errors INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+                 CREATE TABLE blob_symbols (blob_oid BLOB NOT NULL, symbol_name TEXT NOT NULL, kind TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, raw_hash BLOB NOT NULL, norm_hash BLOB NOT NULL, is_test INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (blob_oid, symbol_name, kind, start_line)) WITHOUT ROWID;
+                 CREATE TABLE symbol_vectors (norm_hash BLOB NOT NULL, model_id TEXT NOT NULL, dims INTEGER NOT NULL, scale REAL NOT NULL, vector_blob BLOB NOT NULL, PRIMARY KEY (norm_hash, model_id, dims)) WITHOUT ROWID;
+                 CREATE TABLE query_vectors (query_hash BLOB NOT NULL, model_id TEXT NOT NULL, dims INTEGER NOT NULL, scale REAL NOT NULL, vector_blob BLOB NOT NULL, PRIMARY KEY (query_hash, model_id, dims)) WITHOUT ROWID;
+                 CREATE TABLE file_imports (blob_oid BLOB NOT NULL, import_target TEXT NOT NULL, PRIMARY KEY (blob_oid, import_target)) WITHOUT ROWID;
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+            let vec_bytes: Vec<u8> = qv.data.iter().map(|&v| v as u8).collect();
+            conn.execute(
+                "INSERT INTO parsed_blobs (blob_oid, language, had_errors) VALUES (?, ?, 0)",
+                (&encode_hex_or_raw(&oid), "rust"),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO symbol_vectors (norm_hash, model_id, dims, scale, vector_blob) VALUES (?, ?, ?, ?, ?)",
+                (&encode_hex_or_raw(&nh), "v4-model", 4i64, qv.scale as f64, &vec_bytes),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO query_vectors (query_hash, model_id, dims, scale, vector_blob) VALUES (?, ?, ?, ?, ?)",
+                (qh.as_bytes().as_slice(), "v4-model", 4i64, qv.scale as f64, &vec_bytes),
+            )
+            .unwrap();
+        }
+
+        let mut store = Store::open(&db_path).unwrap();
+        let ver: i64 = store
+            .conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 5);
+
+        assert!(
+            store
+                .get_parsed_blob_set(std::slice::from_ref(&oid))
+                .unwrap()
+                .contains(&oid)
+        );
+        assert!(
+            store
+                .get_quantized_vectors(std::slice::from_ref(&nh), "v4-model", Some(4))
+                .unwrap()
+                .get(&nh)
+                .is_some(),
+            "v4 symbol_vectors must survive v5 upgrade"
+        );
+        assert!(
+            store
+                .get_query_vector(qh.as_bytes(), "v4-model", Some(4))
+                .unwrap()
+                .is_some(),
+            "v4 query_vectors must survive v5 upgrade"
+        );
+
+        assert!(
+            store
+                .get_edge_indexed_blob_set(std::slice::from_ref(&oid))
+                .unwrap()
+                .is_empty()
+        );
+        store
+            .put_blob_edges_batch(&[(
+                oid.clone(),
+                vec![ExtractedEdge {
+                    src_symbol: "caller_fn".to_string(),
+                    src_start_line: 10,
+                    dst_symbol: "target_fn".to_string(),
+                    edge_kind: "calls".to_string(),
+                    confidence: 1.0,
+                }],
+            )])
+            .unwrap();
+        let mut allowed = HashSet::new();
+        allowed.insert(oid.clone());
+        let dst_hits = store
+            .get_edges_by_dst(&["target_fn".to_string()], &allowed)
+            .unwrap();
+        assert_eq!(dst_hits.len(), 1);
+        assert_eq!(dst_hits[0].src_symbol, "caller_fn");
+        let src_hits = store
+            .get_edges_by_src(&[(oid.clone(), "caller_fn".to_string())])
+            .unwrap();
+        assert_eq!(src_hits.len(), 1);
+        assert_eq!(src_hits[0].dst_symbol, "target_fn");
     }
 }

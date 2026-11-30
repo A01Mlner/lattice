@@ -43,6 +43,7 @@ impl LanguageExtractor for ScalaExtractor {
         ExtractedFile {
             symbols,
             imports,
+            edges: Vec::new(),
             had_errors: tree.root_node().has_error(),
         }
     }

@@ -1,10 +1,10 @@
 use tree_sitter::{Language, Node, Tree};
 
 use super::common::{
-    NormOptions, build_standard_symbol, compact_ws, is_comment_kind, node_text, qualify_dot,
-    summarize_brace_container,
+    NormOptions, build_standard_symbol, compact_ws, is_comment_kind, is_noise_callee, node_text,
+    qualify_dot, strip_generic_args, summarize_brace_container,
 };
-use super::{ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
 
 pub struct CSharpExtractor;
 
@@ -30,6 +30,7 @@ impl LanguageExtractor for CSharpExtractor {
     fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
         let mut symbols = Vec::new();
         let mut imports = Vec::new();
+        let mut edges = Vec::new();
         let path_is_test = is_test_path(path);
         walk_csharp(
             tree.root_node(),
@@ -39,10 +40,12 @@ impl LanguageExtractor for CSharpExtractor {
             path_is_test,
             &mut symbols,
             &mut imports,
+            &mut edges,
         );
         ExtractedFile {
             symbols,
             imports,
+            edges,
             had_errors: tree.root_node().has_error(),
         }
     }
@@ -65,6 +68,7 @@ fn cs_has_test_attr(node: Node<'_>, bytes: &[u8]) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_csharp(
     node: Node<'_>,
     path: &str,
@@ -73,6 +77,7 @@ fn walk_csharp(
     in_test: bool,
     symbols: &mut Vec<ExtractedSymbol>,
     imports: &mut Vec<String>,
+    edges: &mut Vec<ExtractedEdge>,
 ) {
     let opts = NormOptions::default();
     let mut active_scope = scope.to_vec();
@@ -114,7 +119,16 @@ fn walk_csharp(
                         active_scope.push(ns_name);
                     }
                 }
-                walk_csharp(child, path, bytes, &active_scope, in_test, symbols, imports);
+                walk_csharp(
+                    child,
+                    path,
+                    bytes,
+                    &active_scope,
+                    in_test,
+                    symbols,
+                    imports,
+                    edges,
+                );
             }
             "namespace_declaration" => {
                 let ns_name = child
@@ -126,9 +140,27 @@ fn walk_csharp(
                     next_scope.push(ns_name);
                 }
                 if let Some(body) = child.child_by_field_name("body") {
-                    walk_csharp(body, path, bytes, &next_scope, in_test, symbols, imports);
+                    walk_csharp(
+                        body,
+                        path,
+                        bytes,
+                        &next_scope,
+                        in_test,
+                        symbols,
+                        imports,
+                        edges,
+                    );
                 } else {
-                    walk_csharp(child, path, bytes, &next_scope, in_test, symbols, imports);
+                    walk_csharp(
+                        child,
+                        path,
+                        bytes,
+                        &next_scope,
+                        in_test,
+                        symbols,
+                        imports,
+                        edges,
+                    );
                 }
             }
             "class_declaration"
@@ -168,20 +200,24 @@ fn walk_csharp(
                         bytes,
                     )
                 });
-                symbols.push(build_standard_symbol(
-                    path,
-                    child,
-                    bytes,
-                    full_name,
-                    kind,
-                    is_test,
-                    opts,
-                    summary,
-                ));
+                let sym = build_standard_symbol(
+                    path, child, bytes, full_name, kind, is_test, opts, summary,
+                );
+                collect_cs_base_list(child, bytes, &sym.symbol_name, sym.start_line, edges);
+                symbols.push(sym);
                 if let Some(body) = child.child_by_field_name("body") {
                     let mut next_scope = active_scope.clone();
                     next_scope.push(name);
-                    walk_csharp(body, path, bytes, &next_scope, is_test, symbols, imports);
+                    walk_csharp(
+                        body,
+                        path,
+                        bytes,
+                        &next_scope,
+                        is_test,
+                        symbols,
+                        imports,
+                        edges,
+                    );
                 }
             }
             "method_declaration" | "constructor_declaration" => {
@@ -196,15 +232,122 @@ fn walk_csharp(
                     .unwrap_or_else(|| format!("anon_method_{}", child.start_position().row + 1));
                 let full_name = qualify_dot(&active_scope, &name);
                 let is_test = in_test || cs_has_test_attr(child, bytes);
-                symbols.push(build_standard_symbol(
+                let sym = build_standard_symbol(
                     path, child, bytes, full_name, kind, is_test, opts, None,
-                ));
+                );
+                if let Some(body) = child.child_by_field_name("body") {
+                    collect_cs_calls(body, bytes, &sym.symbol_name, sym.start_line, edges);
+                }
+                symbols.push(sym);
             }
             _ => {
                 if child.named_child_count() > 0 {
-                    walk_csharp(child, path, bytes, &active_scope, in_test, symbols, imports);
+                    walk_csharp(
+                        child,
+                        path,
+                        bytes,
+                        &active_scope,
+                        in_test,
+                        symbols,
+                        imports,
+                        edges,
+                    );
                 }
             }
+        }
+    }
+}
+
+fn collect_cs_base_list(
+    type_node: Node<'_>,
+    bytes: &[u8],
+    src_symbol: &str,
+    src_start_line: usize,
+    edges: &mut Vec<ExtractedEdge>,
+) {
+    let mut cursor = type_node.walk();
+    for child in type_node.named_children(&mut cursor) {
+        if child.kind() == "base_list" {
+            let mut bc = child.walk();
+            for sub in child.named_children(&mut bc) {
+                let raw = strip_generic_args(&node_text(sub, bytes));
+                let clean = raw
+                    .split('(')
+                    .next()
+                    .unwrap_or(&raw)
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&raw)
+                    .trim()
+                    .to_string();
+                if !clean.is_empty() {
+                    edges.push(ExtractedEdge {
+                        src_symbol: src_symbol.to_string(),
+                        src_start_line,
+                        dst_symbol: clean,
+                        edge_kind: "implements".to_string(),
+                        confidence: 1.0,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn collect_cs_calls(
+    node: Node<'_>,
+    bytes: &[u8],
+    src_symbol: &str,
+    src_start_line: usize,
+    edges: &mut Vec<ExtractedEdge>,
+) {
+    match node.kind() {
+        "invocation_expression" => {
+            if let Some(func) = node.child_by_field_name("function") {
+                let dst = match func.kind() {
+                    "identifier" => Some(node_text(func, bytes)),
+                    "member_access_expression" => {
+                        func.child_by_field_name("name").map(|n| node_text(n, bytes))
+                    }
+                    _ => None,
+                };
+                if let Some(d) = dst {
+                    if !is_noise_callee(&d) {
+                        edges.push(ExtractedEdge {
+                            src_symbol: src_symbol.to_string(),
+                            src_start_line,
+                            dst_symbol: d,
+                            edge_kind: "calls".to_string(),
+                            confidence: 1.0,
+                        });
+                    }
+                }
+            }
+        }
+        "object_creation_expression" => {
+            if let Some(ty) = node.child_by_field_name("type") {
+                let raw = strip_generic_args(&node_text(ty, bytes));
+                let clean = raw.rsplit('.').next().unwrap_or(&raw).trim().to_string();
+                if !clean.is_empty() && !is_noise_callee(&clean) {
+                    edges.push(ExtractedEdge {
+                        src_symbol: src_symbol.to_string(),
+                        src_start_line,
+                        dst_symbol: clean,
+                        edge_kind: "calls".to_string(),
+                        confidence: 1.0,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if !matches!(
+            child.kind(),
+            "class_declaration" | "method_declaration" | "constructor_declaration"
+        ) {
+            collect_cs_calls(child, bytes, src_symbol, src_start_line, edges);
         }
     }
 }

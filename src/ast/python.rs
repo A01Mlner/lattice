@@ -1,10 +1,10 @@
 use tree_sitter::{Language, Node, Tree};
 
 use super::common::{
-    MAX_EMBED_CHARS, NormOptions, cap_embed_text, compact_ws, is_comment_kind, node_text,
-    push_header_and_docs, qualify_dot, serialize_normalized_ast,
+    MAX_EMBED_CHARS, NormOptions, cap_embed_text, compact_ws, is_comment_kind, is_noise_callee,
+    node_text, push_header_and_docs, qualify_dot, serialize_normalized_ast, strip_generic_args,
 };
-use super::{ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
 
 pub struct PythonExtractor;
 
@@ -30,6 +30,7 @@ impl LanguageExtractor for PythonExtractor {
     fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
         let mut symbols = Vec::new();
         let mut imports = Vec::new();
+        let mut edges = Vec::new();
         let path_is_test = is_test_path(path);
         extract_python_node(
             tree.root_node(),
@@ -39,15 +40,18 @@ impl LanguageExtractor for PythonExtractor {
             path_is_test,
             &mut symbols,
             &mut imports,
+            &mut edges,
         );
         ExtractedFile {
             symbols,
             imports,
+            edges,
             had_errors: tree.root_node().has_error(),
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_python_node(
     node: Node<'_>,
     path: &str,
@@ -56,6 +60,7 @@ fn extract_python_node(
     in_test_scope: bool,
     symbols: &mut Vec<ExtractedSymbol>,
     imports: &mut Vec<String>,
+    edges: &mut Vec<ExtractedEdge>,
 ) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -105,6 +110,7 @@ fn extract_python_node(
                         in_test_scope,
                         symbols,
                         imports,
+                        edges,
                     );
                 }
             }
@@ -118,6 +124,7 @@ fn extract_python_node(
                     in_test_scope,
                     symbols,
                     imports,
+                    edges,
                 );
             }
             _ => {
@@ -130,6 +137,7 @@ fn extract_python_node(
                         in_test_scope,
                         symbols,
                         imports,
+                        edges,
                     );
                 }
             }
@@ -147,6 +155,7 @@ fn handle_python_definition(
     in_test_scope: bool,
     symbols: &mut Vec<ExtractedSymbol>,
     imports: &mut Vec<String>,
+    edges: &mut Vec<ExtractedEdge>,
 ) {
     match def_node.kind() {
         "class_definition" => {
@@ -156,13 +165,49 @@ fn handle_python_definition(
                 .unwrap_or_else(|| format!("AnonClass_{}", def_node.start_position().row + 1));
             let full_name = qualify_dot(class_scope, &name);
             let is_test = in_test_scope || name.starts_with("Test");
-            symbols.push(build_python_symbol(
+            let sym = build_python_symbol(
                 path, hash_node, def_node, bytes, full_name, "class", is_test,
-            ));
+            );
+            if let Some(supers) = def_node.child_by_field_name("superclasses") {
+                let mut sc = supers.walk();
+                for arg in supers.named_children(&mut sc) {
+                    if matches!(arg.kind(), "identifier" | "attribute" | "subscript") {
+                        let base_raw = strip_generic_args(&node_text(arg, bytes));
+                        let base = base_raw
+                            .split('[')
+                            .next()
+                            .unwrap_or(&base_raw)
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(&base_raw)
+                            .trim()
+                            .to_string();
+                        if !base.is_empty() && base != "object" && base != "ABC" {
+                            edges.push(ExtractedEdge {
+                                src_symbol: sym.symbol_name.clone(),
+                                src_start_line: sym.start_line,
+                                dst_symbol: base,
+                                edge_kind: "implements".to_string(),
+                                confidence: 1.0,
+                            });
+                        }
+                    }
+                }
+            }
+            symbols.push(sym);
             if let Some(body) = def_node.child_by_field_name("body") {
                 let mut next_scope = class_scope.to_vec();
                 next_scope.push(name);
-                extract_python_node(body, path, bytes, &next_scope, is_test, symbols, imports);
+                extract_python_node(
+                    body,
+                    path,
+                    bytes,
+                    &next_scope,
+                    is_test,
+                    symbols,
+                    imports,
+                    edges,
+                );
             }
         }
         "function_definition" => {
@@ -176,11 +221,65 @@ fn handle_python_definition(
             } else {
                 (qualify_dot(class_scope, &name), "method")
             };
-            symbols.push(build_python_symbol(
+            let sym = build_python_symbol(
                 path, hash_node, def_node, bytes, full_name, kind, is_test,
-            ));
+            );
+            if let Some(body) = def_node.child_by_field_name("body") {
+                let owner = class_scope.last().map(String::as_str);
+                collect_python_calls(body, bytes, &sym.symbol_name, sym.start_line, owner, edges);
+            }
+            symbols.push(sym);
         }
         _ => {}
+    }
+}
+
+fn collect_python_calls(
+    node: Node<'_>,
+    bytes: &[u8],
+    src_symbol: &str,
+    src_start_line: usize,
+    owner: Option<&str>,
+    edges: &mut Vec<ExtractedEdge>,
+) {
+    if node.kind() == "call" {
+        if let Some(func) = node.child_by_field_name("function") {
+            let dst = match func.kind() {
+                "identifier" => Some(node_text(func, bytes)),
+                "attribute" => {
+                    let attr = func
+                        .child_by_field_name("attribute")
+                        .map(|n| node_text(n, bytes));
+                    let obj = func.child_by_field_name("object").map(|n| node_text(n, bytes));
+                    match (obj.as_deref().map(str::trim), attr, owner) {
+                        (Some("self"), Some(a), Some(cls)) => Some(format!("{cls}.{a}")),
+                        (_, Some(a), _) => Some(a),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(d) = dst {
+                if !is_noise_callee(&d) {
+                    edges.push(ExtractedEdge {
+                        src_symbol: src_symbol.to_string(),
+                        src_start_line,
+                        dst_symbol: d,
+                        edge_kind: "calls".to_string(),
+                        confidence: 1.0,
+                    });
+                }
+            }
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if !matches!(
+            child.kind(),
+            "function_definition" | "class_definition" | "decorated_definition"
+        ) {
+            collect_python_calls(child, bytes, src_symbol, src_start_line, owner, edges);
+        }
     }
 }
 

@@ -1,10 +1,10 @@
 use tree_sitter::{Language, Node, Tree};
 
 use super::common::{
-    MAX_EMBED_CHARS, NormOptions, cap_embed_text, compact_ws, is_comment_kind, node_text,
-    push_header_and_docs, qualify_colons, serialize_normalized_ast,
+    MAX_EMBED_CHARS, NormOptions, cap_embed_text, compact_ws, is_comment_kind, is_noise_callee,
+    node_text, push_header_and_docs, qualify_colons, serialize_normalized_ast, strip_generic_args,
 };
-use super::{ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
+use super::{ExtractedEdge, ExtractedFile, ExtractedSymbol, LanguageExtractor, is_test_path};
 
 pub struct RustExtractor;
 
@@ -30,6 +30,7 @@ impl LanguageExtractor for RustExtractor {
     fn extract(&self, tree: &Tree, src: &[u8], path: &str) -> ExtractedFile {
         let mut symbols = Vec::new();
         let mut imports = Vec::new();
+        let mut edges = Vec::new();
         let path_is_test = is_test_path(path);
         extract_rust_node(
             tree.root_node(),
@@ -39,10 +40,12 @@ impl LanguageExtractor for RustExtractor {
             path_is_test,
             &mut symbols,
             &mut imports,
+            &mut edges,
         );
         ExtractedFile {
             symbols,
             imports,
+            edges,
             had_errors: tree.root_node().has_error(),
         }
     }
@@ -60,6 +63,7 @@ fn rust_attrs_indicate_test(attrs: &[Node<'_>], bytes: &[u8]) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_rust_node(
     node: Node<'_>,
     path: &str,
@@ -68,6 +72,7 @@ fn extract_rust_node(
     in_test_scope: bool,
     symbols: &mut Vec<ExtractedSymbol>,
     imports: &mut Vec<String>,
+    edges: &mut Vec<ExtractedEdge>,
 ) {
     let mut cursor = node.walk();
     let mut pending_attrs: Vec<Node<'_>> = Vec::new();
@@ -110,7 +115,16 @@ fn extract_rust_node(
                         || rust_attrs_indicate_test(&attrs, bytes);
                     let mut next_scope = scope.to_vec();
                     next_scope.push(name);
-                    extract_rust_node(body, path, bytes, &next_scope, mod_is_test, symbols, imports);
+                    extract_rust_node(
+                        body,
+                        path,
+                        bytes,
+                        &next_scope,
+                        mod_is_test,
+                        symbols,
+                        imports,
+                        edges,
+                    );
                 } else {
                     imports.push(name);
                 }
@@ -124,9 +138,13 @@ fn extract_rust_node(
                     .map(|n| node_text(n, bytes))
                     .unwrap_or_else(|| format!("anon_fn_{}", child.start_position().row + 1));
                 let full_name = qualify_colons(scope, &name);
-                symbols.push(build_rust_symbol(
+                let sym = build_rust_symbol(
                     path, &attrs, &docs, child, bytes, full_name, "function", is_test,
-                ));
+                );
+                if let Some(body) = child.child_by_field_name("body") {
+                    collect_rust_calls(body, bytes, &sym.symbol_name, sym.start_line, None, edges);
+                }
+                symbols.push(sym);
             }
             "struct_item" => {
                 let attrs = std::mem::take(&mut pending_attrs);
@@ -174,7 +192,16 @@ fn extract_rust_node(
                     is_test,
                 ));
                 if let Some(body) = child.child_by_field_name("body") {
-                    extract_rust_methods(path, body, bytes, &full_name, is_test, symbols);
+                    extract_rust_methods(
+                        path,
+                        body,
+                        bytes,
+                        &full_name,
+                        Some(&name),
+                        is_test,
+                        symbols,
+                        edges,
+                    );
                 }
             }
             "impl_item" => {
@@ -185,25 +212,48 @@ fn extract_rust_node(
                     .child_by_field_name("type")
                     .map(|n| compact_ws(&node_text(n, bytes)))
                     .unwrap_or_else(|| "Unknown".to_string());
-                let impl_label = match child.child_by_field_name("trait") {
-                    Some(tr) => format!("{} for {}", compact_ws(&node_text(tr, bytes)), ty),
+                let trait_name = child
+                    .child_by_field_name("trait")
+                    .map(|tr| compact_ws(&node_text(tr, bytes)));
+                let impl_label = match &trait_name {
+                    Some(tr) => format!("{tr} for {ty}"),
                     None => ty.clone(),
                 };
                 let full_name = qualify_colons(scope, &impl_label);
-                symbols.push(build_rust_symbol(
+                let sym = build_rust_symbol(
                     path, &attrs, &docs, child, bytes, full_name, "impl", is_test,
-                ));
+                );
+                if let Some(ref tr) = trait_name {
+                    let clean_ty = strip_generic_args(&ty);
+                    let clean_tr = strip_generic_args(tr);
+                    let clean_ty_bare = clean_ty.rsplit("::").next().unwrap_or(&clean_ty).to_string();
+                    let clean_tr_bare = clean_tr.rsplit("::").next().unwrap_or(&clean_tr).to_string();
+                    edges.push(ExtractedEdge {
+                        src_symbol: clean_ty_bare,
+                        src_start_line: sym.start_line,
+                        dst_symbol: clean_tr_bare,
+                        edge_kind: "implements".to_string(),
+                        confidence: 1.0,
+                    });
+                }
+                symbols.push(sym);
                 if let Some(body) = child.child_by_field_name("body") {
                     let method_owner = qualify_colons(scope, &ty);
-                    let method_scope = match child.child_by_field_name("trait") {
-                        Some(tr) => format!(
-                            "{}::{}",
-                            method_owner,
-                            compact_ws(&node_text(tr, bytes))
-                        ),
+                    let bare_owner = strip_generic_args(&ty);
+                    let method_scope = match &trait_name {
+                        Some(tr) => format!("{method_owner}::{tr}"),
                         None => method_owner,
                     };
-                    extract_rust_methods(path, body, bytes, &method_scope, is_test, symbols);
+                    extract_rust_methods(
+                        path,
+                        body,
+                        bytes,
+                        &method_scope,
+                        Some(&bare_owner),
+                        is_test,
+                        symbols,
+                        edges,
+                    );
                 }
             }
             _ => {
@@ -218,6 +268,7 @@ fn extract_rust_node(
                         in_test_scope,
                         symbols,
                         imports,
+                        edges,
                     );
                 }
             }
@@ -225,13 +276,16 @@ fn extract_rust_node(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_rust_methods(
     path: &str,
     body: Node<'_>,
     bytes: &[u8],
     owner_name: &str,
+    owner_bare: Option<&str>,
     in_test_scope: bool,
     symbols: &mut Vec<ExtractedSymbol>,
+    edges: &mut Vec<ExtractedEdge>,
 ) {
     let mut cursor = body.walk();
     let mut pending_attrs: Vec<Node<'_>> = Vec::new();
@@ -261,13 +315,162 @@ fn extract_rust_methods(
                 .map(|n| node_text(n, bytes))
                 .unwrap_or_else(|| format!("anon_method_{}", child.start_position().row + 1));
             let qualified = format!("{owner_name}::{name}");
-            symbols.push(build_rust_symbol(
+            let sym = build_rust_symbol(
                 path, &attrs, &docs, child, bytes, qualified, "method", is_test,
-            ));
+            );
+            if let Some(mbody) = child.child_by_field_name("body") {
+                collect_rust_calls(
+                    mbody,
+                    bytes,
+                    &sym.symbol_name,
+                    sym.start_line,
+                    owner_bare,
+                    edges,
+                );
+            }
+            symbols.push(sym);
         } else {
             pending_attrs.clear();
             pending_docs.clear();
         }
+    }
+}
+
+fn collect_rust_calls(
+    node: Node<'_>,
+    bytes: &[u8],
+    src_symbol: &str,
+    src_start_line: usize,
+    owner_bare: Option<&str>,
+    edges: &mut Vec<ExtractedEdge>,
+) {
+    match node.kind() {
+        "call_expression" => {
+            if let Some(func) = node.child_by_field_name("function") {
+                if let Some(dst) = extract_rust_callee(func, bytes, owner_bare) {
+                    if !is_noise_callee(&dst) {
+                        edges.push(ExtractedEdge {
+                            src_symbol: src_symbol.to_string(),
+                            src_start_line,
+                            dst_symbol: dst,
+                            edge_kind: "calls".to_string(),
+                            confidence: 1.0,
+                        });
+                    }
+                }
+            }
+        }
+        "struct_expression" => {
+            if let Some(name_node) = node.child_by_field_name("name") {
+                let raw = strip_generic_args(&node_text(name_node, bytes));
+                let bare = raw.rsplit("::").next().unwrap_or(&raw).trim().to_string();
+                if !bare.is_empty() && bare != "Self" && !is_noise_callee(&bare) {
+                    edges.push(ExtractedEdge {
+                        src_symbol: src_symbol.to_string(),
+                        src_start_line,
+                        dst_symbol: bare,
+                        edge_kind: "calls".to_string(),
+                        confidence: 1.0,
+                    });
+                }
+            }
+        }
+        "macro_invocation" => {
+            collect_rust_token_tree_calls(node, bytes, src_symbol, src_start_line, owner_bare, edges);
+            return;
+        }
+        _ => {}
+    }
+
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if !matches!(
+            child.kind(),
+            "function_item" | "impl_item" | "trait_item" | "mod_item"
+        ) {
+            collect_rust_calls(child, bytes, src_symbol, src_start_line, owner_bare, edges);
+        }
+    }
+}
+
+fn collect_rust_token_tree_calls(
+    node: Node<'_>,
+    bytes: &[u8],
+    src_symbol: &str,
+    src_start_line: usize,
+    owner_bare: Option<&str>,
+    edges: &mut Vec<ExtractedEdge>,
+) {
+    let mut cursor = node.walk();
+    let children: Vec<Node<'_>> = node.children(&mut cursor).collect();
+    for i in 0..children.len() {
+        let cur = children[i];
+        if cur.kind() == "token_tree" {
+            collect_rust_token_tree_calls(cur, bytes, src_symbol, src_start_line, owner_bare, edges);
+        }
+        if i + 1 < children.len() {
+            let next = children[i + 1];
+            let next_starts_paren = next.kind() == "token_tree"
+                && bytes[next.start_byte()..next.end_byte()].starts_with(b"(");
+            if next_starts_paren && cur.kind() == "identifier" {
+                let name = node_text(cur, bytes);
+                if !is_noise_callee(&name) {
+                    edges.push(ExtractedEdge {
+                        src_symbol: src_symbol.to_string(),
+                        src_start_line,
+                        dst_symbol: name,
+                        edge_kind: "calls".to_string(),
+                        confidence: 1.0,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn extract_rust_callee(
+    mut func: Node<'_>,
+    bytes: &[u8],
+    owner_bare: Option<&str>,
+) -> Option<String> {
+    if func.kind() == "generic_function" {
+        func = func.child_by_field_name("function")?;
+    }
+    match func.kind() {
+        "identifier" => Some(node_text(func, bytes)),
+        "scoped_identifier" => {
+            let raw = strip_generic_args(&node_text(func, bytes));
+            let parts: Vec<&str> = raw.split("::").map(str::trim).filter(|s| !s.is_empty()).collect();
+            if parts.is_empty() {
+                return None;
+            }
+            if parts.len() >= 2 {
+                let prev = parts[parts.len() - 2];
+                let last = parts[parts.len() - 1];
+                if prev == "Self" {
+                    return Some(match owner_bare {
+                        Some(o) => format!("{o}::{last}"),
+                        None => last.to_string(),
+                    });
+                }
+                if prev.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    return Some(format!("{prev}::{last}"));
+                }
+            }
+            Some(parts.last().copied().unwrap_or("").to_string())
+        }
+        "field_expression" => {
+            let field = func.child_by_field_name("field").map(|n| node_text(n, bytes))?;
+            if let Some(val) = func.child_by_field_name("value") {
+                if node_text(val, bytes).trim() == "self" {
+                    if let Some(o) = owner_bare {
+                        return Some(format!("{o}::{field}"));
+                    }
+                }
+            }
+            Some(field)
+        }
+        _ => None,
     }
 }
 

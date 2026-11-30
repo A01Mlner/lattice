@@ -427,7 +427,8 @@ fn mcp_stdio_json_rpc_roundtrip() {
     assert_eq!(responses[0]["result"]["serverInfo"]["name"], "lattice");
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 2);
+    assert_eq!(tools.len(), 3);
+    assert!(tools.iter().any(|t| t["name"] == "get_symbol_blast_radius"));
 
     let q_text = responses[2]["result"]["content"][0]["text"].as_str().unwrap();
     let q_json: Value = serde_json::from_str(q_text).unwrap();
@@ -1999,4 +2000,418 @@ export class AuthService {}
         let md_hit = q_md.results.iter().find(|h| h.path == "docs/README.md").unwrap();
         assert!(md_hit.neighbor_files.contains(&"docs/guide.md".to_string()));
     }
+}
+
+#[test]
+fn blast_multi_hop_rust_and_python_edges_cli_and_mcp() {
+    use lattice::ast::parse_blob_thread_local_with_path;
+    use lattice::drift::{BlastOptions, run_blast};
+
+    let dir = init_repo();
+    let store_rs = br#"
+pub trait Storage {
+    fn load(&self) -> i32;
+}
+
+pub struct SqlStore;
+
+impl Storage for SqlStore {
+    fn load(&self) -> i32 {
+        decode_row(1)
+    }
+}
+
+pub fn decode_row(x: i32) -> i32 {
+    validate_crc(x)
+}
+
+pub fn validate_crc(x: i32) -> i32 {
+    x + 1
+}
+"#;
+    let handler_rs = br#"
+use crate::store::{Storage, SqlStore};
+
+pub fn process_request(s: &SqlStore) -> i32 {
+    s.load()
+}
+
+pub fn handle_http(s: &SqlStore) -> i32 {
+    process_request(s)
+}
+
+#[test]
+fn test_process_request() {
+    let s = SqlStore;
+    assert_eq!(process_request(&s), 2);
+}
+"#;
+    let py_code = br#"
+class BaseHandler:
+    pass
+
+class ApiHandler(BaseHandler):
+    def handle(self):
+        return helper_step()
+
+def helper_step():
+    return 42
+
+def run_handler():
+    return ApiHandler().handle()
+
+def test_run_handler():
+    assert run_handler() == 42
+"#;
+
+    commit_file(dir.path(), "src/store.rs", store_rs, "add store");
+    commit_file(dir.path(), "src/handler.rs", handler_rs, "add handler");
+    commit_file(dir.path(), "pkg/api.py", py_code, "add python");
+
+    // Verify 0.0 formatting-only drift still holds when comments/whitespace change in edge-emitting files
+    let store_rs_fmt = br#"
+pub trait Storage {
+    fn load(&self) -> i32;
+}
+
+pub struct SqlStore;
+
+impl Storage for SqlStore {
+    // comment inside impl method
+    fn load(&self) -> i32 {
+        decode_row(
+            1,
+        )
+    }
+}
+
+pub fn decode_row(x: i32) -> i32 {
+    validate_crc(x)
+}
+
+pub fn validate_crc(x: i32) -> i32 {
+    x + 1
+}
+"#;
+    let p_a = parse_blob_thread_local_with_path("rust", "src/store.rs", store_rs).unwrap();
+    let p_b = parse_blob_thread_local_with_path("rust", "src/store.rs", store_rs_fmt).unwrap();
+    let l_a = p_a.symbols.iter().find(|s| s.symbol_name.ends_with("::load")).unwrap();
+    let l_b = p_b.symbols.iter().find(|s| s.symbol_name.ends_with("::load")).unwrap();
+    assert_eq!(l_a.norm_hash, l_b.norm_hash);
+    assert!(!p_a.edges.is_empty());
+
+    let repo = GitRepo::open(dir.path()).unwrap();
+    let db_path = repo.ensure_lattice_dir().unwrap();
+    let mut store = Store::open(&db_path).unwrap();
+
+    // Rust: 2-hop blast around process_request
+    let blast = run_blast(
+        &repo,
+        &mut store,
+        "process_request",
+        &BlastOptions {
+            rev: "HEAD".to_string(),
+            hops: 2,
+            min_confidence: 0.7,
+        },
+    )
+    .unwrap();
+    assert_eq!(blast.target_symbols.len(), 1);
+    assert_eq!(blast.target_symbols[0].symbol_name, "process_request");
+    assert!(
+        blast
+            .upstream_callers
+            .iter()
+            .any(|h| h.symbol_name == "handle_http" && h.hop == 1)
+    );
+    assert!(
+        blast
+            .covering_tests
+            .iter()
+            .any(|h| h.symbol_name == "test_process_request" && h.edge_kind == "tested_by")
+    );
+    assert!(
+        blast
+            .downstream_callees
+            .iter()
+            .any(|h| h.symbol_name.ends_with("::load") && h.hop == 1)
+    );
+    assert!(
+        blast
+            .downstream_callees
+            .iter()
+            .any(|h| h.symbol_name == "decode_row" && h.hop == 2)
+    );
+
+    // Rust: trait implementations
+    let trait_blast = run_blast(&repo, &mut store, "Storage", &BlastOptions::default()).unwrap();
+    assert!(
+        trait_blast
+            .implementations
+            .iter()
+            .any(|h| h.symbol_name == "SqlStore" && h.edge_kind == "implemented_by")
+    );
+
+    // Python: class inheritance + covering test
+    let py_base_blast =
+        run_blast(&repo, &mut store, "BaseHandler", &BlastOptions::default()).unwrap();
+    assert!(
+        py_base_blast
+            .implementations
+            .iter()
+            .any(|h| h.symbol_name == "ApiHandler" && h.edge_kind == "implemented_by")
+    );
+    let py_run_blast =
+        run_blast(&repo, &mut store, "run_handler", &BlastOptions::default()).unwrap();
+    assert!(
+        py_run_blast
+            .covering_tests
+            .iter()
+            .any(|h| h.symbol_name == "test_run_handler" && h.edge_kind == "tested_by")
+    );
+
+    drop(store);
+
+    // CLI `lat blast` JSON
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let cli_out = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "blast",
+            "decode_row",
+            "--hops",
+            "2",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_out.status.success(),
+        "lat blast failed: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_json: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    assert!(
+        cli_json["upstream_callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["symbol_name"].as_str().unwrap().ends_with("::load") && e["hop"] == 1)
+    );
+    assert!(
+        cli_json["upstream_callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["symbol_name"] == "process_request" && e["hop"] == 2)
+    );
+    assert!(
+        cli_json["downstream_callees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["symbol_name"] == "validate_crc" && e["hop"] == 1)
+    );
+
+    // MCP `tools/list` & `tools/call` for `get_symbol_blast_radius`
+    let mut child = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc":"2.0",
+                "id":2,
+                "method":"tools/call",
+                "params":{
+                    "name":"get_symbol_blast_radius",
+                    "arguments":{"symbol":"Storage","hops":1}
+                }
+            })
+        )
+        .unwrap();
+    }
+    let mcp_out = child.wait_with_output().unwrap();
+    assert!(mcp_out.status.success());
+    let lines: Vec<Value> = String::from_utf8_lossy(&mcp_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let tools = lines[0]["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "get_symbol_blast_radius"));
+    let blast_text = lines[1]["result"]["content"][0]["text"].as_str().unwrap();
+    let blast_payload: Value = serde_json::from_str(blast_text).unwrap();
+    assert!(
+        blast_payload["implementations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["symbol_name"] == "SqlStore")
+    );
+}
+
+#[cfg(feature = "all-languages")]
+#[test]
+fn typed_edges_and_blast_across_ts_go_java_csharp_cpp_terraform_and_helm() {
+    use lattice::ast::parse_blob_for_path;
+    use lattice::drift::{BlastOptions, run_blast};
+
+    // TypeScript calls + implements
+    let ts_src = br#"
+interface Guard { check(): boolean; }
+class BaseService {}
+class AuthService extends BaseService implements Guard {
+    check(): boolean { return validateToken(); }
+}
+function validateToken(): boolean { return true; }
+"#;
+    let ts_parsed = parse_blob_for_path("src/auth.ts", ts_src).unwrap();
+    assert!(ts_parsed.edges.iter().any(|e| {
+        e.src_symbol == "AuthService" && e.dst_symbol == "Guard" && e.edge_kind == "implements"
+    }));
+    assert!(ts_parsed.edges.iter().any(|e| {
+        e.src_symbol == "AuthService"
+            && e.dst_symbol == "BaseService"
+            && e.edge_kind == "implements"
+    }));
+    assert!(ts_parsed.edges.iter().any(|e| {
+        e.src_symbol == "AuthService.check"
+            && e.dst_symbol == "validateToken"
+            && e.edge_kind == "calls"
+    }));
+
+    // Go calls + embedded implements
+    let go_src = br#"
+package svc
+type Base struct{}
+type Runner struct { Base }
+func (r *Runner) Start() { helperInit() }
+func helperInit() {}
+"#;
+    let go_parsed = parse_blob_for_path("pkg/runner.go", go_src).unwrap();
+    assert!(go_parsed.edges.iter().any(|e| {
+        e.src_symbol == "Runner" && e.dst_symbol == "Base" && e.edge_kind == "implements"
+    }));
+    assert!(go_parsed.edges.iter().any(|e| {
+        e.src_symbol == "Runner.Start" && e.dst_symbol == "helperInit" && e.edge_kind == "calls"
+    }));
+
+    // Java, C#, C++
+    let java_parsed = parse_blob_for_path(
+        "src/App.java",
+        br#"interface Repo {} class SqlRepo implements Repo { void run() { ping(); } void ping() {} }"#,
+    )
+    .unwrap();
+    assert!(java_parsed.edges.iter().any(|e| {
+        e.src_symbol == "SqlRepo" && e.dst_symbol == "Repo" && e.edge_kind == "implements"
+    }));
+    assert!(java_parsed.edges.iter().any(|e| {
+        e.src_symbol == "SqlRepo.run" && e.dst_symbol == "ping" && e.edge_kind == "calls"
+    }));
+
+    let cs_parsed = parse_blob_for_path(
+        "src/App.cs",
+        br#"interface IRepo {} class SqlRepo : IRepo { void Run() { Ping(); } void Ping() {} }"#,
+    )
+    .unwrap();
+    assert!(cs_parsed.edges.iter().any(|e| {
+        e.src_symbol == "SqlRepo" && e.dst_symbol == "IRepo" && e.edge_kind == "implements"
+    }));
+    assert!(cs_parsed.edges.iter().any(|e| {
+        e.src_symbol == "SqlRepo.Run" && e.dst_symbol == "Ping" && e.edge_kind == "calls"
+    }));
+
+    let cpp_parsed = parse_blob_for_path(
+        "src/app.cpp",
+        br#"class Base {}; class Impl : public Base { void run() { helper(); } };"#,
+    )
+    .unwrap();
+    assert!(cpp_parsed.edges.iter().any(|e| {
+        e.src_symbol == "Impl" && e.dst_symbol == "Base" && e.edge_kind == "implements"
+    }));
+    assert!(cpp_parsed.edges.iter().any(|e| {
+        e.src_symbol == "Impl::run" && e.dst_symbol == "helper" && e.edge_kind == "calls"
+    }));
+
+    // Terraform & Helm end-to-end blast
+    let dir = init_repo();
+    commit_file(
+        dir.path(),
+        "infra/main.tf",
+        br#"
+variable "vpc_cidr" { default = "10.0.0.0/16" }
+module "network" { source = "./modules/net" }
+resource "aws_subnet" "main" {
+  cidr_block = var.vpc_cidr
+  vpc_id     = module.network.vpc_id
+}
+"#,
+        "tf",
+    );
+    commit_file(
+        dir.path(),
+        "charts/app/values.yaml",
+        b"replicaCount: 3\n",
+        "values",
+    );
+    commit_file(
+        dir.path(),
+        "charts/app/templates/_helpers.tpl",
+        b"{{- define \"app.fullname\" -}}\napp\n{{- end -}}\n",
+        "helpers",
+    );
+    commit_file(
+        dir.path(),
+        "charts/app/templates/deployment.yaml",
+        br#"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "app.fullname" . }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+"#,
+        "deployment",
+    );
+
+    let repo = GitRepo::open(dir.path()).unwrap();
+    let db_path = repo.ensure_lattice_dir().unwrap();
+    let mut store = Store::open(&db_path).unwrap();
+
+    let tf_blast = run_blast(&repo, &mut store, "variable.vpc_cidr", &BlastOptions::default()).unwrap();
+    assert!(
+        tf_blast
+            .config_links
+            .iter()
+            .any(|h| h.symbol_name == "resource.aws_subnet.main" && h.edge_kind == "configured_by")
+    );
+
+    let helm_blast = run_blast(&repo, &mut store, "replicaCount", &BlastOptions::default()).unwrap();
+    assert!(
+        helm_blast
+            .config_links
+            .iter()
+            .any(|h| h.symbol_name == "Deployment/app.fullname" && h.edge_kind == "configured_by")
+    );
+
+    let tpl_blast = run_blast(&repo, &mut store, "app.fullname", &BlastOptions::default()).unwrap();
+    assert!(
+        tpl_blast
+            .upstream_callers
+            .iter()
+            .any(|h| h.symbol_name == "Deployment/app.fullname" && h.edge_kind == "calls")
+    );
 }

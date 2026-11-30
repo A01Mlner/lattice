@@ -5,7 +5,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::drift::{QueryOptions, run_drift, run_query};
+use crate::drift::{BlastOptions, QueryOptions, run_blast, run_drift, run_query};
 use crate::embed::default_embedder;
 use crate::git::GitRepo;
 use crate::store::Store;
@@ -120,7 +120,7 @@ fn dispatch_request(
                 "tools": [
                     {
                         "name": "query_semantic_graph",
-                        "description": "Semantically search symbols in a Git revision and return top-K symbols with 1-hop import neighbors.",
+                        "description": "Concept discovery & bug localization: semantically search symbols by intent/behavior in a Git revision and return top-K symbols with line spans and 1-hop import neighbors. Use FIRST when searching by concept or locating unfamiliar modules; NEVER run repeated query_semantic_graph calls to enumerate all callers of a known identifier (use get_symbol_blast_radius + rg instead).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -163,8 +163,43 @@ fn dispatch_request(
                         }
                     },
                     {
+                        "name": "get_symbol_blast_radius",
+                        "description": "Blast radius & refactor impact (<5 ms): trace 1-to-3 hop structural upstream callers, downstream callees, trait/interface implementations, covering tests, and config dependencies for a known symbol from the typed blob_edges graph. Use FIRST for refactor impact analysis; pair with rg when 100%-recall literal string/macro reference enumeration across the entire repo is required.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "symbol": {
+                                    "type": "string",
+                                    "description": "Target symbol name (exact name or Type::method suffix)"
+                                },
+                                "rev": {
+                                    "type": "string",
+                                    "description": "Git revision to inspect (default: HEAD)",
+                                    "default": "HEAD"
+                                },
+                                "hops": {
+                                    "type": "integer",
+                                    "description": "Traversal depth in hops (1..=3, default: 2)",
+                                    "default": 2,
+                                    "minimum": 1,
+                                    "maximum": 3
+                                },
+                                "min_confidence": {
+                                    "type": "number",
+                                    "description": "Minimum edge confidence threshold (0.0..=1.0, default: 0.7)",
+                                    "default": 0.7
+                                },
+                                "repo_path": {
+                                    "type": "string",
+                                    "description": "Path inside the target Git repository (default: server working repo)"
+                                }
+                            },
+                            "required": ["symbol"]
+                        }
+                    },
+                    {
                         "name": "get_semantic_drift",
-                        "description": "Compute AST-level semantic drift and cross-file symbol moves between two Git revisions.",
+                        "description": "Behavioral change audit: compute AST-level semantic drift and cross-file symbol moves between two Git revisions, ranking logic changes above formatting, comment, or dependency version-bump churn. Use FIRST when auditing commit ranges (revA..revB).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -258,6 +293,36 @@ fn handle_tool_call(id: Value, params: &Value, default_repo_path: &Path) -> RpcR
             };
             execute_query(repo_path, query, &opts)
         }
+        "get_symbol_blast_radius" => {
+            let Some(symbol) = args.get("symbol").and_then(Value::as_str) else {
+                return RpcResponse {
+                    jsonrpc: "2.0",
+                    id,
+                    result: None,
+                    error: Some(RpcError {
+                        code: -32602,
+                        message: "Missing required argument 'symbol'".to_string(),
+                    }),
+                };
+            };
+            let rev = args.get("rev").and_then(Value::as_str).unwrap_or("HEAD");
+            let hops = args
+                .get("hops")
+                .and_then(Value::as_u64)
+                .map(|v| (v as usize).clamp(1, 3))
+                .unwrap_or(2);
+            let min_confidence = args
+                .get("min_confidence")
+                .and_then(Value::as_f64)
+                .map(|v| v as f32)
+                .unwrap_or(0.7);
+            let opts = BlastOptions {
+                rev: rev.to_string(),
+                hops,
+                min_confidence,
+            };
+            execute_blast(repo_path, symbol, &opts)
+        }
         "get_semantic_drift" => {
             let Some(rev_range) = args.get("rev_range").and_then(Value::as_str) else {
                 return RpcResponse {
@@ -332,5 +397,13 @@ fn execute_drift(repo_path: &Path, rev_range: &str) -> Result<Value> {
     let mut store = Store::open(&db_path)?;
     let embedder = default_embedder()?;
     let report = run_drift(&repo, &mut store, embedder.as_ref(), rev_range)?;
+    Ok(serde_json::to_value(report)?)
+}
+
+fn execute_blast(repo_path: &Path, symbol: &str, opts: &BlastOptions) -> Result<Value> {
+    let repo = GitRepo::open(repo_path)?;
+    let db_path = repo.ensure_lattice_dir()?;
+    let mut store = Store::open(&db_path)?;
+    let report = run_blast(&repo, &mut store, symbol, opts)?;
     Ok(serde_json::to_value(report)?)
 }

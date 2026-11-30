@@ -1,15 +1,20 @@
 # Agent Instructions — Lattice (`lat`) Semantic Sidecar
 
-This repository uses **`lattice` (`lat`)** as an AST-level semantic index and drift engine (`.lattice/index.db`) and exposes an MCP server via `lat mcp`.
+This repository uses **`lattice` (`lat`)** as an AST-level semantic index, typed call/dependency graph (`blob_edges`), and semantic drift engine (`.lattice/index.db`), and exposes an MCP server via `lat mcp`.
 
-## Required Subagent Workflow
+## Tool-Routing Rules for Agents & Subagents
 
-1. **Semantic Symbol Discovery First (`lat query` / `query_semantic_graph`):**
-   - Before running broad `rg`/`grep` sweeps or reading full files to understand unfamiliar modules, call `lat query "<concept>" --top-k 8` (or MCP `query_semantic_graph`) to locate exact AST symbols, line spans, and 1-hop `imports` / `neighbor_files` in one shot.
+1. **Concept Discovery & Bug Localization (`lat query` / `query_semantic_graph`):**
+   - Always run first when searching by intent/behavior, locating unfamiliar modules, or finding symbols without knowing exact identifier names.
    - Read only the targeted symbol line ranges returned by `lat` rather than ingesting entire source files.
 
-2. **Behavioral Drift Audit First (`lat drift` / `get_semantic_drift`):**
-   - Before reviewing recent changes, auditing commits, or diagnosing regressions, run `lat drift <revA>..<revB>` (or MCP `get_semantic_drift`) to rank symbols by AST/semantic drift rather than formatting, comment, or whitespace churn.
+2. **Blast Radius & Refactor Impact (`lat blast` / `get_symbol_blast_radius` + `rg`):**
+   - Run `lat blast <symbol>` (or MCP `get_symbol_blast_radius`) first to trace structural upstream callers, downstream callees, trait/interface implementations, covering tests, and linked config keys across 1–3 hops.
+   - Pair with `rg` whenever 100%-recall literal string, macro, or cross-file syntactic reference enumeration across the entire repository is required.
+   - **Never** run repeated `lat query` calls to enumerate all callers of a known identifier.
 
-3. **MCP Server:**
-   - Configured in `.mcp.json` and `.cursor/mcp.json` (`command: "lat"`, `args: ["mcp"]`), exposing `query_semantic_graph` and `get_semantic_drift`.
+3. **Behavioral Change Audits (`lat drift` / `get_semantic_drift`):**
+   - Run first when inspecting commit ranges (`<revA>..<revB>`) or diagnosing regressions to rank symbols by AST/semantic drift rather than formatting, comment, or dependency churn.
+
+4. **MCP Server:**
+   - Configured in `.mcp.json` and `.cursor/mcp.json` (`command: "lat"`, `args: ["mcp"]`), exposing `query_semantic_graph`, `get_symbol_blast_radius`, and `get_semantic_drift`.
