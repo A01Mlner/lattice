@@ -112,3 +112,8 @@ llama-cpp-4 = { version = "0.12.0", default-features = false, features = ["metal
 
 [dev-dependencies]
 tempfile = "3.27"
+
+# Upstream llama-cpp-4 0.12.0 fails to compile on x86_64-pc-windows-msvc (fit.rs matches i32 enum
+# constants against u32). Vendored copy widens the comparison to i64. Drop once fixed upstream.
+[patch.crates-io]
+llama-cpp-4 = { path = "vendor/llama-cpp-4" }
