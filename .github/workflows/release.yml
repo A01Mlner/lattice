@@ -54,6 +54,8 @@ jobs:
         env:
           # MSVC 14.52 STL1000 rejects the preinstalled Clang version during bindgen; unused -D is ignored on Linux/macOS.
           BINDGEN_EXTRA_CLANG_ARGS: -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
+          # Avoids linking OpenSSL into llama.cpp's unused cpp-httplib downloader (lattice uses ureq).
+          LLAMA_OPENSSL: "OFF"
         run: |
           cargo build --release --target ${{ matrix.target }}
           mkdir -p stage
