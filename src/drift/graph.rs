@@ -4,10 +4,10 @@ use std::time::Instant;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::ast::common::strip_generic_args;
+use crate::ast::common::{strip_generic_args, url_matches_target};
 use crate::ast::is_test_path;
 use crate::git::{GitRepo, TreeBlob, TreeSnapshot};
-use crate::store::{Store, StoredSymbol};
+use crate::store::{Store, StoredEdge, StoredSymbol};
 
 use super::imports::{build_module_path_index, resolve_neighbor_files};
 use super::pipeline::{ensure_blob_edges_indexed, ensure_blobs_parsed, ParsedBlobsState};
@@ -28,6 +28,8 @@ pub struct BlastOptions {
     pub include_source: bool,
     pub max_tokens: usize,
     pub max_source_lines: usize,
+    pub caller_limit: usize,
+    pub full_body: bool,
 }
 
 impl Default for BlastOptions {
@@ -44,8 +46,34 @@ impl Default for BlastOptions {
             include_source: false,
             max_tokens: 4000,
             max_source_lines: 60,
+            caller_limit: 15,
+            full_body: false,
         }
     }
+}
+
+#[inline]
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactEdgeRef {
+    pub symbol_name: String,
+    pub kind: String,
+    pub path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub edge_kind: String,
+    pub confidence: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InlineTrace1Hop {
+    pub callers: Vec<CompactEdgeRef>,
+    pub callees: Vec<CompactEdgeRef>,
+    pub implementations: Vec<CompactEdgeRef>,
+    pub covering_tests: Vec<CompactEdgeRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +100,10 @@ pub struct BlastEdgeHit {
     pub hop: usize,
     pub confidence: f32,
     pub is_test: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_dirty: bool,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub incoming_fan_in: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }
@@ -85,6 +117,9 @@ pub struct BlastReport {
     pub elapsed_ms: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_tokens_used: Option<usize>,
+    pub total_callers: usize,
+    pub total_callees: usize,
+    pub truncated: bool,
     pub target_symbols: Vec<BlastTargetSymbol>,
     pub upstream_callers: Vec<BlastEdgeHit>,
     pub downstream_callees: Vec<BlastEdgeHit>,
@@ -105,6 +140,7 @@ pub struct TracePathOptions {
     pub include_source: bool,
     pub max_tokens: usize,
     pub max_source_lines: usize,
+    pub full_body: bool,
 }
 
 impl Default for TracePathOptions {
@@ -120,6 +156,7 @@ impl Default for TracePathOptions {
             include_source: false,
             max_tokens: 4000,
             max_source_lines: 60,
+            full_body: false,
         }
     }
 }
@@ -458,11 +495,53 @@ pub fn run_trace_radial(
     let mut covering_tests: Vec<BlastEdgeHit> = Vec::new();
     let mut config_links: Vec<BlastEdgeHit> = Vec::new();
 
+    let mut all_snapshot_edges = store.get_edges_for_blobs(&graph.committed_oids)?;
+    for edges in graph.parsed.ephemeral_edges.values() {
+        all_snapshot_edges.extend(edges.iter().cloned());
+    }
+    let mut incoming_fan_in: HashMap<String, usize> = HashMap::new();
+    let mut route_exposing_handlers: HashMap<String, Vec<SymNode<'_>>> = HashMap::new();
+    for e in &all_snapshot_edges {
+        if matches!(
+            e.edge_kind,
+            crate::ast::EdgeKind::Calls | crate::ast::EdgeKind::Implements
+        ) {
+            *incoming_fan_in.entry(e.dst_symbol.clone()).or_insert(0) += 1;
+            let bare = bare_symbol_name(&e.dst_symbol);
+            if bare != e.dst_symbol {
+                *incoming_fan_in.entry(bare.to_string()).or_insert(0) += 1;
+            }
+        } else if e.edge_kind == crate::ast::EdgeKind::ExposesRoute {
+            if let Some(src_ids) = index
+                .by_oid_sym
+                .get(&(e.blob_oid.as_str(), e.src_symbol.as_str()))
+            {
+                let src_id = src_ids
+                    .iter()
+                    .copied()
+                    .find(|&id| index.nodes[id].sym.start_line == e.src_start_line)
+                    .unwrap_or(src_ids[0]);
+                let node = index.nodes[src_id];
+                route_exposing_handlers
+                    .entry(e.dst_symbol.clone())
+                    .or_default()
+                    .push(node);
+                if let Some(stripped) = strip_route_method(&e.dst_symbol) {
+                    route_exposing_handlers
+                        .entry(stripped)
+                        .or_default()
+                        .push(node);
+                }
+            }
+        }
+    }
+
     bfs_upstream(
         store,
         &graph,
         &index,
         &mut imports,
+        &all_snapshot_edges,
         sym_query,
         &targets,
         &target_key_set,
@@ -483,6 +562,7 @@ pub fn run_trace_radial(
         &target_key_set,
         hops,
         opts.min_confidence,
+        &route_exposing_handlers,
         &mut downstream_callees,
         &mut implementations,
         &mut config_links,
@@ -497,6 +577,13 @@ pub fn run_trace_radial(
         &mut covering_tests,
         &mut config_links,
     ] {
+        for h in group.iter_mut() {
+            h.is_dirty = !h.path.is_empty() && graph.snapshot.dirty_paths.contains(&h.path);
+            h.incoming_fan_in = *incoming_fan_in
+                .get(&h.symbol_name)
+                .or_else(|| incoming_fan_in.get(bare_symbol_name(&h.symbol_name)))
+                .unwrap_or(&0);
+        }
         dedup_and_sort_blast_hits(group);
         if path_filter.is_some() || kind_filter.is_some() {
             group.retain(|h| {
@@ -506,6 +593,19 @@ pub fn run_trace_radial(
         }
     }
 
+    sort_hits_by_centrality(&mut upstream_callers);
+    sort_hits_by_centrality(&mut downstream_callees);
+    let total_callers = upstream_callers.len();
+    let total_callees = downstream_callees.len();
+    let truncated = if opts.caller_limit > 0 {
+        let t = total_callers > opts.caller_limit || total_callees > opts.caller_limit;
+        upstream_callers.truncate(opts.caller_limit);
+        downstream_callees.truncate(opts.caller_limit);
+        t
+    } else {
+        false
+    };
+
     let tokens_used = if opts.include_source {
         attach_inline_sources(
             repo,
@@ -513,6 +613,7 @@ pub fn run_trace_radial(
             &mut blob_cache,
             opts.max_tokens,
             opts.max_source_lines,
+            opts.full_body,
             &mut target_symbols,
             [
                 &mut upstream_callers,
@@ -536,6 +637,9 @@ pub fn run_trace_radial(
         min_confidence: opts.min_confidence,
         elapsed_ms,
         source_tokens_used: opts.include_source.then_some(tokens_used),
+        total_callers,
+        total_callees,
+        truncated,
         target_symbols,
         upstream_callers,
         downstream_callees,
@@ -551,6 +655,7 @@ fn bfs_upstream(
     graph: &SnapshotGraph,
     index: &SymbolIndex<'_>,
     imports: &mut ImportAdjacency,
+    all_snapshot_edges: &[StoredEdge],
     sym_query: &str,
     targets: &[SymNode<'_>],
     target_key_set: &HashSet<(String, String, usize)>,
@@ -587,6 +692,31 @@ fn bfs_upstream(
                     aliases.push(qbare);
                 }
             }
+            if hop == 1 && !qtargets.is_empty() {
+                let committed_src: Vec<(String, String)> = qtargets
+                    .iter()
+                    .filter(|qt| !graph.snapshot.dirty_blobs.contains_key(qt.oid))
+                    .map(|qt| (qt.oid.to_string(), qt.sym.symbol_name.clone()))
+                    .collect();
+                let mut outgoing = store.get_edges_by_src(&committed_src)?;
+                for qt in qtargets {
+                    if let Some(edges) = graph.parsed.ephemeral_edges.get(qt.oid) {
+                        for e in edges {
+                            if e.src_symbol == qt.sym.symbol_name {
+                                outgoing.push(e.clone());
+                            }
+                        }
+                    }
+                }
+                for e in outgoing {
+                    if e.edge_kind == crate::ast::EdgeKind::ExposesRoute {
+                        aliases.push(e.dst_symbol.clone());
+                        if let Some(stripped) = strip_route_method(&e.dst_symbol) {
+                            aliases.push(stripped);
+                        }
+                    }
+                }
+            }
             for a in aliases {
                 if !a.is_empty() {
                     dst_names.push(a.clone());
@@ -605,6 +735,16 @@ fn bfs_upstream(
         for edges in graph.parsed.ephemeral_edges.values() {
             for e in edges {
                 if dst_set.contains(e.dst_symbol.as_str()) {
+                    incoming.push(e.clone());
+                }
+            }
+        }
+        if hop == 1 {
+            for e in all_snapshot_edges {
+                if e.edge_kind == crate::ast::EdgeKind::ReferencesUrl
+                    && !dst_set.contains(e.dst_symbol.as_str())
+                    && url_matches_target(&e.dst_symbol, sym_query)
+                {
                     incoming.push(e.clone());
                 }
             }
@@ -701,6 +841,8 @@ fn bfs_upstream(
                             hop,
                             confidence: conf,
                             is_test: true,
+                            is_dirty: false,
+                            incoming_fan_in: 0,
                             source: None,
                         });
                     } else {
@@ -714,6 +856,8 @@ fn bfs_upstream(
                             hop,
                             confidence: conf,
                             is_test: src_is_test,
+                            is_dirty: false,
+                            incoming_fan_in: 0,
                             source: None,
                         });
                         if hop < hops && up_visited.insert(edge.src_symbol.clone()) {
@@ -743,8 +887,78 @@ fn bfs_upstream(
                         hop,
                         confidence: conf,
                         is_test: src_is_test,
+                        is_dirty: false,
+                        incoming_fan_in: 0,
                         source: None,
                     });
+                }
+                crate::ast::EdgeKind::ReadsEnv
+                | crate::ast::EdgeKind::ExposesRoute
+                | crate::ast::EdgeKind::CallsRoute
+                | crate::ast::EdgeKind::QueriesTable => {
+                    config_links.push(BlastEdgeHit {
+                        symbol_name: edge.src_symbol.clone(),
+                        kind: src_kind,
+                        path: src_path.to_string(),
+                        start_line: src_start,
+                        end_line: src_end,
+                        edge_kind: edge.edge_kind.as_str().to_string(),
+                        hop,
+                        confidence: conf,
+                        is_test: src_is_test,
+                        is_dirty: false,
+                        incoming_fan_in: 0,
+                        source: None,
+                    });
+                    if hop < hops && up_visited.insert(edge.src_symbol.clone()) {
+                        let next_entries = index
+                            .by_exact
+                            .get(&edge.src_symbol)
+                            .map(|ids| ids.iter().map(|&id| index.nodes[id]).collect())
+                            .unwrap_or_default();
+                        up_queue.push_back((edge.src_symbol, next_entries));
+                    }
+                }
+                crate::ast::EdgeKind::ReferencesUrl => {
+                    if src_is_test && target_has_prod {
+                        covering_tests.push(BlastEdgeHit {
+                            symbol_name: edge.src_symbol.clone(),
+                            kind: src_kind,
+                            path: src_path.to_string(),
+                            start_line: src_start,
+                            end_line: src_end,
+                            edge_kind: "references_url".to_string(),
+                            hop,
+                            confidence: conf,
+                            is_test: true,
+                            is_dirty: false,
+                            incoming_fan_in: 0,
+                            source: None,
+                        });
+                    } else {
+                        upstream_callers.push(BlastEdgeHit {
+                            symbol_name: edge.src_symbol.clone(),
+                            kind: src_kind,
+                            path: src_path.to_string(),
+                            start_line: src_start,
+                            end_line: src_end,
+                            edge_kind: "references_url".to_string(),
+                            hop,
+                            confidence: conf,
+                            is_test: src_is_test,
+                            is_dirty: false,
+                            incoming_fan_in: 0,
+                            source: None,
+                        });
+                        if hop < hops && up_visited.insert(edge.src_symbol.clone()) {
+                            let next_entries = index
+                                .by_exact
+                                .get(&edge.src_symbol)
+                                .map(|ids| ids.iter().map(|&id| index.nodes[id]).collect())
+                                .unwrap_or_default();
+                            up_queue.push_back((edge.src_symbol, next_entries));
+                        }
+                    }
                 }
                 crate::ast::EdgeKind::TestedBy => {}
             }
@@ -763,6 +977,7 @@ fn bfs_downstream(
     target_key_set: &HashSet<(String, String, usize)>,
     hops: usize,
     min_confidence: f32,
+    route_exposing_handlers: &HashMap<String, Vec<SymNode<'_>>>,
     downstream_callees: &mut Vec<BlastEdgeHit>,
     implementations: &mut Vec<BlastEdgeHit>,
     config_links: &mut Vec<BlastEdgeHit>,
@@ -867,6 +1082,8 @@ fn bfs_downstream(
                             hop,
                             confidence: conf,
                             is_test: dst_entry.is_test,
+                            is_dirty: false,
+                            incoming_fan_in: 0,
                             source: None,
                         });
                         if hop < hops
@@ -911,6 +1128,110 @@ fn bfs_downstream(
                             hop,
                             confidence: edge.confidence,
                             is_test: is_t,
+                            is_dirty: false,
+                            incoming_fan_in: 0,
+                            source: None,
+                        });
+                    }
+                }
+                crate::ast::EdgeKind::ReadsEnv
+                | crate::ast::EdgeKind::ExposesRoute
+                | crate::ast::EdgeKind::CallsRoute
+                | crate::ast::EdgeKind::QueriesTable => {
+                    let contract_kind = match edge.edge_kind {
+                        crate::ast::EdgeKind::ReadsEnv => "env_var",
+                        crate::ast::EdgeKind::ExposesRoute | crate::ast::EdgeKind::CallsRoute => {
+                            "route"
+                        }
+                        crate::ast::EdgeKind::QueriesTable => "table",
+                        _ => "contract",
+                    };
+                    if edge.confidence >= min_confidence {
+                        config_links.push(BlastEdgeHit {
+                            symbol_name: edge.dst_symbol.clone(),
+                            kind: contract_kind.to_string(),
+                            path: String::new(),
+                            start_line: 0,
+                            end_line: 0,
+                            edge_kind: edge.edge_kind.as_str().to_string(),
+                            hop,
+                            confidence: edge.confidence,
+                            is_test: false,
+                            is_dirty: false,
+                            incoming_fan_in: 0,
+                            source: None,
+                        });
+                        if edge.edge_kind == crate::ast::EdgeKind::CallsRoute {
+                            let handlers = route_exposing_handlers
+                                .get(&edge.dst_symbol)
+                                .or_else(|| {
+                                    strip_route_method(&edge.dst_symbol)
+                                        .and_then(|s| route_exposing_handlers.get(&s))
+                                });
+                            if let Some(hs) = handlers {
+                                for &dst_entry in hs {
+                                    if target_key_set.contains(&(
+                                        dst_entry.oid.to_string(),
+                                        dst_entry.sym.symbol_name.clone(),
+                                        dst_entry.sym.start_line,
+                                    )) {
+                                        continue;
+                                    }
+                                    downstream_callees.push(BlastEdgeHit {
+                                        symbol_name: dst_entry.sym.symbol_name.clone(),
+                                        kind: dst_entry.sym.kind.clone(),
+                                        path: dst_entry.path.to_string(),
+                                        start_line: dst_entry.sym.start_line,
+                                        end_line: dst_entry.sym.end_line,
+                                        edge_kind: "calls_route".to_string(),
+                                        hop,
+                                        confidence: edge.confidence,
+                                        is_test: dst_entry.is_test,
+                                        is_dirty: false,
+                                        incoming_fan_in: 0,
+                                        source: None,
+                                    });
+                                    if hop < hops
+                                        && down_visited.insert((
+                                            dst_entry.oid.to_string(),
+                                            dst_entry.sym.symbol_name.clone(),
+                                        ))
+                                    {
+                                        down_queue.push_back(dst_entry);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                crate::ast::EdgeKind::ReferencesUrl => {
+                    if edge.confidence >= min_confidence {
+                        config_links.push(BlastEdgeHit {
+                            symbol_name: edge.dst_symbol.clone(),
+                            kind: "url".to_string(),
+                            path: src_path.to_string(),
+                            start_line: edge.src_start_line,
+                            end_line: edge.src_start_line,
+                            edge_kind: "references_url".to_string(),
+                            hop,
+                            confidence: edge.confidence,
+                            is_test: false,
+                            is_dirty: false,
+                            incoming_fan_in: 0,
+                            source: None,
+                        });
+                        downstream_callees.push(BlastEdgeHit {
+                            symbol_name: edge.dst_symbol.clone(),
+                            kind: "url".to_string(),
+                            path: src_path.to_string(),
+                            start_line: edge.src_start_line,
+                            end_line: edge.src_start_line,
+                            edge_kind: "references_url".to_string(),
+                            hop,
+                            confidence: edge.confidence,
+                            is_test: false,
+                            is_dirty: false,
+                            incoming_fan_in: 0,
                             source: None,
                         });
                     }
@@ -922,12 +1243,14 @@ fn bfs_downstream(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attach_inline_sources(
     repo: &GitRepo,
     graph: &SnapshotGraph,
     blob_cache: &mut HashMap<String, Vec<u8>>,
     max_tokens: usize,
     max_source_lines: usize,
+    full_body: bool,
     target_symbols: &mut [BlastTargetSymbol],
     groups: [&mut Vec<BlastEdgeHit>; 5],
 ) -> usize {
@@ -949,6 +1272,7 @@ fn attach_inline_sources(
                 &mut tokens_used,
                 budget,
                 max_source_lines,
+                full_body,
             );
         }
     }
@@ -968,11 +1292,35 @@ fn attach_inline_sources(
                     &mut tokens_used,
                     budget,
                     max_source_lines,
+                    full_body,
                 );
             }
         }
     }
     tokens_used
+}
+
+fn strip_route_method(route: &str) -> Option<String> {
+    let rest = route.strip_prefix("route:")?;
+    let (_, path) = rest.split_once(' ')?;
+    if path.starts_with('/') {
+        Some(format!("route:{path}"))
+    } else {
+        None
+    }
+}
+
+fn sort_hits_by_centrality(hits: &mut [BlastEdgeHit]) {
+    hits.sort_by(|a, b| {
+        b.is_dirty
+            .cmp(&a.is_dirty)
+            .then_with(|| a.hop.cmp(&b.hop))
+            .then_with(|| b.confidence.total_cmp(&a.confidence))
+            .then_with(|| b.incoming_fan_in.cmp(&a.incoming_fan_in))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.start_line.cmp(&b.start_line))
+            .then_with(|| a.symbol_name.cmp(&b.symbol_name))
+    });
 }
 
 fn dedup_and_sort_blast_hits(hits: &mut Vec<BlastEdgeHit>) {
@@ -1043,6 +1391,8 @@ pub fn run_trace_path(
     let mut imports = ImportAdjacency::load(store, &graph)?;
     let mut adj: Vec<Vec<GraphStep>> = vec![Vec::new(); index.nodes.len()];
     let mut impls_by_trait: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut route_exposing: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut route_callers: Vec<(usize, String, f32)> = Vec::new();
     let path_filter = PathFilter::new(opts.path.as_deref());
     let kind_filter = KindFilter::new(opts.kind.as_deref());
 
@@ -1053,6 +1403,8 @@ pub fn run_trace_path(
                 crate::ast::EdgeKind::Calls
                     | crate::ast::EdgeKind::Implements
                     | crate::ast::EdgeKind::Configures
+                    | crate::ast::EdgeKind::ExposesRoute
+                    | crate::ast::EdgeKind::CallsRoute
             )
         {
             continue;
@@ -1068,6 +1420,21 @@ pub fn run_trace_path(
             .copied()
             .find(|&id| index.nodes[id].sym.start_line == edge.src_start_line)
             .unwrap_or(src_ids[0]);
+
+        if edge.edge_kind == crate::ast::EdgeKind::ExposesRoute {
+            route_exposing
+                .entry(edge.dst_symbol.clone())
+                .or_default()
+                .push(src_id);
+            if let Some(stripped) = strip_route_method(&edge.dst_symbol) {
+                route_exposing.entry(stripped).or_default().push(src_id);
+            }
+            continue;
+        }
+        if edge.edge_kind == crate::ast::EdgeKind::CallsRoute {
+            route_callers.push((src_id, edge.dst_symbol.clone(), edge.confidence));
+            continue;
+        }
 
         if let Some(ref pf) = path_filter {
             if !pf.matches(index.nodes[src_id].path) {
@@ -1149,6 +1516,29 @@ pub fn run_trace_path(
                             confidence: 0.75_f32.max(opts.min_confidence),
                         });
                     }
+                }
+            }
+        }
+    }
+
+    // Bridge HTTP callers (`calls_route`) to route handlers (`exposes_route`).
+    for (src_id, route_dst, conf) in route_callers {
+        if let Some(ref pf) = path_filter {
+            if !pf.matches(index.nodes[src_id].path) {
+                continue;
+            }
+        }
+        let handlers = route_exposing.get(&route_dst).or_else(|| {
+            strip_route_method(&route_dst).and_then(|s| route_exposing.get(&s))
+        });
+        if let Some(hs) = handlers {
+            for &dst_id in hs {
+                if src_id != dst_id {
+                    adj[src_id].push(GraphStep {
+                        to: dst_id,
+                        edge_kind: "calls_route".to_string(),
+                        confidence: conf,
+                    });
                 }
             }
         }
@@ -1267,6 +1657,7 @@ pub fn run_trace_path(
                         &mut tokens_used,
                         max_tokens,
                         opts.max_source_lines,
+                        opts.full_body,
                     );
                     node_sources.insert(nid, s.clone());
                     s
@@ -1309,4 +1700,282 @@ pub fn run_trace_path(
         source_tokens_used: opts.include_source.then_some(tokens_used),
         hops,
     })
+}
+
+pub(crate) struct RiskTraceResult {
+    pub direct_callers: Vec<CompactEdgeRef>,
+    pub covering_tests: Vec<CompactEdgeRef>,
+    pub transitive_caller_count: usize,
+}
+
+fn to_compact_ref(h: &BlastEdgeHit) -> CompactEdgeRef {
+    CompactEdgeRef {
+        symbol_name: h.symbol_name.clone(),
+        kind: h.kind.clone(),
+        path: h.path.clone(),
+        start_line: h.start_line,
+        end_line: h.end_line,
+        edge_kind: h.edge_kind.clone(),
+        confidence: h.confidence,
+    }
+}
+
+/// Compute 1-hop compact traces (`callers`, `callees`, `implementations`, `covering_tests`)
+/// for a batch of `(path, symbol_name, start_line)` targets in one snapshot load.
+pub(crate) fn compute_batch_1hop_traces(
+    repo: &GitRepo,
+    store: &mut Store,
+    rev: Option<&str>,
+    worktree: bool,
+    no_worktree: bool,
+    targets: &[(String, String, usize)],
+    per_group_limit: usize,
+) -> Result<Vec<InlineTrace1Hop>> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let graph = SnapshotGraph::load(repo, store, rev, worktree, no_worktree)?;
+    let index = SymbolIndex::build(&graph.snapshot.blobs, &graph.parsed.symbols_by_oid);
+    let mut all_edges = store.get_edges_for_blobs(&graph.committed_oids)?;
+    for edges in graph.parsed.ephemeral_edges.values() {
+        all_edges.extend(edges.iter().cloned());
+    }
+    let mut incoming_fan_in: HashMap<String, usize> = HashMap::new();
+    let mut route_exposing_handlers: HashMap<String, Vec<SymNode<'_>>> = HashMap::new();
+    for e in &all_edges {
+        if matches!(
+            e.edge_kind,
+            crate::ast::EdgeKind::Calls | crate::ast::EdgeKind::Implements
+        ) {
+            *incoming_fan_in.entry(e.dst_symbol.clone()).or_insert(0) += 1;
+            let bare = bare_symbol_name(&e.dst_symbol);
+            if bare != e.dst_symbol {
+                *incoming_fan_in.entry(bare.to_string()).or_insert(0) += 1;
+            }
+        } else if e.edge_kind == crate::ast::EdgeKind::ExposesRoute {
+            if let Some(src_ids) = index
+                .by_oid_sym
+                .get(&(e.blob_oid.as_str(), e.src_symbol.as_str()))
+            {
+                let src_id = src_ids
+                    .iter()
+                    .copied()
+                    .find(|&id| index.nodes[id].sym.start_line == e.src_start_line)
+                    .unwrap_or(src_ids[0]);
+                route_exposing_handlers
+                    .entry(e.dst_symbol.clone())
+                    .or_default()
+                    .push(index.nodes[src_id]);
+            }
+        }
+    }
+    let mut imports = ImportAdjacency::load(store, &graph)?;
+    let mut out = Vec::with_capacity(targets.len());
+
+    for (t_path, t_sym, t_start) in targets {
+        let mut t_nodes: Vec<SymNode<'_>> = index
+            .resolve(t_sym, true)
+            .into_iter()
+            .map(|id| index.nodes[id])
+            .filter(|n| n.path == t_path && (*t_start == 0 || n.sym.start_line == *t_start))
+            .collect();
+        if t_nodes.is_empty() {
+            t_nodes = index
+                .resolve(t_sym, true)
+                .into_iter()
+                .map(|id| index.nodes[id])
+                .collect();
+        }
+        let target_key_set: HashSet<(String, String, usize)> = t_nodes
+            .iter()
+            .map(|t| {
+                (
+                    t.oid.to_string(),
+                    t.sym.symbol_name.clone(),
+                    t.sym.start_line,
+                )
+            })
+            .collect();
+
+        let mut callers = Vec::new();
+        let mut callees = Vec::new();
+        let mut impls = Vec::new();
+        let mut tests = Vec::new();
+        let mut cfg = Vec::new();
+
+        bfs_upstream(
+            store,
+            &graph,
+            &index,
+            &mut imports,
+            &all_edges,
+            t_sym,
+            &t_nodes,
+            &target_key_set,
+            1,
+            0.7,
+            &mut callers,
+            &mut impls,
+            &mut tests,
+            &mut cfg,
+        )?;
+        bfs_downstream(
+            store,
+            &graph,
+            &index,
+            &mut imports,
+            &t_nodes,
+            &target_key_set,
+            1,
+            0.7,
+            &route_exposing_handlers,
+            &mut callees,
+            &mut impls,
+            &mut cfg,
+        )?;
+
+        for grp in [&mut callers, &mut callees, &mut impls, &mut tests] {
+            for h in grp.iter_mut() {
+                h.is_dirty = !h.path.is_empty() && graph.snapshot.dirty_paths.contains(&h.path);
+                h.incoming_fan_in = *incoming_fan_in
+                    .get(&h.symbol_name)
+                    .or_else(|| incoming_fan_in.get(bare_symbol_name(&h.symbol_name)))
+                    .unwrap_or(&0);
+            }
+            dedup_and_sort_blast_hits(grp);
+            sort_hits_by_centrality(grp);
+            grp.truncate(per_group_limit);
+        }
+
+        out.push(InlineTrace1Hop {
+            callers: callers.iter().map(to_compact_ref).collect(),
+            callees: callees.iter().map(to_compact_ref).collect(),
+            implementations: impls.iter().map(to_compact_ref).collect(),
+            covering_tests: tests.iter().map(to_compact_ref).collect(),
+        });
+    }
+
+    graph.checkpoint_if_needed(store);
+    Ok(out)
+}
+
+/// Compute 1-hop direct callers + 1-or-2-hop covering tests and transitive caller counts for drift/check.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_batch_risk_traces(
+    repo: &GitRepo,
+    store: &mut Store,
+    rev: Option<&str>,
+    worktree: bool,
+    no_worktree: bool,
+    targets: &[(String, String, usize)],
+    hops: usize,
+    per_group_limit: usize,
+) -> Result<Vec<RiskTraceResult>> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let graph = SnapshotGraph::load(repo, store, rev, worktree, no_worktree)?;
+    let index = SymbolIndex::build(&graph.snapshot.blobs, &graph.parsed.symbols_by_oid);
+    let mut all_edges = store.get_edges_for_blobs(&graph.committed_oids)?;
+    for edges in graph.parsed.ephemeral_edges.values() {
+        all_edges.extend(edges.iter().cloned());
+    }
+    let mut incoming_fan_in: HashMap<String, usize> = HashMap::new();
+    for e in &all_edges {
+        if matches!(
+            e.edge_kind,
+            crate::ast::EdgeKind::Calls | crate::ast::EdgeKind::Implements
+        ) {
+            *incoming_fan_in.entry(e.dst_symbol.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut imports = ImportAdjacency::load(store, &graph)?;
+    let mut out = Vec::with_capacity(targets.len());
+
+    for (t_path, t_sym, t_start) in targets {
+        let mut t_nodes: Vec<SymNode<'_>> = index
+            .resolve(t_sym, true)
+            .into_iter()
+            .map(|id| index.nodes[id])
+            .filter(|n| n.path == t_path && (*t_start == 0 || n.sym.start_line == *t_start))
+            .collect();
+        if t_nodes.is_empty() {
+            t_nodes = index
+                .resolve(t_sym, true)
+                .into_iter()
+                .map(|id| index.nodes[id])
+                .collect();
+        }
+        let target_key_set: HashSet<(String, String, usize)> = t_nodes
+            .iter()
+            .map(|t| {
+                (
+                    t.oid.to_string(),
+                    t.sym.symbol_name.clone(),
+                    t.sym.start_line,
+                )
+            })
+            .collect();
+
+        let mut callers = Vec::new();
+        let mut impls = Vec::new();
+        let mut tests = Vec::new();
+        let mut cfg = Vec::new();
+
+        bfs_upstream(
+            store,
+            &graph,
+            &index,
+            &mut imports,
+            &all_edges,
+            t_sym,
+            &t_nodes,
+            &target_key_set,
+            hops.clamp(1, 3),
+            0.7,
+            &mut callers,
+            &mut impls,
+            &mut tests,
+            &mut cfg,
+        )?;
+
+        for grp in [&mut callers, &mut tests] {
+            for h in grp.iter_mut() {
+                h.is_dirty = !h.path.is_empty() && graph.snapshot.dirty_paths.contains(&h.path);
+                h.incoming_fan_in = *incoming_fan_in
+                    .get(&h.symbol_name)
+                    .or_else(|| incoming_fan_in.get(bare_symbol_name(&h.symbol_name)))
+                    .unwrap_or(&0);
+            }
+            dedup_and_sort_blast_hits(grp);
+        }
+
+        let transitive_caller_count = callers.len();
+        let mut direct_only: Vec<BlastEdgeHit> = callers
+            .iter()
+            .filter(|h| h.hop == 1)
+            .cloned()
+            .collect();
+        if direct_only.is_empty() {
+            direct_only = callers.clone();
+        }
+        sort_hits_by_centrality(&mut direct_only);
+        direct_only.truncate(per_group_limit);
+
+        sort_hits_by_centrality(&mut tests);
+        let test_refs: Vec<CompactEdgeRef> = tests
+            .iter()
+            .take(per_group_limit)
+            .map(to_compact_ref)
+            .collect();
+
+        out.push(RiskTraceResult {
+            direct_callers: direct_only.iter().map(to_compact_ref).collect(),
+            covering_tests: test_refs,
+            transitive_caller_count,
+        });
+    }
+
+    graph.checkpoint_if_needed(store);
+    Ok(out)
 }

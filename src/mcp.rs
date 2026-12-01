@@ -6,10 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::drift::{
-    run_drift_with_filters, run_map, run_query, run_raw_query_with_options, run_trace_path,
-    run_trace_radial, BlastOptions, DriftOptions, MapOptions, QueryOptions, TracePathOptions,
+    ensure_bootstrapped_store, run_drift_with_filters, run_map, run_query,
+    run_raw_query_with_options, run_trace_path, run_trace_radial, BlastOptions, DriftOptions,
+    MapOptions, QueryOptions, TracePathOptions,
 };
-use crate::embed::{default_embedder, Embedder};
+use crate::embed::{default_embedder, DeterministicFeatureHasherEmbedder, Embedder};
 use crate::git::GitRepo;
 use crate::store::{rows_as_json_objects, Store};
 
@@ -85,8 +86,7 @@ impl McpSession {
             .is_none_or(|(cached_key, _, _)| cached_key != &key);
         if needs_reopen {
             let repo = GitRepo::open(repo_path)?;
-            let db_path = repo.ensure_lattice_dir()?;
-            let store = Store::open(&db_path)?;
+            let (store, _) = ensure_bootstrapped_store(&repo)?;
             self.cached_repo = Some((key, repo, store));
         }
         let (_, repo, store) = self.cached_repo.as_mut().expect("cached_repo populated");
@@ -158,14 +158,19 @@ fn dispatch_request(
     session: &mut McpSession,
 ) -> RpcResponse {
     match method {
-        "initialize" => RpcResponse::ok(
-            id,
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "lattice", "version": env!("CARGO_PKG_VERSION") }
-            }),
-        ),
+        "initialize" => {
+            if let Ok(repo) = GitRepo::open(&session.default_repo_path) {
+                let _ = ensure_bootstrapped_store(&repo);
+            }
+            RpcResponse::ok(
+                id,
+                json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "lattice", "version": env!("CARGO_PKG_VERSION") }
+                }),
+            )
+        }
         "ping" => RpcResponse::ok(id, json!({})),
         "tools/list" => RpcResponse::ok(id, tools_list_value()),
         "tools/call" => handle_tool_call(id, params, session),
@@ -232,8 +237,8 @@ fn source_schema_props() -> Map<String, Value> {
         "max_tokens".into(),
         json!({
             "type": "integer",
-            "description": "Token budget for inline source snippets when include_source=true (default: 4000)",
-            "default": 4000
+            "description": "Token budget (~bytes/4) for the MCP response and inline source snippets (default: 2500)",
+            "default": 2500
         }),
     );
     m.insert(
@@ -242,6 +247,14 @@ fn source_schema_props() -> Map<String, Value> {
             "type": "integer",
             "description": "Max lines per embedded symbol body when include_source=true (default: 60, 0 = unlimited)",
             "default": 60
+        }),
+    );
+    m.insert(
+        "full_body".into(),
+        json!({
+            "type": "boolean",
+            "description": "Return full source bodies for symbols > 60 lines instead of compact signature/opening/closing trimming",
+            "default": false
         }),
     );
     m
@@ -287,7 +300,8 @@ fn tools_list_value() -> Value {
                     json!({
                         "top": { "type": "integer", "description": "Max entries per section (default: 15)", "default": 15, "minimum": 1 },
                         "all_langs": { "type": "boolean", "description": "Include markdown/json/toml files in modules and untested sections", "default": false },
-                        "include_tests": { "type": "boolean", "description": "Include test symbols and scripts/ or benches/ paths in hub_symbols and entrypoints", "default": false }
+                        "include_tests": { "type": "boolean", "description": "Include test symbols and scripts/ or benches/ paths in hub_symbols and entrypoints", "default": false },
+                        "max_tokens": { "type": "integer", "description": "Response token budget (~bytes/4, default: 2500)", "default": 2500, "minimum": 1 }
                     }),
                     true,
                     true,
@@ -297,11 +311,14 @@ fn tools_list_value() -> Value {
             },
             {
                 "name": "query_semantic_graph",
-                "description": "Concept discovery & bug localization: semantically search symbols by intent/behavior, optionally scoped by path/kind and returning inline source code snippets within max_tokens. Use FIRST for concept search or bug localization; NEVER repeat query_semantic_graph to enumerate callers of a known symbol (use trace_symbols + rg).",
+                "description": "Concept discovery, literal/regex search & bug localization: semantically search symbols (or scan tracked+worktree files with literal=true/regex=true), optionally scoped by path/kind, with inline source snippets and fused 1-hop callers/callees/implementations/covering_tests (include_trace=true by default) in a single turn.",
                 "inputSchema": build_tool_schema(
                     json!({
-                        "query": { "type": "string", "description": "Natural-language concept or code pattern to search for" },
-                        "top_k": { "type": "integer", "description": "Number of top matching symbols to return (default: 10)", "default": 10, "minimum": 1 },
+                        "query": { "type": "string", "description": "Natural-language concept, exact literal pattern (literal=true), or regex (regex=true)" },
+                        "top_k": { "type": "integer", "description": "Number of top matching symbols/lines to return (default: 10)", "default": 10, "minimum": 1 },
+                        "include_trace": { "type": "boolean", "description": "Attach compact 1-hop callers, callees, implementations, and covering_tests to top hits (default: true)", "default": true },
+                        "literal": { "type": "boolean", "description": "Run fast literal substring scan across all non-ignored files (.env*, YAML, TOML, SQL, MD, code) with enclosing AST symbol annotations", "default": false },
+                        "regex": { "type": "boolean", "description": "Run regex line scan across all non-ignored files with enclosing AST symbol annotations", "default": false },
                         "no_tests": { "type": "boolean", "description": "Exclude test symbols from results", "default": false },
                         "include_tests": { "type": "boolean", "description": "Disable the 0.85x production-first ranking multiplier on test symbols", "default": false },
                         "full_index": { "type": "boolean", "description": "Embed all missing symbols instead of using two-stage cold retrieval", "default": false }
@@ -314,14 +331,15 @@ fn tools_list_value() -> Value {
             },
             {
                 "name": "trace_symbols",
-                "description": "Structural dependency & execution path tracing (< 5 ms): when only `symbol` is passed, returns 1-to-3 hop radial blast radius (callers, callees, implementations, covering tests, config links). When `to_symbol` is also passed, finds the shortest directed execution/dependency path between `symbol` and `to_symbol`. Supports path/kind scoping, uncommitted worktree edits, and inline source snippets.",
+                "description": "Structural dependency & execution path tracing (< 5 ms): when only `symbol` is passed, returns 1-to-3 hop radial blast radius (callers, callees, implementations, covering tests, config/contract links including reads_env/exposes_route/calls_route/queries_table/references_url) ranked by dirty/fan-in centrality. Also accepts a bare host (`api.stripe.com`), `url:api.stripe.com`, or full URL to list all referencing functions/constants. When `to_symbol` is also passed, finds the shortest directed execution path between `symbol` and `to_symbol`.",
                 "inputSchema": build_tool_schema(
                     json!({
-                        "symbol": { "type": "string", "description": "Target symbol name (or starting symbol when to_symbol is provided)" },
+                        "symbol": { "type": "string", "description": "Target symbol name, normalized URL, `url:<host>`, or bare host (`api.stripe.com`)" },
                         "to_symbol": { "type": "string", "description": "Optional destination symbol to compute shortest directed path BFS" },
                         "hops": { "type": "integer", "description": "Radial hop depth (1..=3, default: 2)", "default": 2, "minimum": 1, "maximum": 3 },
                         "max_hops": { "type": "integer", "description": "Maximum path hops when to_symbol is set (1..=10, default: 6)", "default": 6, "minimum": 1, "maximum": 10 },
-                        "min_confidence": { "type": "number", "description": "Minimum edge confidence threshold (0.0..=1.0, default: 0.7)", "default": 0.7 }
+                        "min_confidence": { "type": "number", "description": "Minimum edge confidence threshold (0.0..=1.0, default: 0.7)", "default": 0.7 },
+                        "caller_limit": { "type": "integer", "description": "Maximum callers/callees returned before truncation (default: 15, 0 = unlimited)", "default": 15, "minimum": 0 }
                     }),
                     true,
                     true,
@@ -331,12 +349,15 @@ fn tools_list_value() -> Value {
             },
             {
                 "name": "get_semantic_drift",
-                "description": "Behavioral change audit: compute AST-level semantic drift and cross-file symbol moves between two Git revisions or uncommitted worktree edits (`HEAD..WORKTREE` when rev_range is omitted and repo is dirty), ranking logic changes above formatting and version-bump churn.",
+                "description": "Behavioral change audit: compute AST-level semantic drift and cross-file symbol moves between two Git revisions or uncommitted worktree edits (`HEAD..WORKTREE` when rev_range is omitted and repo is dirty), attaching 1-hop direct_callers and covering_tests by default (include_trace=true) and optional risk flagging (risk=true).",
                 "inputSchema": build_tool_schema(
                     json!({
                         "rev_range": { "type": "string", "description": "Optional Git revision range such as HEAD~5..HEAD or HEAD..WORKTREE" },
                         "top": { "type": "integer", "description": "Limit output to top N highest-drift entries" },
-                        "no_tests": { "type": "boolean", "description": "Exclude test files from drift entries", "default": false }
+                        "no_tests": { "type": "boolean", "description": "Exclude test files from drift entries", "default": false },
+                        "include_trace": { "type": "boolean", "description": "Attach 1-hop direct_callers and covering_tests to drifted symbols (default: true)", "default": true },
+                        "risk": { "type": "boolean", "description": "Flag drifted production symbols with zero 2-hop test coverage or >= 5 transitive callers", "default": false },
+                        "max_tokens": { "type": "integer", "description": "Response token budget (~bytes/4, default: 2500)", "default": 2500, "minimum": 1 }
                     }),
                     true,
                     true,
@@ -346,10 +367,10 @@ fn tools_list_value() -> Value {
             },
             {
                 "name": "query_structural_sql",
-                "description": "Read-only structural SQLite analytics (< 5 ms): execute SELECT/WITH/EXPLAIN queries against .lattice/index.db with worktree-aware TEMP views (v_symbols, v_edges, v_imports, v_parsed_blobs) merging committed rows with uncommitted worktree edits.",
+                "description": "Read-only structural SQLite analytics (< 5 ms): execute SELECT/WITH/EXPLAIN queries against .lattice/index.db using worktree-aware TEMP views:\n- v_symbols(path, language, blob_oid, symbol_name, kind, start_line, end_line, lines, raw_hash, norm_hash, is_test)\n- v_edges(path, language, blob_oid, src_symbol, src_start_line, dst_symbol, edge_kind, confidence) -- edge_kind includes calls, implements, tested_by, configures, reads_env, exposes_route, calls_route, queries_table, references_url (confidence 1.0 in code strings, 0.85 in comments)\n- v_imports(path, language, blob_oid, import_target)\n- v_parsed_blobs(path, blob_oid, language, had_errors)\nExamples:\n1) SELECT path, symbol_name, lines FROM v_symbols WHERE is_test = 0 AND kind IN ('function','method') ORDER BY lines DESC LIMIT 15\n2) SELECT path, src_symbol, dst_symbol, confidence FROM v_edges WHERE edge_kind = 'references_url' AND dst_symbol LIKE '%api.stripe.com%'",
                 "inputSchema": build_tool_schema(
                     json!({
-                        "sql": { "type": "string", "description": "Read-only SQL query (SELECT/WITH/EXPLAIN) joining TEMP.rev_files or querying v_symbols, v_edges, v_imports, v_parsed_blobs" },
+                        "sql": { "type": "string", "description": "Read-only SQL query (SELECT/WITH/EXPLAIN) querying v_symbols, v_edges, v_imports, v_parsed_blobs, or TEMP.rev_files" },
                         "max_rows": { "type": "integer", "description": "Maximum rows to return before truncating (1..=5000, default: 200)", "default": 200, "minimum": 1, "maximum": 5000 }
                     }),
                     true,
@@ -389,10 +410,16 @@ fn d_conf() -> f32 {
     0.7
 }
 fn d_tokens() -> usize {
-    4000
+    2500
 }
 fn d_lines() -> usize {
     60
+}
+fn d_true() -> bool {
+    true
+}
+fn d_caller_limit() -> usize {
+    15
 }
 
 #[derive(Deserialize, Default)]
@@ -406,6 +433,8 @@ struct MapParams {
     kind: Option<String>,
     all_langs: bool,
     include_tests: bool,
+    #[serde(default = "d_tokens")]
+    max_tokens: usize,
     repo_path: Option<PathBuf>,
 }
 
@@ -422,6 +451,12 @@ struct QueryParams {
     include_tests: bool,
     #[serde(default)]
     full_index: bool,
+    #[serde(default = "d_true")]
+    include_trace: bool,
+    #[serde(default)]
+    literal: bool,
+    #[serde(default)]
+    regex: bool,
     path: Option<String>,
     kind: Option<String>,
     #[serde(default)]
@@ -430,6 +465,8 @@ struct QueryParams {
     max_tokens: usize,
     #[serde(default = "d_lines")]
     max_source_lines: usize,
+    #[serde(default)]
+    full_body: bool,
     repo_path: Option<PathBuf>,
 }
 
@@ -445,6 +482,8 @@ struct TraceParams {
     max_hops: usize,
     #[serde(default = "d_conf")]
     min_confidence: f32,
+    #[serde(default = "d_caller_limit")]
+    caller_limit: usize,
     path: Option<String>,
     kind: Option<String>,
     #[serde(default)]
@@ -453,6 +492,8 @@ struct TraceParams {
     max_tokens: usize,
     #[serde(default = "d_lines")]
     max_source_lines: usize,
+    #[serde(default)]
+    full_body: bool,
     repo_path: Option<PathBuf>,
 }
 
@@ -465,6 +506,11 @@ struct DriftParams {
     kind: Option<String>,
     top: Option<usize>,
     no_tests: bool,
+    #[serde(default = "d_true")]
+    include_trace: bool,
+    risk: bool,
+    #[serde(default = "d_tokens")]
+    max_tokens: usize,
     repo_path: Option<PathBuf>,
 }
 
@@ -518,7 +564,7 @@ fn handle_tool_call(id: Value, params: &Value, session: &mut McpSession) -> RpcR
             session
                 .repo_and_store(&repo_path)
                 .and_then(|(repo, store)| run_map(repo, store, &opts))
-                .and_then(|r| Ok(serde_json::to_string_pretty(&r)?))
+                .and_then(|r| serialize_with_budget(&r, p.max_tokens))
         }
         "query_semantic_graph" => {
             let p: QueryParams = match serde_json::from_value(args) {
@@ -546,14 +592,26 @@ fn handle_tool_call(id: Value, params: &Value, session: &mut McpSession) -> RpcR
                 include_source: p.include_source,
                 max_tokens: p.max_tokens,
                 max_source_lines: p.max_source_lines,
+                full_body: p.full_body,
+                include_trace: p.include_trace,
+                literal: p.literal,
+                regex: p.regex,
                 verbose: false,
             };
-            session
-                .repo_store_embedder(&repo_path)
-                .and_then(|(repo, store, embedder)| {
-                    run_query(repo, store, embedder, &p.query, &opts)
-                })
-                .and_then(|r| Ok(serde_json::to_string_pretty(&r)?))
+            if opts.literal || opts.regex {
+                let dummy = DeterministicFeatureHasherEmbedder::new(256);
+                session
+                    .repo_and_store(&repo_path)
+                    .and_then(|(repo, store)| run_query(repo, store, &dummy, &p.query, &opts))
+                    .and_then(|r| serialize_with_budget(&r, p.max_tokens))
+            } else {
+                session
+                    .repo_store_embedder(&repo_path)
+                    .and_then(|(repo, store, embedder)| {
+                        run_query(repo, store, embedder, &p.query, &opts)
+                    })
+                    .and_then(|r| serialize_with_budget(&r, p.max_tokens))
+            }
         }
         "trace_symbols" | "get_symbol_blast_radius" => {
             let p: TraceParams = match serde_json::from_value(args) {
@@ -578,11 +636,12 @@ fn handle_tool_call(id: Value, params: &Value, session: &mut McpSession) -> RpcR
                     include_source: p.include_source,
                     max_tokens: p.max_tokens,
                     max_source_lines: p.max_source_lines,
+                    full_body: p.full_body,
                 };
                 session
                     .repo_and_store(&repo_path)
                     .and_then(|(repo, store)| run_trace_path(repo, store, &p.symbol, &dest, &opts))
-                    .and_then(|r| Ok(serde_json::to_string_pretty(&r)?))
+                    .and_then(|r| serialize_with_budget(&r, p.max_tokens))
             } else {
                 let explicit_rev = p.rev.is_some();
                 let opts = BlastOptions {
@@ -597,11 +656,13 @@ fn handle_tool_call(id: Value, params: &Value, session: &mut McpSession) -> RpcR
                     include_source: p.include_source,
                     max_tokens: p.max_tokens,
                     max_source_lines: p.max_source_lines,
+                    caller_limit: p.caller_limit,
+                    full_body: p.full_body,
                 };
                 session
                     .repo_and_store(&repo_path)
                     .and_then(|(repo, store)| run_trace_radial(repo, store, &p.symbol, &opts))
-                    .and_then(|r| Ok(serde_json::to_string_pretty(&r)?))
+                    .and_then(|r| serialize_with_budget(&r, p.max_tokens))
             }
         }
         "get_semantic_drift" => {
@@ -623,13 +684,17 @@ fn handle_tool_call(id: Value, params: &Value, session: &mut McpSession) -> RpcR
                 kind: p.kind,
                 top: p.top.map(|v| v.max(1)),
                 no_tests: p.no_tests,
+                include_trace: p.include_trace,
+                risk: p.risk,
+                min_drift: 0.15,
+                min_callers: 5,
             };
             session
                 .repo_store_embedder(&repo_path)
                 .and_then(|(repo, store, embedder)| {
                     run_drift_with_filters(repo, store, embedder, &opts)
                 })
-                .and_then(|r| Ok(serde_json::to_string_pretty(&r)?))
+                .and_then(|r| serialize_with_budget(&r, p.max_tokens))
         }
         "query_structural_sql" => {
             let p: SqlParams = match serde_json::from_value(args) {
@@ -681,4 +746,111 @@ fn handle_tool_call(id: Value, params: &Value, session: &mut McpSession) -> RpcR
             }),
         ),
     }
+}
+
+fn serialize_with_budget<T: Serialize>(value: &T, max_tokens: usize) -> Result<String> {
+    let mut val = serde_json::to_value(value)?;
+    if max_tokens > 0 {
+        val = enforce_mcp_token_budget(val, max_tokens);
+    }
+    Ok(serde_json::to_string_pretty(&val)?)
+}
+
+fn estimated_json_tokens(val: &Value) -> usize {
+    serde_json::to_string_pretty(val)
+        .map(|s| s.len().div_ceil(4))
+        .unwrap_or(0)
+}
+
+fn strip_tail_source_fields(val: &mut Value, max_tokens: usize) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    let array_keys = [
+        "hops",
+        "config_links",
+        "covering_tests",
+        "implementations",
+        "downstream_callees",
+        "upstream_callers",
+        "target_symbols",
+        "results",
+    ];
+    for key in array_keys {
+        let len = obj.get(key).and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+        for idx in (0..len).rev() {
+            if let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut) {
+                if let Some(item) = arr.get_mut(idx).and_then(Value::as_object_mut) {
+                    let removed = item.remove("source").is_some()
+                        || item.remove("to_source").is_some()
+                        || item.remove("from_source").is_some();
+                    if removed {
+                        obj.insert("truncated".to_string(), json!(true));
+                    }
+                }
+            }
+            if estimated_json_tokens(&Value::Object(obj.clone())) <= max_tokens {
+                return;
+            }
+        }
+    }
+}
+
+fn enforce_mcp_token_budget(mut val: Value, max_tokens: usize) -> Value {
+    if max_tokens == 0 || estimated_json_tokens(&val) <= max_tokens {
+        return val;
+    }
+
+    strip_tail_source_fields(&mut val, max_tokens);
+    if estimated_json_tokens(&val) <= max_tokens {
+        return val;
+    }
+
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("truncated".to_string(), json!(true));
+    }
+
+    let trim_keys = [
+        "results",
+        "entries",
+        "upstream_callers",
+        "downstream_callees",
+        "implementations",
+        "covering_tests",
+        "config_links",
+        "largest_untested",
+        "hub_symbols",
+        "top_modules",
+        "entrypoints",
+        "hops",
+    ];
+
+    loop {
+        if estimated_json_tokens(&val) <= max_tokens {
+            return val;
+        }
+        let mut best_key: Option<&str> = None;
+        let mut best_len = 0usize;
+        if let Some(obj) = val.as_object() {
+            for &k in &trim_keys {
+                let len = obj.get(k).and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+                if len > best_len {
+                    best_len = len;
+                    best_key = Some(k);
+                }
+            }
+        }
+        let Some(key) = best_key else {
+            break;
+        };
+        if let Some(arr) = val
+            .as_object_mut()
+            .and_then(|o| o.get_mut(key))
+            .and_then(Value::as_array_mut)
+        {
+            arr.pop();
+        }
+    }
+
+    val
 }

@@ -11,17 +11,17 @@ mod query;
 mod status;
 
 pub use diff::{
-    run_drift, run_drift_with_filters, run_drift_with_options, DriftEntry, DriftOptions,
-    DriftReport, DriftStatus,
+    run_check, run_drift, run_drift_with_filters, run_drift_with_options, CheckOptions,
+    CheckReport, DriftEntry, DriftOptions, DriftReport, DriftRiskInfo, DriftStatus,
 };
 pub use graph::{
     run_blast, run_trace_path, run_trace_radial, BlastEdgeHit, BlastOptions, BlastReport,
-    BlastTargetSymbol, TracePathHop, TracePathOptions, TracePathReport,
+    BlastTargetSymbol, CompactEdgeRef, TracePathHop, TracePathOptions, TracePathReport,
 };
 pub use map::{run_map, MapHubSymbol, MapModuleSummary, MapOptions, MapReport, MapSymbolEntry};
 pub use pipeline::{
-    run_index, run_index_with_options, run_init, run_raw_query_with_options, IndexReport,
-    InitReport,
+    ensure_bootstrapped_store, run_index, run_index_with_options, run_init,
+    run_raw_query_with_options, run_setup, IndexReport, InitReport, SetupOptions, SetupReport,
 };
 pub use query::{run_query, QueryHit, QueryOptions, QueryReport};
 pub use status::{run_status, PingReport, StatusOptions, StatusReport};
@@ -104,6 +104,7 @@ pub(crate) fn extract_source_with_budget(
     tokens_used: &mut usize,
     max_tokens: usize,
     max_source_lines: usize,
+    full_body: bool,
 ) -> Option<String> {
     if max_tokens > 0 && *tokens_used >= max_tokens {
         return None;
@@ -120,19 +121,57 @@ pub(crate) fn extract_source_with_budget(
         return None;
     }
     let slice = &lines[idx0..idx1];
-    let snippet = if max_source_lines > 0 && slice.len() > max_source_lines {
-        let head = ((max_source_lines * 3) / 4).max(1);
-        let tail = max_source_lines.saturating_sub(head);
-        let omitted = slice.len() - head - tail;
-        let mut s = slice[..head].join("\n");
-        s.push_str(&format!(
-            "\n// ... [{omitted} lines omitted; pass --max-source-lines 0 for full body] ..."
-        ));
-        if tail > 0 {
-            s.push('\n');
-            s.push_str(&slice[slice.len() - tail..].join("\n"));
+    let line_cap = if full_body || max_source_lines == 0 {
+        0
+    } else {
+        max_source_lines
+    };
+    let snippet = if line_cap > 0 && slice.len() > line_cap {
+        let mut doc_start = idx0;
+        let scan_back = idx0.saturating_sub(6);
+        while doc_start > scan_back {
+            let prev = lines[doc_start - 1].trim();
+            if prev.starts_with("///")
+                || prev.starts_with("/**")
+                || prev.starts_with('*')
+                || prev.starts_with("*/")
+                || prev.starts_with('#')
+                || prev.starts_with('@')
+            {
+                doc_start -= 1;
+            } else {
+                break;
+            }
         }
-        s
+        let head_len = (line_cap / 3).clamp(12, 24).min(slice.len());
+        let tail_len = (line_cap / 6)
+            .clamp(6, 12)
+            .min(slice.len().saturating_sub(head_len));
+        let omitted = slice.len().saturating_sub(head_len + tail_len);
+
+        let mut parts: Vec<String> = Vec::with_capacity(
+            (idx0 - doc_start) + head_len + tail_len + 1,
+        );
+        for (i, line) in lines[doc_start..idx0].iter().enumerate() {
+            parts.push(format!("{:>4}: {line}", doc_start + i + 1));
+        }
+        for (i, line) in slice[..head_len].iter().enumerate() {
+            parts.push(format!("{:>4}: {line}", idx0 + i + 1));
+        }
+        if omitted > 0 {
+            let omit_start = idx0 + head_len + 1;
+            let omit_end = idx1 - tail_len;
+            parts.push(format!(
+                "// ... [{omitted} lines omitted (L{omit_start}-L{omit_end}); pass full_body=true / --full-body for complete body] ..."
+            ));
+        }
+        if tail_len > 0 {
+            let tail_base = idx1 - tail_len;
+            for (i, line) in slice[slice.len() - tail_len..].iter().enumerate() {
+                parts.push(format!("{:>4}: {line}", tail_base + i + 1));
+            }
+        }
+        parts.join("\n")
     } else {
         slice.join("\n")
     };

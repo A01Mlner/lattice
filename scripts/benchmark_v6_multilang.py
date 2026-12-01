@@ -19,9 +19,9 @@ from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parent.parent
 LAT_ALL = WORKSPACE / "target" / "release" / "lat"
-LAT_DEFAULT_TMP = Path("/tmp/lat-v6-default")
+LAT_MINIMAL_TMP = Path("/tmp/lat-v11-minimal")
 CLONE_ROOT = Path("/tmp/lattice-bench")
-RESULTS_V5_JSON = WORKSPACE / "benchmark_results_v5.json"
+RESULTS_V5_JSON = WORKSPACE / "benchmarks" / "archive" / "benchmark_results_v5.json"
 RESULTS_JSON = WORKSPACE / "benchmark_results.json"
 REPORT_MD = WORKSPACE / "BENCHMARK_REPORT.md"
 
@@ -31,39 +31,34 @@ NEURAL_ENV = {**os.environ}
 NEURAL_ENV.pop("LATTICE_NO_LOCAL_MODEL", None)
 NEURAL_ENV.pop("EMBEDDING_URL", None)
 
-# Clean release compile & binary size measurements captured on this machine
-BUILD_MATRIX = [
+FEATURE_PROFILES = [
     {
-        "profile": "default (rust + python)",
-        "flags": "(default)",
-        "clean_build_s": 61.88,
-        "binary_bytes": 22998304,
-        "binary_mb": 21.93,
+        "profile": "minimal (rust + python)",
+        "flags": "--no-default-features --features lang-rust,lang-python",
+        "cargo_args": ["--no-default-features", "--features", "lang-rust,lang-python"],
         "extractors": 2,
+        "save_tmp": True,
     },
     {
         "profile": "lang-infra",
         "flags": "--no-default-features --features lang-infra",
-        "clean_build_s": 61.50,
-        "binary_bytes": 23179792,
-        "binary_mb": 22.11,
+        "cargo_args": ["--no-default-features", "--features", "lang-infra"],
         "extractors": 6,
+        "save_tmp": False,
     },
     {
         "profile": "lang-web",
         "flags": "--no-default-features --features lang-web",
-        "clean_build_s": 62.14,
-        "binary_bytes": 38134160,
-        "binary_mb": 36.37,
+        "cargo_args": ["--no-default-features", "--features", "lang-web"],
         "extractors": 7,
+        "save_tmp": False,
     },
     {
-        "profile": "all-languages",
-        "flags": "--features all-languages",
-        "clean_build_s": 65.59,
-        "binary_bytes": 73188704,
-        "binary_mb": 69.80,
+        "profile": "default (all-languages)",
+        "flags": "(default)",
+        "cargo_args": [],
         "extractors": 25,
+        "save_tmp": False,
     },
 ]
 
@@ -209,7 +204,7 @@ def ensure_repo_clean(repo_info):
     return dest
 
 
-def bench_repo(lat_bin, repo_info):
+def bench_repo(lat_bin, repo_info, active_model=None):
     dest = ensure_repo_clean(repo_info)
     name = repo_info["name"]
     query = repo_info["query"]
@@ -259,10 +254,9 @@ def bench_repo(lat_bin, repo_info):
     top1 = q_warm_json["results"][0] if q_warm_json["results"] else None
     top1_str = f"{top1['symbol_name']} ({top1['score']:.3f})" if top1 else "-"
 
-    # Neural bge-small Metal probe on multi-lang repos (reuses parsed blobs already in .lattice/index.db)
+    # Neural Metal probe on multi-lang repos (reuses parsed blobs already in .lattice/index.db)
     neural_info = None
-    p_mod, _ = run_cmd([str(lat_bin), "model", "list", "--json"], env=NEURAL_ENV)
-    if p_mod.returncode == 0 and any(m.get("active") for m in json.loads(p_mod.stdout)):
+    if active_model is not None:
         qn_cold, qn_cold_ms, qn_rss = run_with_rss(
             [str(lat_bin), "--device", "metal", "--repo", str(dest), "query", query, "--top-k", "5", "--json"],
             env=NEURAL_ENV,
@@ -275,6 +269,7 @@ def bench_repo(lat_bin, repo_info):
             )
             ntop1 = qn_json["results"][0] if qn_json["results"] else None
             neural_info = {
+                "model_id": qn_json.get("model_id", active_model.get("name")),
                 "cold_ms": round(qn_cold_ms, 1),
                 "warm_cached_ms": round(qn_warm_ms, 1),
                 "rss_mb": round(qn_rss, 1),
@@ -303,7 +298,7 @@ def bench_repo(lat_bin, repo_info):
         "peak_rss_mb": peak_rss_mb,
         "db_kb": db_kb,
         "lexical_top1": top1_str,
-        "neural_bge_small": neural_info,
+        "neural": neural_info,
     }
 
 
@@ -380,17 +375,50 @@ def run_multilang_formatting_invariance(lat_bin):
     return results
 
 
-def build_default_binary_for_regression():
-    """Compile default binary into /tmp/lat-v6-default using existing target/release deps cache."""
-    # Build default in workspace target/release then copy binary, then restore all-languages!
-    p1 = subprocess.run(["cargo", "build", "--release"], cwd=WORKSPACE, capture_output=True, text=True)
-    if p1.returncode != 0:
-        raise RuntimeError(p1.stderr)
-    shutil.copy2(WORKSPACE / "target" / "release" / "lattice", LAT_DEFAULT_TMP)
-    p2 = subprocess.run(["cargo", "build", "--release", "--features", "all-languages"], cwd=WORKSPACE, capture_output=True, text=True)
-    if p2.returncode != 0:
-        raise RuntimeError(p2.stderr)
-    os.symlink("lattice", WORKSPACE / "target" / "release" / "lat") if not (WORKSPACE / "target" / "release" / "lat").exists() else None
+def build_feature_matrix_and_minimal_binary():
+    """Incrementally build all feature profiles to measure binary sizes and preserve a minimal binary for regression."""
+    build_matrix = []
+    bin_path = WORKSPACE / "target" / "release" / "lattice"
+    for prof in FEATURE_PROFILES:
+        t0 = time.perf_counter()
+        p = subprocess.run(
+            ["cargo", "build", "--release", *prof["cargo_args"]],
+            cwd=WORKSPACE,
+            capture_output=True,
+            text=True,
+        )
+        elapsed_s = round(time.perf_counter() - t0, 2)
+        if p.returncode != 0:
+            raise RuntimeError(f"cargo build failed for {prof['profile']}:\n{p.stderr}")
+        size_bytes = bin_path.stat().st_size
+        build_matrix.append(
+            {
+                "profile": prof["profile"],
+                "flags": prof["flags"],
+                "extractors": prof["extractors"],
+                "incremental_build_s": elapsed_s,
+                "binary_bytes": size_bytes,
+                "binary_mb": round(size_bytes / (1024.0 * 1024.0), 2),
+            }
+        )
+        if prof["save_tmp"]:
+            shutil.copy2(bin_path, LAT_MINIMAL_TMP)
+
+    lat_link = WORKSPACE / "target" / "release" / "lat"
+    if not lat_link.exists():
+        os.symlink("lattice", lat_link)
+    return build_matrix
+
+
+def detect_active_model(lat_bin):
+    """Inspect active local GGUF model via `lat model list --json`."""
+    p_mod, _ = run_cmd([str(lat_bin), "model", "list", "--json"], env=NEURAL_ENV)
+    if p_mod.returncode != 0:
+        return None
+    for m in json.loads(p_mod.stdout):
+        if m.get("active"):
+            return m
+    return None
 
 
 def pct(vals, p):
@@ -402,8 +430,19 @@ def pct(vals, p):
 
 
 def main():
-    print("Building default binary copy for v0.5 vs v0.6 regression check...", flush=True)
-    build_default_binary_for_regression()
+    print("Building feature matrix & minimal binary copy for regression check...", flush=True)
+    build_matrix = build_feature_matrix_and_minimal_binary()
+
+    active_model = detect_active_model(LAT_ALL)
+    if active_model:
+        eff_dims = active_model.get("matryoshka_dims") or active_model.get("dims")
+        print(
+            f"Active neural model: {active_model['name']} ({active_model.get('source')}, "
+            f"pooling={active_model.get('pooling')}, dims={eff_dims})",
+            flush=True,
+        )
+    else:
+        print("Warning: no active local GGUF model detected; neural probes will be skipped.", flush=True)
 
     v5_data = {}
     if RESULTS_V5_JSON.exists():
@@ -414,65 +453,88 @@ def main():
     all_lang_results = []
     for info in REPOS:
         print(f"Benchmarking [all-languages] {info['name']} ({info['primary']})...", flush=True)
-        res = bench_repo(LAT_ALL, info)
+        res = bench_repo(LAT_ALL, info, active_model=active_model)
         all_lang_results.append(res)
+        n_str = (
+            f" neural_cold={res['neural']['cold_ms']}ms neural_warm={res['neural']['warm_cached_ms']}ms"
+            if res["neural"]
+            else ""
+        )
         print(
-            f"  files={res['files']} syms={res['symbols']} cold_q={res['cold_query_ms']}ms warm_q={res['warm_query_ms']}ms cold_d={res['cold_drift_ms']}ms errs={res['parse_errors']}",
+            f"  files={res['files']} syms={res['symbols']} cold_q={res['cold_query_ms']}ms "
+            f"warm_q={res['warm_query_ms']}ms cold_d={res['cold_drift_ms']}ms errs={res['parse_errors']}{n_str}",
             flush=True,
         )
 
-    default_reg_results = []
+    minimal_reg_results = []
     for info in REPOS:
         if info["name"] not in REGRESSION_REPOS:
             continue
-        print(f"Benchmarking [default] {info['name']}...", flush=True)
-        res = bench_repo(LAT_DEFAULT_TMP, info)
-        default_reg_results.append(res)
+        print(f"Benchmarking [minimal rust+python] {info['name']}...", flush=True)
+        res = bench_repo(LAT_MINIMAL_TMP, info, active_model=None)
+        minimal_reg_results.append(res)
 
     print("Running multi-language formatting invariance checks...", flush=True)
     fmt_results = run_multilang_formatting_invariance(LAT_ALL)
     print("  formatting invariance:", fmt_results, flush=True)
 
-    # Cleanup temp default binary
-    LAT_DEFAULT_TMP.unlink(missing_ok=True)
+    # Cleanup temp minimal binary
+    LAT_MINIMAL_TMP.unlink(missing_ok=True)
 
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     payload = {
-        "version": "0.6",
+        "version": "1.1.0",
         "timestamp": now,
         "platform": platform.platform(),
         "cpus": os.cpu_count(),
-        "build_matrix": BUILD_MATRIX,
+        "active_neural_model": active_model,
+        "build_matrix": build_matrix,
         "repos_all_languages": all_lang_results,
-        "repos_default_regression": default_reg_results,
+        "repos_minimal_regression": minimal_reg_results,
         "formatting_invariance": fmt_results,
     }
     RESULTS_JSON.write_text(json.dumps(payload, indent=2))
 
+    # Neural label formatting
+    if active_model:
+        m_name = active_model["name"]
+        m_short = m_name.removesuffix("-GGUF")
+        m_src = active_model.get("source", m_name)
+        m_pool = active_model.get("pooling", "mean")
+        m_dims = active_model.get("matryoshka_dims") or active_model.get("dims")
+        m_quant = "UD-Q4_K_XL" if "UD-Q4_K_XL" in m_src else ("Q8_0" if "q8_0" in m_src.lower() else "GGUF")
+        neural_desc = f"`{m_name}` (`{m_src}`, `{m_pool}` pooling, `{m_dims}d`, Metal, `llama-cpp-4`)"
+        neural_hdr_short = f"`{m_short}` Metal `{m_quant}` `{m_dims}d`"
+    else:
+        m_short = "none"
+        m_dims = 256
+        neural_desc = "none (lexical fallback)"
+        neural_hdr_short = "none"
+
     # Build Markdown report
     lines = []
-    lines.append("# Lattice (`lat`) v0.6 — Modular `LanguageExtractor` Registry & 25-Extractor Multi-Language Benchmark Report")
+    lines.append(f"# Lattice (`lat`) v1.1 — Multi-Language & `{m_short}` Benchmark Report")
     lines.append("")
     lines.append(f"- **Date:** {now}")
     lines.append(f"- **Platform:** `{platform.platform()}` (`{os.cpu_count()}` logical CPUs)")
     lines.append("- **Architecture:** Zero-overhead compile-time `LanguageExtractor` plugin registry (`src/ast/mod.rs`) with lazy per-thread `Parser` caching")
     lines.append("- **Lexical Embedder:** `DeterministicFeatureHasherEmbedder` (`det-fhash-v2-256`, 256-dim `i8`-quantized)")
-    lines.append("- **Neural Embedder:** `bge-small` (`CompendiumLabs/bge-small-en-v1.5-gguf` `Q8_0`, Metal, `256d`, `llama-cpp-2`)")
+    lines.append(f"- **Neural Embedder:** {neural_desc}")
     lines.append("")
 
-    lines.append("## 1. Binary Size & Compile Time Comparison (Feature Matrix)")
+    lines.append("## 1. Binary Size Comparison (Feature Matrix)")
     lines.append("")
-    lines.append("| Feature Profile | Cargo Flags | Extractors | Clean Release Build (s) | Binary Size (MB) | Exact Size (Bytes) | Size Delta vs Default |")
+    lines.append("| Feature Profile | Cargo Flags | Extractors | Incremental Build (s) | Binary Size (MB) | Exact Size (Bytes) | Size Delta vs Minimal |")
     lines.append("|---|---|---:|---:|---:|---:|---:|")
-    base_bytes = BUILD_MATRIX[0]["binary_bytes"]
-    for b in BUILD_MATRIX:
+    base_bytes = build_matrix[0]["binary_bytes"]
+    for b in build_matrix:
         ratio = b["binary_bytes"] / base_bytes
         lines.append(
-            f"| **{b['profile']}** | `{b['flags']}` | {b['extractors']} | {b['clean_build_s']:.2f} s | **{b['binary_mb']:.2f} MB** | {b['binary_bytes']:,} | {ratio:.2f}x |"
+            f"| **{b['profile']}** | `{b['flags']}` | {b['extractors']} | {b['incremental_build_s']:.2f} s | **{b['binary_mb']:.2f} MB** | {b['binary_bytes']:,} | {ratio:.2f}x |"
         )
     lines.append("")
 
-    lines.append("## 2. Multi-Language Repository Benchmark (`--features all-languages`, Lexical Mode)")
+    lines.append("## 2. Multi-Language Repository Benchmark (`default` = `all-languages`, Lexical Mode)")
     lines.append("")
     cold_qs = [r["cold_query_ms"] for r in all_lang_results]
     warm_qs = [r["warm_query_ms"] for r in all_lang_results]
@@ -499,12 +561,23 @@ def main():
         )
     lines.append("")
 
-    lines.append("## 3. Multi-Language Semantic Retrieval (`bge-small` Metal `Q8_0` vs Lexical)")
+    lines.append(f"## 3. Multi-Language Semantic Retrieval ({neural_hdr_short} vs Lexical)")
     lines.append("")
-    lines.append("| Repo | Query | Lexical Top-1 | Neural `bge-small` Top-1 (`path`, score) | Neural Cold (ms) | Neural Warm Cached (ms) | 1-Hop Neighbors |")
+    neural_rows = [r["neural"] for r in all_lang_results if r["neural"]]
+    if neural_rows:
+        n_cold_vals = [n["cold_ms"] for n in neural_rows]
+        n_warm_vals = [n["warm_cached_ms"] for n in neural_rows]
+        n_rss_vals = [n["rss_mb"] for n in neural_rows]
+        lines.append(
+            f"**Aggregate ({len(neural_rows)} Repos):** Neural Cold p50 **{statistics.median(n_cold_vals):.1f} ms** (p95 {pct(n_cold_vals, 0.95):.1f} ms) | "
+            f"Neural Warm Cached p50 **{statistics.median(n_warm_vals):.1f} ms** (p95 {pct(n_warm_vals, 0.95):.1f} ms) | "
+            f"Peak RSS p50 **{statistics.median(n_rss_vals):.1f} MB**"
+        )
+        lines.append("")
+    lines.append(f"| Repo | Query | Lexical Top-1 | Neural `{m_short}` Top-1 (`path`, score) | Neural Cold (ms) | Neural Warm Cached (ms) | 1-Hop Neighbors |")
     lines.append("|---|---|---|---|---:|---:|---|")
     for r in all_lang_results:
-        n = r["neural_bge_small"]
+        n = r["neural"]
         if n:
             top1 = f"`{n['top1_symbol']}` (`{n['top1_path']}`, {n['top1_score']:.4f})"
             nbrs = ", ".join(f"`{x}`" for x in n["neighbors"][:3]) if n["neighbors"] else "-"
@@ -526,11 +599,11 @@ def main():
     lines.append(f"\n**Overall Multi-Language Formatting Invariance Rate:** **{rate:.1f}%** ({total_fmt_inv}/{total_fmt_tested} real files across TypeScript, Go, Terraform, Helm/YAML, Rust, Python)")
     lines.append("")
 
-    lines.append("## 5. Default Build Regression Check: v0.5 vs v0.6 (`lang-rust` + `lang-python`)")
+    lines.append("## 5. Minimal Build Regression Check: v0.5 vs v1.1 Minimal (`lang-rust` + `lang-python`)")
     lines.append("")
-    lines.append("| Repo | v0.5 Cold Query (ms) | v0.6 Default Cold Query (ms) | v0.5 Warm Query (ms) | v0.6 Default Warm Query (ms) | v0.5 Symbols | v0.6 Default Symbols |")
+    lines.append("| Repo | v0.5 Cold Query (ms) | v1.1 Minimal Cold Query (ms) | v0.5 Warm Query (ms) | v1.1 Minimal Warm Query (ms) | v0.5 Symbols | v1.1 Minimal Symbols |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|")
-    for r in default_reg_results:
+    for r in minimal_reg_results:
         v5 = v5_data.get(r["name"], {})
         v5_cq = f"{v5['cold_query_ms']:.1f}" if "cold_query_ms" in v5 else "-"
         v5_wq = f"{v5['warm_query_ms']:.1f}" if "warm_query_ms" in v5 else "-"
@@ -540,15 +613,22 @@ def main():
         )
     lines.append("")
 
-    lines.append("## 6. v0.6 Architecture Notes")
+    lines.append("## 6. v1.1 Architecture Notes")
     lines.append("")
-    lines.append("1. **Zero-Overhead Modularity:** Keeping `default = [\"lang-rust\", \"lang-python\"]` keeps the default release binary at **21.93 MB**, while `--features all-languages` unlocks **25 extractors across 24 grammar crates** (`69.80 MB`) with identical warm query/drift latency and lazy per-thread parser instantiation.")
-    lines.append("2. **Helm Template Masking Without Tree-Sitter Errors:** Same-byte-length `{{ ... }}` masking allows `tree-sitter-yaml` to parse real-world Helm charts (`traefik-helm-chart`: 195 files, 1,763 symbols, 0 errors across `templates/*.yaml` and `.tpl` helpers) while resolving `Deployment/<name>`, `{{- define ... -}}` blocks, `.Values.*`, and `include` edges.")
+    min_mb = build_matrix[0]["binary_mb"]
+    all_mb = build_matrix[-1]["binary_mb"]
+    lines.append(
+        f"1. **Zero-Overhead Modularity & Batteries-Included Default:** In v1.1.0, `default = [\"all-languages\"]` ships all **25 extractors across 24 grammar crates** (`{all_mb:.2f} MB`), while `--no-default-features --features lang-rust,lang-python` trims the release binary to **{min_mb:.2f} MB** with lazy per-thread parser instantiation."
+    )
+    lines.append(
+        f"2. **In-Process `llama-cpp-4` + `{m_short}` (`{m_dims}d` Matryoshka):** `lattice` runs `{m_short}` natively on Metal (macOS) / CPU without an external daemon, slicing/L2-normalizing to `{m_dims}` dimensions and quantizing to `i8` in `.lattice/index.db`."
+    )
+    lines.append("3. **Helm Template Masking Without Tree-Sitter Errors:** Same-byte-length `{{ ... }}` masking allows `tree-sitter-yaml` to parse real-world Helm charts (`traefik-helm-chart`: 195 files, 1,763 symbols, 0 errors across `templates/*.yaml` and `.tpl` helpers) while resolving `Deployment/<name>`, `{{- define ... -}}` blocks, `.Values.*`, and `include` edges.")
     ruff_all = next((r for r in all_lang_results if r["name"] == "ruff"), None)
-    ruff_def = next((r for r in default_reg_results if r["name"] == "ruff"), None)
-    if ruff_all and ruff_def:
+    ruff_min = next((r for r in minimal_reg_results if r["name"] == "ruff"), None)
+    if ruff_all and ruff_min:
         lines.append(
-            f"3. **Note on Multi-Format & `.pyi` Symbol Counts:** Under `--features all-languages`, Rust and Python repos also index `Cargo.toml`/`pyproject.toml`, `.json`, `.yaml`, `.md`, and `.sh` artifacts (for example, `ruff` indexes **{ruff_all['symbols']:,}** symbols across **{ruff_all['files']:,}** files vs **{ruff_def['symbols']:,}** symbols in v0.6 default mode, which also newly includes `.pyi` type stubs alongside `.rs`/`.py`)."
+            f"4. **Note on Multi-Format & `.pyi` Symbol Counts:** Under `default` (`all-languages`), Rust and Python repos also index `Cargo.toml`/`pyproject.toml`, `.json`, `.yaml`, `.md`, and `.sh` artifacts (for example, `ruff` indexes **{ruff_all['symbols']:,}** symbols across **{ruff_all['files']:,}** files vs **{ruff_min['symbols']:,}** symbols in minimal `lang-rust,lang-python` mode, which also includes `.pyi` type stubs alongside `.rs`/`.py`)."
         )
 
     REPORT_MD.write_text("\n".join(lines) + "\n")

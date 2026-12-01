@@ -75,6 +75,8 @@ pub struct TreeSnapshot {
     pub dirty_paths: HashSet<String>,
 }
 
+pub type SearchableFileList = (String, Vec<(String, Option<String>)>);
+
 pub type WorktreeDiff = (Vec<SourceChange>, HashMap<String, Vec<u8>>);
 
 /// Pure-Rust Git repository wrapper backed by `gitoxide` (`gix`).
@@ -773,6 +775,79 @@ impl GitRepo {
             }
         }
         Ok((changes, dirty_blobs))
+    }
+
+    /// List all tracked and non-ignored files in the active snapshot (including `.env*`, YAML, TOML, SQL, Markdown, and code)
+    /// for `lat query --literal` / `--regex`. Returns `(snapshot_label, Vec<(path, Option<committed_oid>)>)`.
+    pub fn list_all_searchable_files(
+        &self,
+        rev: Option<&str>,
+        worktree: bool,
+        no_worktree: bool,
+    ) -> Result<SearchableFileList> {
+        let base_rev = rev.unwrap_or("HEAD");
+        let use_worktree = if no_worktree {
+            false
+        } else if worktree {
+            true
+        } else {
+            rev.is_none()
+        };
+
+        if use_worktree {
+            let out = Command::new("git")
+                .current_dir(&self.root_dir)
+                .args([
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                ])
+                .output()
+                .with_context(|| {
+                    format!(
+                        "failed to run `git ls-files` in {}",
+                        self.root_dir.display()
+                    )
+                })?;
+            if !out.status.success() {
+                return Err(anyhow!(
+                    "git ls-files failed in {}: {}",
+                    self.root_dir.display(),
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            let mut seen = BTreeSet::new();
+            let mut files = Vec::new();
+            for rec in out.stdout.split(|&b| b == 0) {
+                if rec.is_empty() {
+                    continue;
+                }
+                let rel = String::from_utf8_lossy(rec).replace('\\', "/");
+                if seen.insert(rel.clone()) && self.root_dir.join(&rel).is_file() {
+                    files.push((rel, None));
+                }
+            }
+            return Ok((format!("{base_rev}+worktree"), files));
+        }
+
+        let tree = self.resolve_tree(base_rev)?;
+        let entries = tree
+            .traverse()
+            .breadthfirst
+            .files()
+            .with_context(|| format!("failed to traverse tree at '{base_rev}'"))?;
+        let mut files = Vec::new();
+        for entry in entries {
+            if !entry.mode.is_blob() {
+                continue;
+            }
+            let path = entry.filepath.to_str_lossy().into_owned();
+            files.push((path, Some(entry.oid.to_string())));
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok((base_rev.to_string(), files))
     }
 }
 

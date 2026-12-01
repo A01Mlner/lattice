@@ -449,7 +449,7 @@ fn mcp_stdio_json_rpc_roundtrip() {
     assert_eq!(responses.len(), 4, "notification must not emit response");
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(responses[0]["result"]["serverInfo"]["name"], "lattice");
-    assert_eq!(responses[0]["result"]["serverInfo"]["version"], "1.0.0");
+    assert_eq!(responses[0]["result"]["serverInfo"]["version"], "1.1.0");
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 5);
@@ -1386,6 +1386,52 @@ fn llama_gguf_model_registry_import_use_remove_and_cpu_metal() {
     let q_fb_json: Value = serde_json::from_slice(&q_fb.stdout).unwrap();
     assert_eq!(q_fb_json["model_id"], "det-fhash-v2-256");
     assert_eq!(q_fb_json["retrieval_mode"], "lexical");
+}
+
+#[test]
+fn corrupt_gguf_import_cleans_up_tmp_dir_and_surfaces_llama_error() {
+    let models_dir = TempDir::new().unwrap();
+    let src_dir = TempDir::new().unwrap();
+    let corrupt_gguf = src_dir.path().join("corrupt.gguf");
+    fs::write(&corrupt_gguf, b"NOT_A_VALID_GGUF_FILE").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let out = Command::new(bin)
+        .args([
+            "model",
+            "import",
+            corrupt_gguf.to_str().unwrap(),
+            "--name",
+            "broken-gguf",
+        ])
+        .env("LATTICE_MODELS_DIR", models_dir.path())
+        .env_remove("EMBEDDING_URL")
+        .env_remove("LATTICE_NO_LOCAL_MODEL")
+        .output()
+        .expect("spawn lattice");
+
+    assert!(
+        !out.status.success(),
+        "corrupt GGUF import unexpectedly succeeded"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("llama.cpp logs:"),
+        "expected stderr to surface captured llama.cpp logs, got:\n{stderr}"
+    );
+    assert!(
+        !models_dir.path().join("broken-gguf").exists(),
+        "target model directory should not exist after failed import"
+    );
+    let leftover_tmp: Vec<_> = fs::read_dir(models_dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+        .collect();
+    assert!(
+        leftover_tmp.is_empty(),
+        "expected no leftover .tmp-* directories, found: {leftover_tmp:?}"
+    );
 }
 
 #[cfg(all(
@@ -2821,7 +2867,7 @@ pub fn entry(x: i32) -> i32 { helper(x) }
     assert!(rep1["install_tip"]
         .as_str()
         .unwrap()
-        .contains("lat model install bge-small"));
+        .contains("lat model install embeddinggemma-2"));
     assert_eq!(rep1["hooks_installed"], json!(true));
     assert_eq!(rep1["index"]["total_files"], json!(1));
     assert!(rep1["index"]["total_symbols"].as_u64().unwrap() >= 2);
@@ -2932,8 +2978,9 @@ fn help_and_query_long_help_output_docs() {
     assert!(hm.status.success());
     let hm_out = String::from_utf8_lossy(&hm.stdout);
     for needle in [
-        "bge-small",
-        "jina-code",
+        "embeddinggemma-2",
+        "<org>/<repo>/<file.gguf>",
+        "--file",
         "lat model install",
         "lat model import",
         "lat model use",
@@ -2943,6 +2990,8 @@ fn help_and_query_long_help_output_docs() {
     ] {
         assert!(hm_out.contains(needle), "help model missing {needle}");
     }
+    assert!(!hm_out.contains("bge-small"));
+    assert!(!hm_out.contains("jina-code"));
     assert!(h_out.contains("lat model"));
     assert!(canonical_skill_has_models_note());
 
@@ -3178,14 +3227,14 @@ fn version_and_status_reports_git_coverage_and_ping() {
     assert!(ver_long.status.success());
     assert_eq!(
         String::from_utf8_lossy(&ver_long.stdout).trim(),
-        "lattice 1.0.0"
+        "lattice 1.1.0"
     );
 
     let ver_short = Command::new(bin).args(["-V"]).output().unwrap();
     assert!(ver_short.status.success());
     assert_eq!(
         String::from_utf8_lossy(&ver_short.stdout).trim(),
-        "lattice 1.0.0"
+        "lattice 1.1.0"
     );
 
     let dir = init_repo();
@@ -3199,7 +3248,7 @@ pub fn entry_point(v: i32) -> i32 { compute_hash(v) }
         "init status repo",
     );
 
-    // Before indexing: `lat status --no-ping --json` must not create `.lattice/index.db`
+    // Cold `lat status --no-ping --json` auto-bootstraps `.lattice/index.db` + `.git/info/exclude` + HEAD AST
     let pre_status = Command::new(bin)
         .args([
             "--repo",
@@ -3218,10 +3267,12 @@ pub fn entry_point(v: i32) -> i32 { compute_hash(v) }
         String::from_utf8_lossy(&pre_status.stderr)
     );
     let pre_json: Value = serde_json::from_slice(&pre_status.stdout).unwrap();
-    assert_eq!(pre_json["db_exists"], json!(false));
-    assert!(!dir.path().join(".lattice/index.db").exists());
+    assert_eq!(pre_json["db_exists"], json!(true));
+    assert!(dir.path().join(".lattice/index.db").exists());
+    assert_eq!(pre_json["git"]["exclude_configured"], json!(true));
     assert_eq!(pre_json["ping"]["status"], json!("skipped"));
     assert!(pre_json["total_files"].as_u64().unwrap() >= 1);
+    assert!(pre_json["total_symbols"].as_u64().unwrap() >= 2);
 
     // Warm via `lat init` (with hooks) and verify `lat status --json`
     let init_out = Command::new(bin)
@@ -4213,4 +4264,941 @@ fn hook_pre_tool_use_denies_grep_until_lat_runs() {
 
 fn canonical_skill_has_models_note() -> bool {
     lattice::init_ai::canonical_skill_markdown().contains("Models & BYOEmbeddings")
+}
+
+#[test]
+fn model_alias_embeddinggemma2_and_flexible_hf_target_parsing() {
+    use lattice::llama_embed::PoolingStrategy;
+    use lattice::model_registry::{parse_hf_install_target, DEFAULT_MODEL_ALIAS};
+
+    assert_eq!(DEFAULT_MODEL_ALIAS, "embeddinggemma-2");
+    let def = parse_hf_install_target("embeddinggemma-2", None).unwrap();
+    assert_eq!(def.repo_id, "unsloth/embeddinggemma-2-GGUF");
+    assert_eq!(
+        def.gguf_file.as_deref(),
+        Some("embeddinggemma-2-UD-Q4_K_XL.gguf")
+    );
+    assert_eq!(def.alias_pooling, Some(PoolingStrategy::Mean));
+    assert_eq!(def.alias_dims, Some(256));
+
+    assert!(parse_hf_install_target("bge-small", None).is_err());
+    assert!(parse_hf_install_target("jina-code", None).is_err());
+
+    let combined = parse_hf_install_target(
+        "unsloth/embeddinggemma-2-GGUF/embeddinggemma-2-UD-Q4_K_XL.gguf",
+        None,
+    )
+    .unwrap();
+    assert_eq!(combined.repo_id, "unsloth/embeddinggemma-2-GGUF");
+    assert_eq!(
+        combined.gguf_file.as_deref(),
+        Some("embeddinggemma-2-UD-Q4_K_XL.gguf")
+    );
+
+    let separate = parse_hf_install_target(
+        "unsloth/embeddinggemma-2-GGUF",
+        Some("embeddinggemma-2-UD-Q4_K_XL.gguf"),
+    )
+    .unwrap();
+    assert_eq!(separate.repo_id, "unsloth/embeddinggemma-2-GGUF");
+    assert_eq!(
+        separate.gguf_file.as_deref(),
+        Some("embeddinggemma-2-UD-Q4_K_XL.gguf")
+    );
+
+    assert!(
+        parse_hf_install_target("unsloth/embeddinggemma-2-GGUF/a.gguf", Some("b.gguf")).is_err()
+    );
+
+    // Verify CLI rejects removed aliases offline too
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let models_dir = TempDir::new().unwrap();
+    let bad_alias = Command::new(bin)
+        .args(["model", "install", "bge-small"])
+        .env("LATTICE_MODELS_DIR", models_dir.path())
+        .output()
+        .unwrap();
+    assert!(!bad_alias.status.success());
+}
+
+#[test]
+fn cold_auto_bootstrap_and_setup_model_none() {
+    let bin = env!("CARGO_BIN_EXE_lattice");
+
+    // 1. Cold `lat query` auto-bootstraps `.lattice/index.db` + exclude + HEAD symbols/edges
+    let dir1 = init_repo();
+    commit_file(
+        dir1.path(),
+        "src/lib.rs",
+        b"pub fn leaf_fn() -> i32 { 7 }\npub fn caller_fn() -> i32 { leaf_fn() }\n",
+        "init",
+    );
+    assert!(!dir1.path().join(".lattice").exists());
+
+    let q_out = Command::new(bin)
+        .args([
+            "--repo",
+            dir1.path().to_str().unwrap(),
+            "query",
+            "caller_fn",
+            "--json",
+        ])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .unwrap();
+    assert!(
+        q_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&q_out.stderr)
+    );
+    assert!(dir1.path().join(".lattice/index.db").exists());
+    let q_json: Value = serde_json::from_slice(&q_out.stdout).unwrap();
+    assert!(q_json["total_symbols"].as_u64().unwrap() >= 2);
+
+    // 2. Cold `lat mcp` auto-bootstraps `.lattice/index.db` and serves `query_structural_sql`
+    let dir2 = init_repo();
+    commit_file(
+        dir2.path(),
+        "src/app.py",
+        b"def greet(name):\n    return f'hi {name}'\n",
+        "init",
+    );
+    assert!(!dir2.path().join(".lattice").exists());
+    let mut child = Command::new(bin)
+        .args(["--repo", dir2.path().to_str().unwrap(), "mcp"])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc":"2.0",
+                "id":2,
+                "method":"tools/call",
+                "params":{
+                    "name":"query_structural_sql",
+                    "arguments":{"sql":"SELECT symbol_name FROM v_symbols ORDER BY start_line"}
+                }
+            })
+        )
+        .unwrap();
+    }
+    let mcp_out = child.wait_with_output().unwrap();
+    assert!(mcp_out.status.success());
+    assert!(dir2.path().join(".lattice/index.db").exists());
+    let stdout_str = String::from_utf8_lossy(&mcp_out.stdout);
+    assert!(stdout_str.contains("greet"));
+
+    // 3. `lat setup --model none --no-hooks --json`
+    let dir3 = init_repo();
+    commit_file(
+        dir3.path(),
+        "src/lib.rs",
+        b"pub fn setup_probe() -> i32 { 42 }\n",
+        "init",
+    );
+    let setup_out = Command::new(bin)
+        .args([
+            "--repo",
+            dir3.path().to_str().unwrap(),
+            "setup",
+            "--model",
+            "none",
+            "--no-hooks",
+            "--json",
+        ])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .unwrap();
+    assert!(
+        setup_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup_out.stderr)
+    );
+    let sj: Value = serde_json::from_slice(&setup_out.stdout).unwrap();
+    assert_eq!(sj["model_action"], "skipped");
+    assert_eq!(sj["init"]["hooks_installed"], false);
+    assert!(!sj["init_ai"]["actions"].as_array().unwrap().is_empty());
+    assert_eq!(sj["status"]["db_exists"], true);
+    assert!(dir3.path().join(".agents/skills/lattice/SKILL.md").exists());
+}
+
+#[cfg(feature = "all-languages")]
+#[test]
+fn default_build_supports_all_25_languages_including_ts_go_java_csharp_rust_python() {
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let langs_out = Command::new(bin).args(["languages", "--json"]).output().unwrap();
+    assert!(langs_out.status.success());
+    let lj: Value = serde_json::from_slice(&langs_out.stdout).unwrap();
+    assert_eq!(lj["mode"], "all-languages");
+    assert_eq!(lj["count"], 25);
+
+    let dir = init_repo();
+    commit_file(dir.path(), "src/a.rs", b"pub fn rust_fn() -> i32 { 1 }\n", "rs");
+    commit_file(dir.path(), "src/b.py", b"def py_fn():\n    return 2\n", "py");
+    commit_file(
+        dir.path(),
+        "src/c.ts",
+        b"export function ts_fn(): number { return 3; }\n",
+        "ts",
+    );
+    commit_file(
+        dir.path(),
+        "src/d.go",
+        b"package main\nfunc goFn() int { return 4 }\n",
+        "go",
+    );
+    commit_file(
+        dir.path(),
+        "src/E.java",
+        b"class E { int javaFn() { return 5; } }\n",
+        "java",
+    );
+    commit_file(
+        dir.path(),
+        "src/F.cs",
+        b"class F { int CsharpFn() { return 6; } }\n",
+        "cs",
+    );
+
+    let map_out = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "map", "--json"])
+        .output()
+        .unwrap();
+    assert!(map_out.status.success());
+    let mj: Value = serde_json::from_slice(&map_out.stdout).unwrap();
+    assert_eq!(mj["total_files"], 6);
+    for lang in ["rust", "python", "typescript", "go", "java", "csharp"] {
+        assert!(
+            mj["languages"].get(lang).is_some(),
+            "missing language {lang} in {}",
+            mj["languages"]
+        );
+    }
+}
+
+#[test]
+fn mcp_fused_1hop_trace_sql_ddl_token_budget_caller_cap_and_source_trimming() {
+    let dir = init_repo();
+    let mut lib_body = String::from(
+        "pub mod callers;\n/// Validates token integrity.\npub fn validate_core_token(x: i32) -> i32 {\n",
+    );
+    for i in 0..75 {
+        lib_body.push_str(&format!("    let step_{i} = x + {i};\n"));
+    }
+    lib_body.push_str(
+        "    step_74\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn test_validate_core() { assert_eq!(validate_core_token(1), 75); }\n}\n",
+    );
+    commit_file(dir.path(), "src/lib.rs", lib_body.as_bytes(), "init lib");
+
+    // Add 18 committed clean callers in src/callers.rs so caller_limit=15 truncates,
+    // and give caller_05 high fan-in so centrality ranks it right after the dirty caller.
+    let mut callers_body = String::from("use crate::validate_core_token;\n\n");
+    for i in 0..18 {
+        callers_body.push_str(&format!(
+            "pub fn caller_{i:02}(x: i32) -> i32 {{ validate_core_token(x) + {i} }}\n"
+        ));
+    }
+    callers_body.push_str(
+        "pub fn hub_invoker_a() -> i32 { caller_05(1) + caller_05(2) }\n\
+         pub fn hub_invoker_b() -> i32 { caller_05(3) }\n",
+    );
+    commit_file(
+        dir.path(),
+        "src/callers.rs",
+        callers_body.as_bytes(),
+        "init callers",
+    );
+
+    // Modify validate_core_token in src/lib.rs and add a dirty caller in untracked src/dirty_mod.rs
+    let dirty_lib = lib_body.replace("step_74", "step_74 + 1");
+    fs::write(dir.path().join("src/lib.rs"), dirty_lib).unwrap();
+    fs::write(
+        dir.path().join("src/dirty_mod.rs"),
+        b"use crate::validate_core_token;\npub fn dirty_caller(x: i32) -> i32 { validate_core_token(x) }\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let mut child = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "mcp"])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        json!({
+            "jsonrpc":"2.0",
+            "id":3,
+            "method":"tools/call",
+            "params":{
+                "name":"query_semantic_graph",
+                "arguments":{"query":"Validates token integrity validate_core_token","path":"src/lib.rs","top_k":3,"include_source":true}
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0",
+            "id":4,
+            "method":"tools/call",
+            "params":{
+                "name":"get_semantic_drift",
+                "arguments":{"top":3}
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0",
+            "id":5,
+            "method":"tools/call",
+            "params":{
+                "name":"trace_symbols",
+                "arguments":{"symbol":"validate_core_token","hops":1,"include_source":true}
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0",
+            "id":6,
+            "method":"tools/call",
+            "params":{
+                "name":"trace_symbols",
+                "arguments":{"symbol":"validate_core_token","hops":1,"include_source":true,"full_body":true,"max_tokens":10000}
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0",
+            "id":7,
+            "method":"tools/call",
+            "params":{
+                "name":"trace_symbols",
+                "arguments":{"symbol":"validate_core_token","hops":1,"max_tokens":250}
+            }
+        }),
+    ];
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for r in &requests {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 7);
+
+    // Check tools/list query_structural_sql description contains exact view DDLs
+    let tools = lines[1]["result"]["tools"].as_array().unwrap();
+    let sql_tool = tools
+        .iter()
+        .find(|t| t["name"] == "query_structural_sql")
+        .unwrap();
+    let sql_desc = sql_tool["description"].as_str().unwrap();
+    assert!(sql_desc.contains("v_symbols(path, language, blob_oid, symbol_name, kind"));
+    assert!(sql_desc.contains("v_edges(path, language, blob_oid, src_symbol"));
+    assert!(sql_desc.contains("v_imports(path, language, blob_oid, import_target)"));
+    assert!(sql_desc.contains("v_parsed_blobs(path, blob_oid, language, had_errors)"));
+
+    // Check query_semantic_graph fuses 1-hop callers & covering_tests + trims >60L body
+    let q_txt = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
+    let q_val: Value = serde_json::from_str(q_txt).unwrap();
+    let hit0 = q_val["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["symbol_name"] == "validate_core_token")
+        .unwrap();
+    assert!(!hit0["callers"].as_array().unwrap().is_empty());
+    assert!(!hit0["covering_tests"].as_array().unwrap().is_empty());
+    let trimmed_src = hit0["source"].as_str().unwrap();
+    assert!(trimmed_src.contains("lines omitted"));
+    assert!(trimmed_src.contains("Validates token integrity."));
+
+    // Check get_semantic_drift fuses 1-hop direct_callers & covering_tests
+    let d_txt = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
+    let d_val: Value = serde_json::from_str(d_txt).unwrap();
+    let d_entry = d_val["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["symbol_name"] == "validate_core_token")
+        .unwrap();
+    assert!(!d_entry["direct_callers"].as_array().unwrap().is_empty());
+    assert!(!d_entry["covering_tests"].as_array().unwrap().is_empty());
+
+    // Check trace_symbols caller cap (15), centrality ranking (dirty_caller first, caller_05 second), and trimmed source
+    let t_txt = lines[4]["result"]["content"][0]["text"].as_str().unwrap();
+    let t_val: Value = serde_json::from_str(t_txt).unwrap();
+    assert_eq!(t_val["truncated"], true);
+    assert!(t_val["total_callers"].as_u64().unwrap() >= 19);
+    let callers = t_val["upstream_callers"].as_array().unwrap();
+    assert_eq!(callers.len(), 15);
+    assert_eq!(callers[0]["symbol_name"], "dirty_caller");
+    assert_eq!(callers[1]["symbol_name"], "caller_05");
+    assert!(t_val["target_symbols"][0]["source"]
+        .as_str()
+        .unwrap()
+        .contains("lines omitted"));
+
+    // Check full_body=true returns complete >60L body without omission marker
+    let tf_txt = lines[5]["result"]["content"][0]["text"].as_str().unwrap();
+    let tf_val: Value = serde_json::from_str(tf_txt).unwrap();
+    let full_src = tf_val["target_symbols"][0]["source"].as_str().unwrap();
+    assert!(!full_src.contains("lines omitted"));
+    assert!(full_src.contains("let step_40"));
+
+    // Check max_tokens=250 enforces strict token budget on serialized output
+    let tb_txt = lines[6]["result"]["content"][0]["text"].as_str().unwrap();
+    let tb_val: Value = serde_json::from_str(tb_txt).unwrap();
+    assert_eq!(tb_val["truncated"], true);
+    assert!(tb_txt.len().div_ceil(4) <= 250);
+}
+
+#[test]
+fn literal_regex_query_and_strict_hook_smart_redirect() {
+    let dir = init_repo();
+    commit_file(
+        dir.path(),
+        "src/config.rs",
+        b"pub fn database_url() -> String {\n    std::env::var(\"DATABASE_URL\").unwrap_or_default()\n}\n",
+        "init",
+    );
+    commit_file(
+        dir.path(),
+        ".env.example",
+        b"DATABASE_URL=postgres://localhost/lattice\n",
+        "env",
+    );
+
+    let bin = env!("CARGO_BIN_EXE_lattice");
+    let lit = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "query",
+            "--literal",
+            "DATABASE_URL",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(lit.status.success(), "{}", String::from_utf8_lossy(&lit.stderr));
+    let lj: Value = serde_json::from_slice(&lit.stdout).unwrap();
+    assert_eq!(lj["retrieval_mode"], "literal");
+    let res = lj["results"].as_array().unwrap();
+    assert!(res.iter().any(|r| {
+        r["path"] == "src/config.rs"
+            && r["symbol_name"] == "database_url"
+            && r["kind"] == "function"
+            && r["start_line"] == 2
+    }));
+    assert!(res.iter().any(|r| {
+        r["path"] == ".env.example"
+            && r["symbol_name"] == "(top-level)"
+            && r["line_text"]
+                .as_str()
+                .unwrap()
+                .contains("postgres://localhost")
+    }));
+
+    let rx = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "query",
+            "--regex",
+            "postgres://[a-z]+/",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(rx.status.success());
+    let rj: Value = serde_json::from_slice(&rx.stdout).unwrap();
+    assert_eq!(rj["retrieval_mode"], "regex");
+    assert_eq!(rj["results"][0]["path"], ".env.example");
+
+    // Verify --strict PreToolUse hook suggests exact `lat query --literal` replacement
+    let pid = format!("{}", 910_000 + std::process::id() % 50_000);
+    let mut child = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "hook", "pre-tool-use"])
+        .env("LATTICE_SESSION_PID", &pid)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let payload = json!({
+        "tool_name": "Grep",
+        "tool_input": { "pattern": "DATABASE_URL", "path": "src/" },
+        "cwd": dir.path()
+    });
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let hook_out = child.wait_with_output().unwrap();
+    assert!(hook_out.status.success());
+    let hv: Value = serde_json::from_slice(&hook_out.stdout).unwrap();
+    assert_eq!(hv["hookSpecificOutput"]["permissionDecision"], "deny");
+    let reason = hv["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        reason.contains("lat query --literal \"DATABASE_URL\" --path src/"),
+        "expected smart redirect in reason, got: {reason}"
+    );
+}
+
+#[test]
+fn cross_boundary_contract_edges_check_and_dirty_micro_cache() {
+    let dir = init_repo();
+    commit_file(
+        dir.path(),
+        "api/routes.py",
+        br#"
+import os
+
+def read_secret():
+    return os.getenv("JWT_SECRET")
+
+@app.post("/api/orders")
+def create_order(db):
+    db.execute("INSERT INTO orders (id) VALUES (1)")
+    return read_secret()
+
+def client_submit():
+    return requests.post("/api/orders")
+"#,
+        "api",
+    );
+    commit_file(
+        dir.path(),
+        "src/core.rs",
+        br#"
+pub fn core_hub(x: i32) -> i32 { x * 2 }
+pub fn c1(x: i32) -> i32 { core_hub(x) }
+pub fn c2(x: i32) -> i32 { core_hub(x) }
+pub fn c3(x: i32) -> i32 { core_hub(x) }
+pub fn c4(x: i32) -> i32 { core_hub(x) }
+pub fn c5(x: i32) -> i32 { core_hub(x) }
+"#,
+        "core",
+    );
+
+    let bin = env!("CARGO_BIN_EXE_lattice");
+
+    // 1. Verify contract edges in `v_edges` & `lat trace`
+    let sql_out = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "query",
+            "--raw",
+            "SELECT src_symbol, dst_symbol, edge_kind FROM v_edges WHERE edge_kind IN ('reads_env','exposes_route','calls_route','queries_table') ORDER BY edge_kind, src_symbol",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(sql_out.status.success());
+    let rows: Vec<Value> = serde_json::from_slice(&sql_out.stdout).unwrap();
+    assert!(rows.iter().any(|r| r["edge_kind"] == "reads_env" && r["dst_symbol"] == "env:JWT_SECRET"));
+    assert!(rows.iter().any(|r| r["edge_kind"] == "exposes_route" && r["dst_symbol"] == "route:POST /api/orders"));
+    assert!(rows.iter().any(|r| r["edge_kind"] == "calls_route" && r["dst_symbol"] == "route:POST /api/orders"));
+    assert!(rows.iter().any(|r| r["edge_kind"] == "queries_table" && r["dst_symbol"] == "table:orders"));
+
+    let tr_out = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "trace",
+            "create_order",
+            "--hops",
+            "2",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(tr_out.status.success());
+    let tr: Value = serde_json::from_slice(&tr_out.stdout).unwrap();
+    let cfg = tr["config_links"].as_array().unwrap();
+    assert!(cfg.iter().any(|c| c["edge_kind"] == "exposes_route" && c["symbol_name"] == "route:POST /api/orders"));
+    assert!(cfg.iter().any(|c| c["edge_kind"] == "queries_table" && c["symbol_name"] == "table:orders"));
+    assert!(cfg.iter().any(|c| c["edge_kind"] == "reads_env" && c["symbol_name"] == "env:JWT_SECRET"));
+    assert!(cfg.iter().any(|c| c["edge_kind"] == "calls_route" && c["symbol_name"] == "client_submit"));
+
+    // 2. Dirty `core_hub` in worktree -> `lat check --fail-on-risk` flags it (untested + >= 5 callers)
+    fs::write(
+        dir.path().join("src/core.rs"),
+        br#"
+pub fn core_hub(x: i32) -> i32 { if x == 0 { return -1; } x * 3 + 7 }
+pub fn c1(x: i32) -> i32 { core_hub(x) }
+pub fn c2(x: i32) -> i32 { core_hub(x) }
+pub fn c3(x: i32) -> i32 { core_hub(x) }
+pub fn c4(x: i32) -> i32 { core_hub(x) }
+pub fn c5(x: i32) -> i32 { core_hub(x) }
+"#,
+    )
+    .unwrap();
+
+    let check_out = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "check",
+            "--min-drift",
+            "0.01",
+            "--min-callers",
+            "5",
+            "--fail-on-risk",
+            "--json",
+        ])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .unwrap();
+    assert!(!check_out.status.success(), "lat check --fail-on-risk should exit non-zero");
+    let cj: Value = serde_json::from_slice(&check_out.stdout).unwrap();
+    assert_eq!(cj["passed"], false);
+    let flagged = cj["risky_entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["symbol_name"] == "core_hub")
+        .unwrap();
+    let reasons = flagged["risk"]["reasons"].as_array().unwrap();
+    assert!(reasons.iter().any(|r| r.as_str().unwrap().contains("zero covering tests")));
+    assert!(reasons.iter().any(|r| r.as_str().unwrap().contains("transitive callers")));
+
+    // 3. Verify `dirty_blob_cache` hit on second dirty read & cleanup when committed
+    let q2 = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "query",
+            "core_hub",
+            "--json",
+        ])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .unwrap();
+    assert!(q2.status.success());
+    let q2j: Value = serde_json::from_slice(&q2.stdout).unwrap();
+    assert_eq!(q2j["blobs_parsed"], 0, "second dirty query must hit dirty_blob_cache");
+
+    let dirty_rows_before = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "query",
+            "--raw",
+            "SELECT COUNT(*) AS cnt FROM dirty_blob_cache",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let drb: Vec<Value> = serde_json::from_slice(&dirty_rows_before.stdout).unwrap();
+    assert!(drb[0]["cnt"].as_i64().unwrap() >= 1);
+
+    // Commit the dirty edit and run `lat index` -> dirty_blob_cache row is pruned
+    git(dir.path(), &["add", "src/core.rs"]);
+    git(dir.path(), &["commit", "-m", "commit core_hub"]);
+    let idx_out = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "index"])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .unwrap();
+    assert!(idx_out.status.success());
+
+    let dirty_rows_after = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "query",
+            "--raw",
+            "SELECT COUNT(*) AS cnt FROM dirty_blob_cache",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let dra: Vec<Value> = serde_json::from_slice(&dirty_rows_after.stdout).unwrap();
+    assert_eq!(dra[0]["cnt"].as_i64().unwrap(), 0);
+}
+
+#[test]
+fn outbound_url_extraction_trace_and_sql_including_dirty_worktree() {
+    let dir = init_repo();
+    commit_file(
+        dir.path(),
+        "src/billing.py",
+        br#"# Docs: https://docs.stripe.com/api
+XML_NS = "http://www.w3.org/2000/svg"
+STRIPE_ROOT = "https://api.stripe.com/v1"
+
+def charge_customer(cid):
+    return f"https://api.stripe.com/v1/customers/{cid}"
+
+def test_stripe_charge():
+    return "https://api.stripe.com/v1/customers/cus_123456"
+"#,
+        "initial py",
+    );
+    commit_file(
+        dir.path(),
+        "src/db.rs",
+        br#"pub const PRIMARY_DSN: &str = "postgres://svc:secret@db.internal:5432/billing";
+
+pub fn connect() -> &'static str {
+    PRIMARY_DSN
+}
+"#,
+        "initial rs",
+    );
+
+    let bin = env!("CARGO_BIN_EXE_lattice");
+
+    // 1. Bare host lookup: `lat trace api.stripe.com --json`
+    let tr_host = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "trace",
+            "api.stripe.com",
+            "--json",
+        ])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .output()
+        .unwrap();
+    assert!(
+        tr_host.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tr_host.stderr)
+    );
+    let trj: Value = serde_json::from_slice(&tr_host.stdout).unwrap();
+    let callers: Vec<&str> = trj["upstream_callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["symbol_name"].as_str())
+        .collect();
+    assert!(callers.contains(&"STRIPE_ROOT"), "callers: {:?}", callers);
+    assert!(
+        callers.contains(&"charge_customer"),
+        "callers: {:?}",
+        callers
+    );
+    let cov_tests: Vec<&str> = trj["covering_tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["symbol_name"].as_str())
+        .collect();
+    assert!(
+        cov_tests.contains(&"test_stripe_charge"),
+        "covering_tests: {:?}",
+        cov_tests
+    );
+
+    // 2. `url:` prefix & normalized full URL trace lookup
+    let tr_prefixed = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "trace",
+            "url:db.internal",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(tr_prefixed.status.success());
+    let tpj: Value = serde_json::from_slice(&tr_prefixed.stdout).unwrap();
+    assert!(tpj["upstream_callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["symbol_name"] == "PRIMARY_DSN"));
+
+    let tr_norm = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "trace",
+            "https://api.stripe.com/v1/customers/42",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(tr_norm.status.success());
+    let tnj: Value = serde_json::from_slice(&tr_norm.stdout).unwrap();
+    assert!(tnj["upstream_callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["symbol_name"] == "charge_customer"));
+
+    // 3. Function downstream dependencies include normalized `references_url`
+    let tr_fn = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "trace",
+            "charge_customer",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(tr_fn.status.success());
+    let tfj: Value = serde_json::from_slice(&tr_fn.stdout).unwrap();
+    assert!(tfj["downstream_callees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| {
+            c["edge_kind"] == "references_url"
+                && c["symbol_name"] == "https://api.stripe.com/v1/customers/{id}"
+        }));
+
+    // 4. Dirty worktree edit adds Slack webhook + check raw SQL & confidence + w3.org filter
+    fs::write(
+        dir.path().join("src/billing.py"),
+        br#"# Docs: https://docs.stripe.com/api
+XML_NS = "http://www.w3.org/2000/svg"
+STRIPE_ROOT = "https://api.stripe.com/v1"
+
+def charge_customer(cid):
+    return f"https://api.stripe.com/v1/customers/{cid}"
+
+def notify_ops():
+    return "https://hooks.slack.com/services/T11111/B22222"
+
+def test_stripe_charge():
+    return "https://api.stripe.com/v1/customers/cus_123456"
+"#,
+    )
+    .unwrap();
+
+    let tr_dirty = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "trace",
+            "hooks.slack.com",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(tr_dirty.status.success());
+    let tdj: Value = serde_json::from_slice(&tr_dirty.stdout).unwrap();
+    assert!(tdj["upstream_callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["symbol_name"] == "notify_ops" && c["is_dirty"] == true));
+
+    let raw_sql = Command::new(bin)
+        .args([
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "query",
+            "--raw",
+            "SELECT path, src_symbol, dst_symbol, confidence FROM v_edges WHERE edge_kind = 'references_url' ORDER BY dst_symbol",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(raw_sql.status.success());
+    let rows: Vec<Value> = serde_json::from_slice(&raw_sql.stdout).unwrap();
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r["dst_symbol"].as_str().unwrap_or("").contains("w3.org")),
+        "w3.org noise must be filtered: {:?}",
+        rows
+    );
+    let docs_row = rows
+        .iter()
+        .find(|r| r["dst_symbol"] == "https://docs.stripe.com/api")
+        .expect("comment doc URL row");
+    assert!((docs_row["confidence"].as_f64().unwrap() - 0.85).abs() < 1e-4);
+    let slack_row = rows
+        .iter()
+        .find(|r| r["dst_symbol"] == "https://hooks.slack.com/services/T11111/B22222")
+        .expect("dirty Slack webhook row");
+    assert!((slack_row["confidence"].as_f64().unwrap() - 1.0).abs() < 1e-4);
+
+    // 5. MCP `query_structural_sql` can query `references_url` in v_edges
+    let mut child = Command::new(bin)
+        .args(["--repo", dir.path().to_str().unwrap(), "mcp"])
+        .env("LATTICE_NO_LOCAL_MODEL", "1")
+        .env_remove("EMBEDDING_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let reqs = format!(
+        "{}\n{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "query_structural_sql",
+                "arguments": {
+                    "sql": "SELECT src_symbol, dst_symbol FROM v_edges WHERE edge_kind = 'references_url' AND dst_symbol LIKE '%hooks.slack.com%'"
+                }
+            }
+        })
+    );
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(reqs.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    let mcp_text = lines[1]["result"]["content"][0]["text"].as_str().unwrap();
+    let mcp_payload: Value = serde_json::from_str(mcp_text).unwrap();
+    assert!(mcp_payload["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["src_symbol"] == "notify_ops"));
 }

@@ -1,24 +1,22 @@
 #!/bin/sh
-# Install lattice (`lat`): prebuilt release binary by default, or build from source.
+# Install lattice (`lat`): prebuilt release binary by default (all 25 languages included), or build from source.
 #
 #   curl -fsSL https://raw.githubusercontent.com/A01Mlner/lattice/main/scripts/install.sh | sh
-#   curl -fsSL .../install.sh | sh -s -- --full        # all 25 languages
-#   ./scripts/install.sh --from-source [--full]        # build from a local checkout
+#   ./scripts/install.sh --from-source                 # build from a local checkout
 set -eu
 
 REPO="${LAT_REPO:-A01Mlner/lattice}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
-FULL=0
 MODE=release
 
 usage() {
   cat <<USAGE
 Usage: install.sh [--release | --from-source | --local] [--full] [--help]
 
-  --release       Download a prebuilt binary from GitHub Releases (default)
+  --release       Download a prebuilt binary from GitHub Releases (default; includes all 25 languages)
   --from-source   Build from the local Cargo checkout (needs cmake + libclang);
                   --local is an alias
-  --full          Install the all-languages build (25 extractors)
+  --full          Accepted for backwards compatibility (all 25 languages are now included by default)
   -h, --help      Show this help
 
 Environment:
@@ -31,7 +29,7 @@ for arg in "$@"; do
   case "$arg" in
     --release) MODE=release ;;
     --from-source|--local) MODE=source ;;
-    --full) FULL=1 ;;
+    --full) ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $arg" >&2; usage >&2; exit 2 ;;
   esac
@@ -44,9 +42,9 @@ Installed lattice and lat into $INSTALL_DIR
 (make sure it is on your PATH)
 
 Next steps:
-  lat model install bge-small    # local neural embeddings (optional)
-  lat init                       # index this repo
-  lat init-ai --always-on        # wire up AI coding agents
+  lat setup                                  # install embeddinggemma-2, index HEAD, configure AI agents
+  lat model install embeddinggemma-2         # or install only the default local GGUF model
+  lat status --no-ping                       # inspect repo coverage and active model
 NEXT
 }
 
@@ -54,11 +52,7 @@ if [ "$MODE" = source ]; then
   script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
   root=$(dirname "$script_dir")
   [ -f "$root/Cargo.toml" ] || { echo "error: no Cargo.toml found; --from-source needs a local checkout" >&2; exit 1; }
-  if [ "$FULL" = 1 ]; then
-    (cd "$root" && cargo build --release --features all-languages)
-  else
-    (cd "$root" && cargo build --release)
-  fi
+  (cd "$root" && cargo build --release)
   mkdir -p "$INSTALL_DIR"
   cp "$root/target/release/lattice" "$INSTALL_DIR/lattice"
   cp "$root/target/release/lattice" "$INSTALL_DIR/lat"
@@ -85,7 +79,6 @@ case "$target" in
 esac
 
 name=lattice
-[ "$FULL" = 1 ] && name=lattice-full
 archive="$name-$target.tar.gz"
 base="https://github.com/$REPO/releases/latest/download"
 

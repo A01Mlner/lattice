@@ -1,106 +1,99 @@
-# Lattice (`lat`) v0.9 Release Verification & Feature-Utilization Benchmark Report
+# Lattice (`lat`) v1.1.0 vs. v1.0.0 vs. `none` — 3-Arm Controlled Subagent Benchmark Report
 
-- **Date:** 2026-11-30
-- **Subagent Model:** `flash` across all 6 v0.9 benchmark runs
-- **Active Neural Embedder:** `bge-small` (`CompendiumLabs/bge-small-en-v1.5-gguf` `Q8_0`, CLS pooling, `256d` Matryoshka, `max_tokens = 512`, Metal via `LocalLlamaEmbedder`)
-- **Binary:** `/opt/homebrew/bin/lat` -> `/Users/a01milner/Documents/lattice/target/release/lattice` (`lattice 0.9.0`, `--features all-languages`, 25 extractors across 24 Tree-sitter grammar crates, `PRAGMA user_version = 5`)
-- **Previous Baseline Reports:** [`SUBAGENT_BENCHMARK_V8.md`](file:///Users/a01milner/Documents/lattice/SUBAGENT_BENCHMARK_V8.md), [`SUBAGENT_BENCHMARK_V7.md`](file:///Users/a01milner/Documents/lattice/SUBAGENT_BENCHMARK_V7.md), [`SUBAGENT_BENCHMARK_V6.md`](file:///Users/a01milner/Documents/lattice/SUBAGENT_BENCHMARK_V6.md)
-
----
-
-## 1. v0.9 Implementation & Verification Summary
-
-1. **`lat --version` / `-V` & `lat status` ([`src/cli.rs`](file:///Users/a01milner/Documents/lattice/src/cli.rs), [`src/drift.rs`](file:///Users/a01milner/Documents/lattice/src/drift.rs), [`src/git.rs`](file:///Users/a01milner/Documents/lattice/src/git.rs)):**
-   - `lat --version` and `lat -V` print `lattice 0.9.0` (`Cargo.toml` bumped to `0.9.0`; MCP `initialize` reports `serverInfo.version = "0.9.0"`).
-   - `lat status` reports Git health (`branch`, `head_sha`, `dirty_files`, `.git/info/exclude`, `post-commit` & `post-checkout` hooks), per-language counts, parsed blobs, symbol & `blob_edges` totals, `.lattice/index.db` size, `(model_id, dims)` embedding coverage %, active backend (`backend_detail()`), and live 1-phrase embedding ping without mutating or creating `.lattice/index.db` on uninitialized repos.
-   - Verified in this repository (`HEAD` `39e2d35`): `73` files (`66` unique parsed blobs, `863` symbols, `3,010` edges), **851/851 (100.0%)** embeddings on `LocalLlamaEmbedder (bge-small, dims=256, detail=metal (model.gguf))`, ping **healthy (92.12 ms)**.
-2. **GitHub Copilot Support in `lat init-ai` ([`src/init_ai.rs`](file:///Users/a01milner/Documents/lattice/src/init_ai.rs)):**
-   - `--tools all` now includes `agents,claude,codex,copilot,cursor,gemini`.
-   - Added [`SKILL.md`](file:///Users/a01milner/Documents/lattice/.github/skills/lattice/SKILL.md), [`copilot-instructions.md`](file:///Users/a01milner/Documents/lattice/.github/copilot-instructions.md), and [`mcp.json`](file:///Users/a01milner/Documents/lattice/.vscode/mcp.json) (`servers.lattice` with `"type": "stdio"`), plus `"type": "local"` on [`.mcp.json`](file:///Users/a01milner/Documents/lattice/.mcp.json) (and optional `.github/mcp.json` when present).
-   - Re-running `lat init-ai --json` returned `status: "unchanged"` across all **10** generated targets.
-3. **`lat map`, Unified `lat trace <symbol> [to_symbol]`, Inline Source & Universal `--worktree` ([`src/drift.rs`](file:///Users/a01milner/Documents/lattice/src/drift.rs), [`src/mcp.rs`](file:///Users/a01milner/Documents/lattice/src/mcp.rs)):**
-   - `lat map` (`get_repo_overview`) summarizes scope, languages, top modules, hub symbols, entrypoints, and largest untested production functions.
-   - `lat trace` (`trace_symbols`) unifies 1-arg radial blast radius (`lat blast` kept as hidden Clap alias; `get_symbol_blast_radius` kept for MCP backwards compatibility) and 2-arg shortest directed BFS execution paths across `blob_edges` + `file_imports`.
-   - Added `--include-source` (`--max-tokens 4000`), `--path`, `--kind`, and universal `--worktree` / `--no-worktree` in-memory `TreeSnapshot` overlay (including untracked files via `git status --porcelain=v1 -z --untracked-files=all` and `gix` SHA-1 hashing without polluting SQLite).
-4. **Automated Test Suites & Feature Matrix:**
-   - `cargo test` (default features): **11** unit tests + **22** integration tests passed, **0** failed.
-   - `cargo test --features all-languages`: **11** unit tests + **27** integration tests passed, **0** failed.
-   - `cargo check --no-default-features`, `--features lang-infra`, and `--features lang-web`: all passed with **0** errors.
+- **Date:** 2026-12-01
+- **Subagent Model:** `flash` across all 18 runs (`6` tasks × `3` arms)
+- **Repository Under Test:** `/Users/a01milner/Documents/lattice` (`69` supported files, `906` symbols on dirty worktree, `3,918` edges in `v1.1.0`)
+- **Archived v1.0.0 / v0.9 Baseline Reports:** [`benchmarks/archive/SUBAGENT_BENCHMARK_V1_0.md`](benchmarks/archive/SUBAGENT_BENCHMARK_V1_0.md), [`benchmarks/archive/SUBAGENT_BENCHMARK_V8.md`](benchmarks/archive/SUBAGENT_BENCHMARK_V8.md)
 
 ---
 
-## 2. v0.9 Feature-Utilization & Utility Benchmark Design
+## 1. Experimental Setup & Isolation
 
-To evaluate which v0.9 capabilities `flash` coding agents **organically** choose to invoke (without any CLI flags or subcommands hinted in the task prompts) and measure speed/token impact versus [`SUBAGENT_BENCHMARK_V8.md`](file:///Users/a01milner/Documents/lattice/SUBAGENT_BENCHMARK_V8.md), we tested **6 tasks** across **3 isolated repositories** under `/tmp/lattice-bench-v9/`:
+| Arm | Binary & Model | Workspace State | Isolation Controls |
+|---|---|---|---|
+| **Arm A (`none`)** | No `lattice` binary | `arm-a-clean`, `arm-a-dirty` | All `SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `.cursor/`, `.vscode/` stripped & committed; `0` `lat` invocations verified across all 6 transcripts |
+| **Arm B (`v1.0.0`)** | `/tmp/lattice-v100-bin` (`lattice 1.0.0`, `bge-small` Q8_0 384d, `v1.0.0` `SKILL.md`) | `arm-b-clean`, `arm-b-dirty` | Isolated `LATTICE_MODELS_DIR` (`bge-small` active); no `include_trace` fusion, `max_tokens=2500`, `lat check`, `--literal`, `references_url`, or `dirty_blob_cache` |
+| **Arm C (`v1.1.0`)** | `./target/release/lattice` (`lattice 1.1.0`, `embeddinggemma-2` UD-Q4_K_XL 256d MRL + `CodeRetrieval` prefixes, `v1.1.0` `SKILL.md`) | `arm-c-clean`, `arm-c-dirty` | Isolated `LATTICE_MODELS_DIR` (`embeddinggemma-2` active); full `v1.1.0` CLI/graph features enabled |
 
-- **`ripgrep-pre3630`** (`4a51093`, warmed via `lat init --no-hooks` + `lat init-ai --force`: `152` parsed blobs, `4,004` symbols committed): **Task 1** (Architectural Onboarding) and **Task 2** (Bug Localization — identical prompt to v0.8 Task 2).
-- **`lattice-clean`** (`39e2d35`, warmed: `73` files, `893` committed index symbols): **Task 3** (Refactor Blast Radius for `ExtractedSymbol` — identical prompt to v0.8 Task 3), **Task 4** (Cross-Module Call-Chain Tracing), and **Task 6** (Cross-Module Fan-In & Untested Hotspot Audit — extending v0.8 Task 5).
-- **`lattice-dirty`** (warmed at `39e2d35`, then dirtied with a behavioral edit to `src/drift.rs::estimate_tokens`, pure formatting/comment churn in `src/store.rs::FlatQuantizedVectors::contains_key`, and untracked `src/worktree_probe.rs::verify_worktree_health`): **Task 5** (Uncommitted Working-Tree Audit & Impact Analysis).
-
-All 6 transcripts were audited programmatically: **0** reads or commands outside the assigned target directory, and **0** `git log` / `git show` / `git diff` commands in Task 2.
-
----
-
-## 3. Organic v0.9 Feature Adoption Matrix (Zero Prompt Hints)
-
-Each cell shows `<subcommand or flag invocations>` across the 6 tasks (`lat` shell turns may chain multiple subcommands):
-
-| Feature | T1 (Onboard) | T2 (BugLoc) | T3 (Refactor) | T4 (CallChain) | T5 (Worktree) | T6 (FanIn+Hotspot) | Tasks Adopting |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `lat map` | `1` | `1` | `0` | `0` | `0` | `1` | **3 / 6 (50%)** |
-| `lat status` | `1` | `0` | `0` | `0` | `0` | `0` | **1 / 6 (17%)** |
-| `lat query` (semantic) | `0` | `2` | `0` | `0` | `0` | `0` | **1 / 6 (17%)** |
-| `lat query --raw` | `8` | `0` | `0` | `0` | `0` | `9` | **2 / 6 (33%)** |
-| `lat trace <sym>` (1-arg) | `3` | `1` | `5` | `0` | `4` | `4` | **5 / 6 (83%)** |
-| `lat trace <from> <to>` (2-arg) | `0` | `0` | `0` | `2` | `0` | `0` | **1 / 6 (17%, 100% of path tasks)** |
-| `lat drift` (no args / auto-worktree) | `0` | `0` | `0` | `0` | `3` | `0` | **1 / 6 (17%, 100% of drift tasks)** |
-| `--include-source` | `0` | `3` | `0` | `2` | `2` | `0` | **3 / 6 (50%)** |
-| `--path` / `--kind` | `0` | `2` / `1` | `0` | `0` | `0` | `0` | **1 / 6 (17%)** |
-| `--no-worktree` (clean `HEAD`) | `0` | `0` | `0` | `0` | `0` | `14` | **1 / 6 (17%)** |
-| Legacy `lat blast` / `lat help` | `0` / `0` | `0` / `0` | `0` / `0` | `0` / `0` | `0` / `0` | `0` / `0` | **0 / 6 (0%)** |
-
-> Key adoption signal: `flash` used `lat trace` cleanly in **all 6 tasks** (1-arg radial in 5, 2-arg path in T4) with **0** `lat blast` calls and **0** `lat help` calls, and selected the right v0.9 primitive first (`lat map` on T1/T6, `lat query --include-source --path` on T2, `lat trace <from> <to>` on T4, zero-arg `lat drift` on T5).
+### Deterministic 8-File Dirty-Worktree Patchset (`arm-*-dirty`)
+Applied identically to `arm-a-dirty`, `arm-b-dirty`, and `arm-c-dirty`:
+1. **Behavioral edit WITH covering tests:** `src/embed.rs::cosine_similarity_i8` (added empty-slice / non-finite-scale guard; 1 direct unit test + 7 hop-2 integration tests).
+2. **Behavioral edit WITHOUT covering tests (`>= 5` callers):** `src/ast/common.rs::compact_ws` (added control-character filtering loop; 19+ direct callers, `0` covering tests within 3 hops).
+3. **4 formatting / comment-only edits (`0.0` AST drift):** top-of-file comments in `src/cli.rs`, `src/mcp.rs`, `src/drift/query.rs`, `src/drift/status.rs`.
+4. **2 config / URL edits:** `[package.metadata.bench]` (`model_url = "https://huggingface.co/unsloth/embeddinggemma-2-GGUF"`) in `Cargo.toml`, and `LATTICE_NO_LOCAL_MODEL: "1"` under `env:` in `.github/workflows/ci.yml`.
 
 ---
 
-## 4. Per-Task Performance & Token Results (All 6 Tasks)
+## 2. Aggregate 3-Arm Comparison (All 6 Tasks Combined)
 
-> Tool counts match [`SUBAGENT_BENCHMARK_V8.md`](file:///Users/a01milner/Documents/lattice/SUBAGENT_BENCHMARK_V8.md) methodology: `tools = run_command + read_file + send_message` (where chained `run_command`s executing `lat ... && rg ...` or multiple `lat` commands count as one `lat` tool turn).
-
-| Task | Category & Repo | Wall (s) | Tools (`lat` / `read` / `grep` / `git` / `sh`) | Context Bytes / Lines | LLM Non-Cached Input Tok | Cache-Read Tok | Output Tok | Score |
-|---|---|---:|---|---|---:|---:|---:|---:|
-| **T1** | Architectural Onboarding (`ripgrep-pre3630`) | `61.0` | `18` (`8` / `9` / `0` / `0` / `0`) | `46,038 B` / `547 L` | `47,126` | `223,252` | `9,128` | `2 / 2` |
-| **T2** | Bug Localization (`ripgrep-pre3630`) | `140.0` | `27` (`4` / `12` / `9` / `0` / `1`) | `137,697 B` / `3,022 L` | `86,922` | `739,783` | `25,658` | `2 / 2` |
-| **T3** | Refactor Blast Radius (`lattice-clean`) | `102.0` | `50` (`3` / `34` / `10` / `0` / `2`) | `359,046 B` / `7,704 L` | `154,812` | `1,189,906` | `15,601` | `2 / 2` |
-| **T4** | Call-Chain Tracing (`lattice-clean`) | `43.0` | `22` (`2` / `17` / `2` / `0` / `0`) | `91,446 B` / `1,770 L` | `47,873` | `197,687` | `7,874` | `2 / 2` |
-| **T5** | Dirty Worktree Audit (`lattice-dirty`) | `31.0` | `8` (`4` / **`0`** / `1` / `1` / `1`) | `22,955 B` / `287 L` | `25,852` | `77,206` | `4,305` | `2 / 2` |
-| **T6** | Fan-In & Untested Hotspots (`lattice-clean`) | `61.0` | `16` (`12` / `1` / `2` / `0` / `0`) | `63,044 B` / `221 L` | `41,895` | `134,137` | `10,532` | `2 / 2` |
-| **Total** | **All 6 Tasks** | **`438.0`** | **`141` (`33` / `73` / `24` / `1` / `4`)** | **`720,226 B` / `13,551 L`** | **`404,480`** | **`2,561,971`** | **`73,098`** | **`12 / 12`** |
-
----
-
-## 5. Direct v0.8 (Arm C) vs v0.9 Comparison (Tasks 2, 3, and 6)
-
-Comparing identical `flash` model runs using [`SUBAGENT_BENCHMARK_V8.md`](file:///Users/a01milner/Documents/lattice/SUBAGENT_BENCHMARK_V8.md) Arm C baselines (note: v0.9 T3 ran on the larger v0.9 codebase with `Map*`/`Trace*`/`Status*` structs added, and v0.9 T6 added an extra untested-hotspots requirement on top of v0.8 T5):
-
-| Task | Metric | v0.8 Arm C | v0.9 (`bench-v9-skill`) | Delta (v0.9 vs v0.8) | v0.9 Features Driving Delta |
-|---|---|---:|---:|---:|---|
-| **T2 (Bug Localization)** | Wall-clock time | `165.0 s` | **`140.0 s`** | **-15.2%** (`1.18x` faster) | `lat map` + `lat query --include-source --path` + `lat trace --include-source` |
-| **T2 (Bug Localization)** | Total tool calls / `read_file` | `45` (`22` read) | **`27` (`12` read)** | **-40.0% tools / -45.5% reads** | Inline source bodies eliminated 10 follow-up `read_file` turns |
-| **T2 (Bug Localization)** | Non-cached / Cache-read tok | `96,977` / `861,230` | **`86,922` / `739,783`** | **-10.4% / -14.1%** | Scoped `--path crates/printer` + `--kind function,method` |
-| **T3 (Refactor Impact)** | Wall-clock time | `110.0 s` | **`102.0 s`** | **-7.3%** | `lat trace` unified callers/callees/impls/tests in 3 shell turns (vs 7 `lat` turns in v0.8) |
-| **T3 (Refactor Impact)** | Non-cached / Cache-read tok | `133,853` / `1,479,624` | `154,812` / **`1,189,906`** | +15.7% / **-19.6%** | Cache-read tokens dropped `-289,718`; v0.9 had larger `drift.rs` (`+Map`/`Trace`/`Status`) |
-| **T6 (Fan-In + Hotspots)** | Wall-clock time | `71.0 s` | **`61.0 s`** | **-14.1%** | `lat map` + `lat query --raw` + `lat trace` solved fan-in **and** extra untested-hotspot audit |
-| **T6 (Fan-In + Hotspots)** | `read_file` / Context lines | `6` read / `428 L` | **`1` read / `221 L`** | **-83.3% reads / -48.4% lines** | `--no-worktree` kept `HEAD` exact; `lat map` surfaced untested hotspots in `< 15 ms` |
-| **T6 (Fan-In + Hotspots)** | Non-cached / Cache-read tok | `41,659` / `180,295` | `41,895` / **`134,137`** | +0.6% / **-25.6%** | Added untested-hotspot audit at essentially flat input tokens |
+| Metric | Arm A (`none`) | Arm B (`v1.0.0`) | Arm C (`v1.1.0`) | Delta (`C vs A`) | Delta (`C vs B`) |
+|---|---:|---:|---:|---:|---:|
+| **Accuracy Score** | `11 / 12` | **`12 / 12`** | **`12 / 12`** | **+1** | `0` |
+| **Total Wall-Clock Time** | `663.0 s` | **`376.0 s`** | `469.0 s` | **-29.3%** (`1.41x` faster) | +24.7% |
+| **Total Tool Calls** | `262` | **`139`** | `150` | **-42.7%** | +7.9% |
+| **Standard `read_file` Calls** | `198` | `77` | **`74`** | **-62.6%** | **-3.9%** |
+| **`lat` CLI Calls** | `0` | `42` | `59` | — | +40.5% |
+| **Context Bytes Returned** | `860.6 KB` | **`518.1 KB`** | `586.2 KB` | **-31.9%** | +13.1% |
+| **Non-Cached LLM Input Tokens** | `621,272` | **`414,786`** | `436,366` | **-29.8%** | +5.2% |
+| **Total LLM Input Tokens (incl. Cache)** | `7,688,813` | **`3,267,936`** | `3,745,376` | **-51.3%** | +14.6% |
+| **LLM Output Tokens** | `100,160` | **`51,339`** | `62,977` | **-37.1%** | +22.7% |
 
 ---
 
-## 6. Key Empirical Takeaways
+## 3. Per-Task Breakdown (6 Tasks × 3 Arms = 18 Runs)
 
-1. **Targeted Feature Adoption Worked Without Explicit Prompting:**
-   - **T5 (`lattice-dirty`)** completed a full uncommitted worktree behavioral-vs-formatting classification plus 1-hop caller/callee impact analysis in **`31.0 s`** with **`0` `read_file` calls** (`25,852` non-cached input tokens, `287` context lines) by combining zero-arg `lat drift` with `lat trace --include-source`.
-   - **T4 (`lattice-clean` path tracing)** solved both multi-hop execution chains (`cli::run -> Store::put_parsed_blobs_batch` in 3 hops and `handle_tool_call -> parse_blob_thread_local_with_path` in 4 hops) in **`43.0 s`** using 2-arg `lat trace <from> <to> --include-source --json`.
-   - **T2 (`ripgrep-pre3630` bug localization)** showed the biggest direct v0.8-to-v0.9 jump: **`--include-source`** + **`--path`/`--kind`** cut total tool calls by **40.0%** (`45` -> `27`), `read_file` calls by **45.5%** (`22` -> `12`), wall time by **15.2%**, and non-cached input tokens by **10.4%**.
-2. **Remaining Optimization Opportunity (Observed in T3 & T4):**
-   - T3 (`lattice-clean` refactor impact) used `lat trace` **without** `--include-source`, falling back to `34` `read_file` calls (`359 KB`), whereas T2/T4/T5 used `--include-source` (`<= 17` reads, `0` reads on T5). Even on T4, after `lat trace <from> <to> --include-source` returned exact hop bodies, the subagent still opened `17` `read_file` spans to double-check equal-length sibling branches. Ensuring `--include-source` stays crisp for multi-symbol audits (and noting when sibling-branch verification isn't needed) can trim `read_file` turns further.
+### Task 1 — Semantic Concept Discovery + 1-Hop Impact (`clean`)
+| Arm | Wall (s) | Tools (`read` / `cmd` / `lat`) | Context (KB) | Non-Cached In | Total Input | Output Tok | Score |
+|---|---:|---|---:|---:|---:|---:|---:|
+| **Arm A (`none`)** | `75.0` | `30` (`25` / `5` / `0`) | `167.4` | `98,637` | `767,684` | `9,969` | `2 / 2` |
+| **Arm B (`v1.0.0`)** | **`60.0`** | **`29`** (`15` / `14` / `9`) | **`151.4`** | **`86,111`** | **`683,407`** | **`7,052`** | `2 / 2` |
+| **Arm C (`v1.1.0`)** | `84.0` | `43` (`23` / `20` / `16`) | `179.6` | `98,204` | `937,416` | `11,224` | `2 / 2` |
+
+### Task 2 — Dirty-Worktree Regression & Risk Audit (`dirty`)
+| Arm | Wall (s) | Tools (`read` / `cmd` / `lat`) | Context (KB) | Non-Cached In | Total Input | Output Tok | Score |
+|---|---:|---|---:|---:|---:|---:|---:|
+| **Arm A (`none`)** | `80.0` | `26` (`15` / `11` / `0`) | `90.8` | `81,025` | `756,170` | `11,082` | `2 / 2` |
+| **Arm B (`v1.0.0`)** | **`75.0`** | `26` (`12` / `14` / `11`) | `95.5` | `73,894` | `662,456` | **`9,603`** | `2 / 2` |
+| **Arm C (`v1.1.0`)** | `80.0` | **`17`** (**`5`** / `12` / `11`) | **`70.4`** | **`66,216`** | **`495,940`** | `10,393` | `2 / 2` |
+
+### Task 3 — Outbound URL & Cross-Boundary Contract Trace (`dirty`)
+| Arm | Wall (s) | Tools (`read` / `cmd` / `lat`) | Context (KB) | Non-Cached In | Total Input | Output Tok | Score |
+|---|---:|---|---:|---:|---:|---:|---:|
+| **Arm A (`none`)** | `109.0` | `57` (`50` / `7` / `0`) | `175.9` | `110,690` | `1,550,988` | **`12,982`** | `2 / 2` |
+| **Arm B (`v1.0.0`)** | `115.0` | `45` (`31` / `14` / `8`) | **`153.2`** | `100,606` | `1,156,029` | `15,715` | `2 / 2` |
+| **Arm C (`v1.1.0`)** | **`107.0`** | **`39`** (**`23`** / `16` / `13`) | `167.1` | **`96,891`** | **`916,714`** | `15,721` | `2 / 2` |
+
+### Task 4 — Non-AST Config & Literal String Search (`dirty`)
+| Arm | Wall (s) | Tools (`read` / `cmd` / `lat`) | Context (KB) | Non-Cached In | Total Input | Output Tok | Score |
+|---|---:|---|---:|---:|---:|---:|---:|
+| **Arm A (`none`)** | `57.0` | `26` (`19` / `7` / `0`) | `78.2` | `63,943` | `479,947` | `9,234` | `2 / 2` |
+| **Arm B (`v1.0.0`)** | **`54.0`** | **`14`** (`7` / `7` / `4`) | `56.8` | **`49,472`** | **`344,610`** | `8,590` | `2 / 2` |
+| **Arm C (`v1.1.0`)** | `55.0` | **`14`** (**`5`** / `9` / `7`) | **`56.3`** | `57,755` | `435,428` | **`7,714`** | `2 / 2` |
+
+### Task 5 — Structural Codebase Audit via SQL (`dirty`)
+| Arm | Wall (s) | Tools (`read` / `cmd` / `lat`) | Context (KB) | Non-Cached In | Total Input | Output Tok | Score |
+|---|---:|---|---:|---:|---:|---:|---:|
+| **Arm A (`none`)** | `236.0` | `68` (`45` / `23` / `0`) | `203.6` | `165,273` | `3,093,289` | `39,081` | `1 / 2` |
+| **Arm B (`v1.0.0`)** | **`30.0`** | `13` (**`5`** / `8` / `8`) | **`22.8`** | `59,858` | **`158,078`** | **`4,099`** | `2 / 2` |
+| **Arm C (`v1.1.0`)** | `46.0` | **`12`** (`7` / `5` / `5`) | `27.3` | **`43,870`** | `269,049` | `5,252` | `2 / 2` |
+
+### Task 6 — Multi-Hop Blast Radius Refactor Check (`clean`)
+| Arm | Wall (s) | Tools (`read` / `cmd` / `lat`) | Context (KB) | Non-Cached In | Total Input | Output Tok | Score |
+|---|---:|---|---:|---:|---:|---:|---:|
+| **Arm A (`none`)** | `106.0` | `55` (`44` / `11` / `0`) | `144.8` | `101,704` | `1,040,735` | `17,812` | `2 / 2` |
+| **Arm B (`v1.0.0`)** | **`42.0`** | **`12`** (**`7`** / `5` / `2`) | **`38.4`** | **`44,845`** | **`263,356`** | **`6,280`** | `2 / 2` |
+| **Arm C (`v1.1.0`)** | `97.0` | `25` (`11` / `14` / `7`) | `85.5` | `73,430` | `690,829` | `12,673` | `2 / 2` |
+
+---
+
+## 4. Key Empirical Takeaways
+
+1. **`lattice` (`v1.1.0`) vs. Baseline (`none`):**
+   - Cut **total LLM input tokens by `-51.3%`** (`7.69M` -> `3.75M`), **non-cached input tokens by `-29.8%`** (`621K` -> `436K`), **`read_file` calls by `-62.6%`** (`198` -> `74`), **total tool calls by `-42.7%`** (`262` -> `150`), and **wall-clock time by `-29.3%`** (`663 s` -> `469 s`, **`1.41x` faster**), while improving accuracy from `11/12` to **`12/12`** (Arm A's ad-hoc script undercounted Markdown/JSON symbols on Task 5: `871` vs. `906` exact).
+2. **Where `v1.1.0` Shines vs. `v1.0.0`:**
+   - **Dirty-Worktree Audit (Task 2):** `v1.1.0` cut `read_file` calls by **`-58.3%`** (`12` -> `5`), context bytes by **`-26.3%`** (`95.5 KB` -> `70.4 KB`), and total input tokens by **`-25.1%`** (`662K` -> `496K`).
+   - **Outbound URL & Contract Trace (Task 3):** `v1.1.0` cut `read_file` calls by **`-25.8%`** (`31` -> `23`) and total input tokens by **`-20.7%`** (`1.16M` -> `917K`).
+   - **SQL Codebase Audit (Task 5):** `v1.1.0` used the fewest non-cached input tokens (`43,870`, **`-26.7%`** vs `v1.0.0`, **`-73.5%`** vs `none`) and fewest total tools (`12` vs `68` in `none`).
+3. **Why `v1.0.0` (`bge-small`) Was Faster in Aggregate Wall-Clock (`376 s` vs `469 s`):**
+   - `bge-small` (384d) has `3.6x` lower warm query latency (`121.8 ms` vs `434.2 ms` for `embeddinggemma-2` 256d) and `3.1x` lower warm drift latency (`161.7 ms` vs `501.7 ms`).
+   - In CLI mode, the Arm C subagent also ran more `lat` verification calls on Tasks 1 and 6 (`16` vs `9` on T1; `7` vs `2` on T6), whereas `v1.1.0`'s `max_tokens=2500` compaction and fused 1-hop `include_trace` deliver their largest payload savings in **MCP mode** (`-70.9%` bytes on `query_semantic_graph`, see [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md)).

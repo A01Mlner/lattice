@@ -45,6 +45,40 @@ pub struct BlobWriteEntry {
     pub edges: Vec<ExtractedEdge>,
 }
 
+/// Compact symbol metadata stored in `dirty_blob_cache` for repeated worktree edits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirtyCachedSymbol {
+    pub symbol_name: String,
+    pub kind: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub raw_hash: String,
+    pub norm_hash: String,
+    pub is_test: bool,
+    #[serde(default)]
+    pub embed_text: String,
+}
+
+/// Serialized payload stored in `dirty_blob_cache.payload_json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirtyBlobPayload {
+    pub symbols: Vec<DirtyCachedSymbol>,
+    pub imports: Vec<String>,
+    pub edges: Vec<ExtractedEdge>,
+}
+
+/// Row persisted in `dirty_blob_cache` keyed by worktree-relative `path`.
+#[derive(Debug, Clone)]
+pub struct DirtyCacheRow {
+    pub path: String,
+    pub mtime_ns: i64,
+    pub byte_len: i64,
+    pub blob_oid: String,
+    pub language: String,
+    pub had_errors: bool,
+    pub payload_json: String,
+}
+
 /// Result of executing a read-only raw SQL query against `.lattice/index.db` + `TEMP.rev_files`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RawQueryResult {
@@ -232,17 +266,47 @@ impl Store {
             CREATE TABLE IF NOT EXISTS edge_indexed_blobs (
                 blob_oid BLOB PRIMARY KEY
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS dirty_blob_cache (
+                path TEXT PRIMARY KEY,
+                mtime_ns INTEGER NOT NULL,
+                byte_len INTEGER NOT NULL,
+                blob_oid BLOB NOT NULL,
+                language TEXT NOT NULL,
+                had_errors INTEGER NOT NULL DEFAULT 0,
+                payload_json TEXT NOT NULL
+            ) WITHOUT ROWID;
             CREATE TEMP TABLE IF NOT EXISTS _lat_keys (
                 k BLOB PRIMARY KEY
             ) WITHOUT ROWID;
             CREATE TEMP TABLE IF NOT EXISTS _lat_text_keys (
                 k TEXT PRIMARY KEY
-            ) WITHOUT ROWID;
-            PRAGMA user_version = 5;",
+            ) WITHOUT ROWID;",
         )
-        .context("failed to initialize lattice v0.7 SQLite schema")?;
+        .context("failed to initialize lattice v1.1 SQLite schema")?;
+
+        if !needs_recreate && matches!(user_version, 5 | 6) {
+            conn.execute_batch(
+                "DELETE FROM edge_indexed_blobs;
+                 DELETE FROM blob_edges;
+                 DELETE FROM dirty_blob_cache;",
+            )
+            .context("failed to refresh edge index on v5/v6 -> v7 migration")?;
+        }
+        conn.execute_batch("PRAGMA user_version = 7;")
+            .context("failed to set SQLite user_version = 7")?;
 
         Ok(Self { conn })
+    }
+
+    /// Read SQLite `PRAGMA user_version` in read-only mode without mutating the database.
+    pub fn read_user_version(db_path: &Path) -> Result<i64> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("failed to read SQLite version from {}", db_path.display()))?;
+        let ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+        Ok(ver)
     }
 
     /// Checkpoint the WAL into the main DB file once after bulk writes finish.
@@ -607,6 +671,9 @@ impl Store {
             let mut ins_edge_done = tx.prepare_cached(
                 "INSERT OR REPLACE INTO edge_indexed_blobs (blob_oid) VALUES (?)",
             )?;
+            let mut del_dirty = tx.prepare_cached(
+                "DELETE FROM dirty_blob_cache WHERE blob_oid = ?",
+            )?;
 
             for entry in entries {
                 let oid_bytes = encode_hex_or_raw(&entry.blob_oid);
@@ -616,6 +683,7 @@ impl Store {
                     if entry.had_errors { 1i64 } else { 0i64 },
                 ))?;
                 ins_edge_done.execute((&oid_bytes,))?;
+                del_dirty.execute((&oid_bytes,))?;
                 for sym in &entry.symbols {
                     let raw_h = encode_hex_or_raw(&sym.raw_hash);
                     let norm_h = encode_hex_or_raw(&sym.norm_hash);
@@ -647,6 +715,77 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Look up cached dirty-worktree AST parses keyed by worktree-relative `path`.
+    pub fn get_dirty_blob_cache(&self, paths: &[String]) -> Result<HashMap<String, DirtyCacheRow>> {
+        if paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.with_temp_text_keys(paths, |conn| {
+            let mut out = HashMap::new();
+            let mut stmt = conn.prepare_cached(
+                "SELECT d.path, d.mtime_ns, d.byte_len, d.blob_oid, d.language, d.had_errors, d.payload_json
+                 FROM dirty_blob_cache d
+                 JOIN temp._lat_text_keys k ON d.path = k.k",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let path: String = row.get(0)?;
+                let oid = decode_hex_or_raw(row.get_ref(3)?.as_blob()?);
+                out.insert(
+                    path.clone(),
+                    DirtyCacheRow {
+                        path,
+                        mtime_ns: row.get(1)?,
+                        byte_len: row.get(2)?,
+                        blob_oid: oid,
+                        language: row.get(4)?,
+                        had_errors: row.get::<_, i64>(5)? != 0,
+                        payload_json: row.get(6)?,
+                    },
+                );
+            }
+            Ok(out)
+        })
+    }
+
+    /// Persist dirty-worktree AST parse entries in `dirty_blob_cache`.
+    pub fn put_dirty_blob_cache_batch(&mut self, rows: &[DirtyCacheRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO dirty_blob_cache
+                 (path, mtime_ns, byte_len, blob_oid, language, had_errors, payload_json)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )?;
+            for r in rows {
+                let oid_bytes = encode_hex_or_raw(&r.blob_oid);
+                stmt.execute((
+                    &r.path,
+                    r.mtime_ns,
+                    r.byte_len,
+                    &oid_bytes,
+                    &r.language,
+                    if r.had_errors { 1i64 } else { 0i64 },
+                    &r.payload_json,
+                ))?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove `dirty_blob_cache` rows whose `blob_oid` has already been committed into `parsed_blobs`.
+    pub fn prune_committed_dirty_cache(&mut self) -> Result<usize> {
+        let deleted = self.conn.execute(
+            "DELETE FROM dirty_blob_cache WHERE blob_oid IN (SELECT blob_oid FROM parsed_blobs)",
+            [],
+        )?;
+        Ok(deleted)
     }
 
     /// Persist `i8`-quantized embedding vectors keyed by `(norm_hash, model_id, dims)` in a single transaction.
@@ -893,12 +1032,12 @@ impl Store {
              CREATE INDEX temp.idx_dirty_edge_dst ON dirty_edges (dst_symbol, edge_kind);
              CREATE INDEX temp.idx_dirty_imp_oid ON dirty_imports (blob_oid);
              CREATE TEMP VIEW v_parsed_blobs AS
-               SELECT rf.path, pb.language, pb.blob_oid, pb.had_errors
+               SELECT rf.path, pb.blob_oid, pb.language, pb.had_errors
                FROM temp.rev_files rf
                JOIN main.parsed_blobs pb ON pb.blob_oid = rf.blob_oid
                WHERE rf.blob_oid NOT IN (SELECT blob_oid FROM temp.dirty_parsed_blobs)
                UNION ALL
-               SELECT rf.path, dp.language, dp.blob_oid, dp.had_errors
+               SELECT rf.path, dp.blob_oid, dp.language, dp.had_errors
                FROM temp.rev_files rf
                JOIN temp.dirty_parsed_blobs dp ON dp.blob_oid = rf.blob_oid;
              CREATE TEMP VIEW v_symbols AS
@@ -1243,7 +1382,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 5);
+        assert_eq!(ver, 7);
 
         assert!(store
             .get_parsed_blob_set(std::slice::from_ref(&oid))
@@ -1293,5 +1432,61 @@ mod tests {
             .unwrap();
         assert_eq!(src_hits.len(), 1);
         assert_eq!(src_hits[0].dst_symbol, "target_fn");
+    }
+
+    #[test]
+    fn dirty_blob_cache_roundtrips_and_cleans_up_on_commit() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("index.db");
+        let mut store = Store::open(&db_path).unwrap();
+
+        let oid = "3333333333333333333333333333333333333333".to_string();
+        let payload = DirtyBlobPayload {
+            symbols: vec![DirtyCachedSymbol {
+                symbol_name: "dirty_fn".to_string(),
+                kind: "function".to_string(),
+                start_line: 1,
+                end_line: 3,
+                raw_hash: "a".repeat(64),
+                norm_hash: "b".repeat(64),
+                is_test: false,
+                embed_text: "fn dirty_fn() {}".to_string(),
+            }],
+            imports: vec!["std::fs".to_string()],
+            edges: Vec::new(),
+        };
+        store
+            .put_dirty_blob_cache_batch(&[DirtyCacheRow {
+                path: "src/dirty.rs".to_string(),
+                mtime_ns: 123_456_789,
+                byte_len: 42,
+                blob_oid: oid.clone(),
+                language: "rust".to_string(),
+                had_errors: false,
+                payload_json: serde_json::to_string(&payload).unwrap(),
+            }])
+            .unwrap();
+
+        let got = store
+            .get_dirty_blob_cache(&["src/dirty.rs".to_string()])
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got["src/dirty.rs"].blob_oid, oid);
+
+        // Committing the same blob_oid into parsed_blobs removes the dirty_blob_cache row
+        store
+            .put_parsed_blobs_batch(&[BlobWriteEntry {
+                blob_oid: oid,
+                language: "rust".to_string(),
+                had_errors: false,
+                symbols: Vec::new(),
+                imports: Vec::new(),
+                edges: Vec::new(),
+            }])
+            .unwrap();
+        let after = store
+            .get_dirty_blob_cache(&["src/dirty.rs".to_string()])
+            .unwrap();
+        assert!(after.is_empty());
     }
 }

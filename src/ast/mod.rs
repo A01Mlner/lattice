@@ -142,13 +142,18 @@ pub struct ExtractedSymbol {
     pub is_test: bool,
 }
 
-/// Typed edge relationship kind extracted from AST nodes.
+/// Typed edge relationship kind extracted from AST nodes and cross-boundary contracts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum EdgeKind {
     Calls,
     Implements,
     TestedBy,
     Configures,
+    ReadsEnv,
+    ExposesRoute,
+    CallsRoute,
+    QueriesTable,
+    ReferencesUrl,
 }
 
 impl EdgeKind {
@@ -158,6 +163,11 @@ impl EdgeKind {
             Self::Implements => "implements",
             Self::TestedBy => "tested_by",
             Self::Configures => "configures",
+            Self::ReadsEnv => "reads_env",
+            Self::ExposesRoute => "exposes_route",
+            Self::CallsRoute => "calls_route",
+            Self::QueriesTable => "queries_table",
+            Self::ReferencesUrl => "references_url",
         }
     }
 
@@ -167,8 +177,24 @@ impl EdgeKind {
             "implements" => Some(Self::Implements),
             "tested_by" => Some(Self::TestedBy),
             "configures" => Some(Self::Configures),
+            "reads_env" => Some(Self::ReadsEnv),
+            "exposes_route" => Some(Self::ExposesRoute),
+            "calls_route" => Some(Self::CallsRoute),
+            "queries_table" => Some(Self::QueriesTable),
+            "references_url" => Some(Self::ReferencesUrl),
             _ => None,
         }
+    }
+
+    pub const fn is_contract(self) -> bool {
+        matches!(
+            self,
+            Self::ReadsEnv
+                | Self::ExposesRoute
+                | Self::CallsRoute
+                | Self::QueriesTable
+                | Self::ReferencesUrl
+        )
     }
 }
 
@@ -210,7 +236,7 @@ impl PartialEq<str> for EdgeKind {
 }
 
 /// Typed intra-file/cross-file dependency edge extracted from AST nodes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtractedEdge {
     pub src_symbol: String,
     pub src_start_line: usize,
@@ -468,6 +494,19 @@ pub fn parse_with_extractor(
 
     let mut extracted = extractor.extract(&tree, bytes, path);
     extracted.had_errors = extracted.had_errors || std::str::from_utf8(bytes).is_err();
+    common::extract_contract_edges(
+        extractor.id(),
+        bytes,
+        &extracted.symbols,
+        &mut extracted.edges,
+    );
+    common::extract_url_edges(
+        &tree,
+        bytes,
+        path,
+        &extracted.symbols,
+        &mut extracted.edges,
+    );
     common::deduplicate_imports(&mut extracted.imports);
     common::deduplicate_edges(&mut extracted.edges);
     Ok(extracted)

@@ -8,6 +8,7 @@ use crate::embed::{cosine_similarity_i8, Embedder};
 use crate::git::{GitRepo, SourceChange, TreeBlob};
 use crate::store::{FlatQuantizedVectors, Store, StoredSymbol};
 
+use super::graph::{compute_batch_risk_traces, CompactEdgeRef};
 use super::pipeline::{embed_missing_incrementally, ensure_blobs_parsed, ensure_local_vectors};
 use super::{KindFilter, PathFilter};
 
@@ -22,6 +23,14 @@ pub enum DriftStatus {
     MovedAndModified,
     Added,
     Removed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriftRiskInfo {
+    pub flagged: bool,
+    pub reasons: Vec<String>,
+    pub covering_test_count: usize,
+    pub transitive_caller_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +56,12 @@ pub struct DriftEntry {
     pub old_norm_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_norm_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct_callers: Option<Vec<CompactEdgeRef>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub covering_tests: Option<Vec<CompactEdgeRef>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub risk: Option<DriftRiskInfo>,
 }
 
 impl DriftEntry {
@@ -82,6 +97,9 @@ impl DriftEntry {
             lines_removed,
             old_norm_hash: old.map(|o| o.sym.norm_hash.clone()),
             new_norm_hash: new.map(|n| n.sym.norm_hash.clone()),
+            direct_callers: None,
+            covering_tests: None,
+            risk: None,
         }
     }
 }
@@ -101,7 +119,7 @@ pub struct DriftReport {
     pub entries: Vec<DriftEntry>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct DriftOptions {
     pub rev_range: Option<String>,
     pub worktree: bool,
@@ -110,6 +128,61 @@ pub struct DriftOptions {
     pub kind: Option<String>,
     pub top: Option<usize>,
     pub no_tests: bool,
+    pub include_trace: bool,
+    pub risk: bool,
+    pub min_drift: f32,
+    pub min_callers: usize,
+}
+
+impl Default for DriftOptions {
+    fn default() -> Self {
+        Self {
+            rev_range: None,
+            worktree: false,
+            no_worktree: false,
+            path: None,
+            kind: None,
+            top: None,
+            no_tests: false,
+            include_trace: false,
+            risk: false,
+            min_drift: 0.15,
+            min_callers: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckOptions {
+    pub rev_range: Option<String>,
+    pub min_drift: f32,
+    pub min_callers: usize,
+    pub path: Option<String>,
+    pub kind: Option<String>,
+}
+
+impl Default for CheckOptions {
+    fn default() -> Self {
+        Self {
+            rev_range: None,
+            min_drift: 0.15,
+            min_callers: 5,
+            path: None,
+            kind: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckReport {
+    pub rev_a: String,
+    pub rev_b: String,
+    pub min_drift: f32,
+    pub min_callers: usize,
+    pub evaluated_entries: usize,
+    pub risky_count: usize,
+    pub passed: bool,
+    pub risky_entries: Vec<DriftEntry>,
 }
 
 #[derive(Debug, Clone)]
@@ -309,7 +382,7 @@ pub fn run_drift_with_filters(
         let all_norms: Vec<String> = norm_to_blob.keys().cloned().collect();
         let mut vecs = store.get_quantized_vectors(
             &all_norms,
-            embedder.model_id(),
+            &embedder.vector_cache_key(),
             embedder.configured_dims(),
         )?;
         let missing: Vec<String> = all_norms
@@ -647,6 +720,88 @@ pub fn run_drift_with_filters(
         entries.truncate(top.max(1));
     }
 
+    if (opts.include_trace || opts.risk) && !entries.is_empty() {
+        let is_wt = !opts.no_worktree && rev_b.eq_ignore_ascii_case("WORKTREE");
+        let (trace_rev, trace_wt, trace_nowt) = if is_wt {
+            (None, true, false)
+        } else {
+            (Some(rev_b.as_str()), false, true)
+        };
+        let trace_targets: Vec<(String, String, usize)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e.path.clone(),
+                    e.symbol_name.clone(),
+                    e.new_start_line.unwrap_or(0),
+                )
+            })
+            .collect();
+        let hops = if opts.risk { 2 } else { 1 };
+        let risk_traces = compute_batch_risk_traces(
+            repo,
+            store,
+            trace_rev,
+            trace_wt,
+            trace_nowt,
+            &trace_targets,
+            hops,
+            5,
+        )?;
+        let min_drift = if opts.min_drift <= 0.0 {
+            0.15
+        } else {
+            opts.min_drift
+        };
+        let min_callers = if opts.min_callers == 0 {
+            5
+        } else {
+            opts.min_callers
+        };
+        let mut prod_sym_is_test: HashMap<(&str, &str), bool> = HashMap::new();
+        for occ in &new_syms {
+            prod_sym_is_test.insert(
+                (occ.path.as_str(), occ.sym.symbol_name.as_str()),
+                occ.sym.is_test || is_test_path(&occ.path),
+            );
+        }
+
+        for (entry, tr) in entries.iter_mut().zip(risk_traces) {
+            let covering_test_count = tr.covering_tests.len();
+            let transitive_caller_count = tr.transitive_caller_count;
+            entry.direct_callers = Some(tr.direct_callers);
+            entry.covering_tests = Some(tr.covering_tests);
+
+            if opts.risk {
+                let sym_is_test = prod_sym_is_test
+                    .get(&(entry.path.as_str(), entry.symbol_name.as_str()))
+                    .copied()
+                    .unwrap_or_else(|| is_test_path(&entry.path));
+                let is_behavioral = matches!(
+                    entry.status,
+                    DriftStatus::Modified | DriftStatus::MovedAndModified | DriftStatus::Added
+                );
+                let mut reasons = Vec::new();
+                if !sym_is_test && is_behavioral && entry.semantic_drift >= min_drift {
+                    if covering_test_count == 0 {
+                        reasons.push("zero covering tests within 2 hops".to_string());
+                    }
+                    if transitive_caller_count >= min_callers {
+                        reasons.push(format!(
+                            "{transitive_caller_count} transitive callers (>= {min_callers})"
+                        ));
+                    }
+                }
+                entry.risk = Some(DriftRiskInfo {
+                    flagged: !reasons.is_empty(),
+                    reasons,
+                    covering_test_count,
+                    transitive_caller_count,
+                });
+            }
+        }
+    }
+
     Ok(DriftReport {
         rev_a,
         rev_b,
@@ -659,6 +814,51 @@ pub fn run_drift_with_filters(
         formatting_only_symbols,
         moved_symbols,
         entries,
+    })
+}
+
+/// Self-audit modified/added production symbols above `min_drift` that lack 2-hop test coverage
+/// or have `>= min_callers` transitive callers.
+pub fn run_check(
+    repo: &GitRepo,
+    store: &mut Store,
+    embedder: &dyn Embedder,
+    opts: &CheckOptions,
+) -> Result<CheckReport> {
+    let drift = run_drift_with_filters(
+        repo,
+        store,
+        embedder,
+        &DriftOptions {
+            rev_range: opts.rev_range.clone(),
+            worktree: opts.rev_range.is_none(),
+            no_worktree: false,
+            path: opts.path.clone(),
+            kind: opts.kind.clone(),
+            top: None,
+            no_tests: true,
+            include_trace: true,
+            risk: true,
+            min_drift: opts.min_drift,
+            min_callers: opts.min_callers,
+        },
+    )?;
+    let evaluated_entries = drift.entries.len();
+    let risky_entries: Vec<DriftEntry> = drift
+        .entries
+        .into_iter()
+        .filter(|e| e.risk.as_ref().is_some_and(|r| r.flagged))
+        .collect();
+    let risky_count = risky_entries.len();
+    Ok(CheckReport {
+        rev_a: drift.rev_a,
+        rev_b: drift.rev_b,
+        min_drift: opts.min_drift,
+        min_callers: opts.min_callers,
+        evaluated_entries,
+        risky_count,
+        passed: risky_count == 0,
+        risky_entries,
     })
 }
 

@@ -1,8 +1,65 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::env;
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
+
+/// Official EmbeddingGemma 2 asymmetric `CodeRetrieval` query instruction prefix.
+pub const EMBEDDINGGEMMA_QUERY_PREFIX: &str = "task: code retrieval | query: ";
+
+/// Official EmbeddingGemma 2 asymmetric `CodeRetrieval` document instruction template.
+/// When `{title}` is present, `format_document_with_prefix` extracts `path :: symbol_name`
+/// from a leading `// ...` header line, falling back to `none` when untitled.
+pub const EMBEDDINGGEMMA_DOC_PREFIX: &str = "title: {title} | text: ";
+
+/// Format a document string with `doc_prefix`, populating `{title}` from a leading
+/// `// {path} :: {symbol_name}` header line when present, or `none` when untitled.
+pub fn format_document_with_prefix<'a>(doc_prefix: &str, text: &'a str) -> Cow<'a, str> {
+    if doc_prefix.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    if doc_prefix.contains("{title}") {
+        if let Some(rest) = text.strip_prefix("// ") {
+            if let Some(nl) = rest.find('\n') {
+                let header = rest[..nl].trim();
+                let body = &rest[nl + 1..];
+                if !header.is_empty() {
+                    return Cow::Owned(format!("{}{}", doc_prefix.replace("{title}", header), body));
+                }
+            }
+        }
+        return Cow::Owned(format!("{}{}", doc_prefix.replace("{title}", "none"), text));
+    }
+    Cow::Owned(format!("{doc_prefix}{text}"))
+}
+
+/// Short deterministic fingerprint for non-empty query/document prefixes so vector cache keys
+/// stay isolated whenever prompt formatting changes.
+pub fn prefix_cache_fingerprint(query_prefix: &str, doc_prefix: &str) -> Option<String> {
+    if query_prefix.is_empty() && doc_prefix.is_empty() {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(query_prefix.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(doc_prefix.as_bytes());
+    let hex = hasher.finalize().to_hex();
+    Some(hex[..8].to_string())
+}
+
+/// Compute the SQLite vector cache key for `model_id` and its active query/document prefixes.
+/// Unprefixed models keep `model_id` verbatim for backward compatibility.
+pub fn format_vector_cache_key<'a>(
+    model_id: &'a str,
+    query_prefix: &str,
+    doc_prefix: &str,
+) -> Cow<'a, str> {
+    match prefix_cache_fingerprint(query_prefix, doc_prefix) {
+        Some(fp) => Cow::Owned(format!("{model_id}@p:{fp}")),
+        None => Cow::Borrowed(model_id),
+    }
+}
 
 /// Scalar-quantized embedding vector (`i8` values in `[-127, 127]` plus `scale`).
 #[derive(Debug, Clone)]
@@ -75,6 +132,10 @@ pub trait Embedder: Send + Sync {
     fn backend_name(&self) -> &'static str;
     fn backend_detail(&self) -> String;
     fn model_id(&self) -> &str;
+    /// Internal SQLite cache key isolating vectors by model and active prompt prefixes.
+    fn vector_cache_key(&self) -> Cow<'_, str> {
+        Cow::Borrowed(self.model_id())
+    }
     fn dims(&self) -> usize;
     fn configured_dims(&self) -> Option<usize> {
         Some(self.dims())
@@ -111,7 +172,7 @@ pub fn default_embedder() -> Result<Box<dyn Embedder>> {
 
 /// Select the active embedder by priority using `cfg` overrides over environment variables:
 /// 1. `EMBEDDING_URL` env var -> `OpenAICompatibleEmbedder` (HTTP BYOEmbeddings)
-/// 2. Active GGUF model in local registry -> `LazyLlamaEmbedder` (lazy mmap `llama-cpp-2`)
+/// 2. Active GGUF model in local registry -> `LazyLlamaEmbedder` (lazy mmap `llama-cpp-4`)
 /// 3. Zero-dependency fallback -> `DeterministicFeatureHasherEmbedder` (`det-fhash-v2-256`)
 pub fn default_embedder_with_config(cfg: &EmbedConfig) -> Result<Box<dyn Embedder>> {
     if let Ok(url) = env::var("EMBEDDING_URL") {
@@ -232,6 +293,11 @@ impl OpenAICompatibleEmbedder {
         self.model.to_ascii_lowercase().contains("nomic-embed")
     }
 
+    fn is_embeddinggemma(&self) -> bool {
+        let lower = self.model.to_ascii_lowercase();
+        lower.contains("embeddinggemma") || lower.contains("gemma-embedding")
+    }
+
     fn finalize_vec(&self, mut vec: Vec<f32>) -> Vec<f32> {
         if let Some(d) = self.target_dims {
             if vec.len() > d {
@@ -256,6 +322,18 @@ impl Embedder for OpenAICompatibleEmbedder {
         &self.model
     }
 
+    fn vector_cache_key(&self) -> Cow<'_, str> {
+        if self.is_embeddinggemma() {
+            format_vector_cache_key(
+                &self.model,
+                EMBEDDINGGEMMA_QUERY_PREFIX,
+                EMBEDDINGGEMMA_DOC_PREFIX,
+            )
+        } else {
+            Cow::Borrowed(&self.model)
+        }
+    }
+
     fn dims(&self) -> usize {
         self.target_dims.unwrap_or(768)
     }
@@ -275,21 +353,32 @@ impl Embedder for OpenAICompatibleEmbedder {
         if self.is_nomic() {
             let prefixed = format!("search_query: {query}");
             self.embed_text(&prefixed)
+        } else if self.is_embeddinggemma() {
+            let prefixed = format!("{EMBEDDINGGEMMA_QUERY_PREFIX}{query}");
+            self.embed_text(&prefixed)
         } else {
             self.embed_text(query)
         }
     }
 
     fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if !self.is_nomic() {
-            return self.embed_batch(texts);
+        if self.is_nomic() {
+            let prefixed: Vec<String> = texts
+                .iter()
+                .map(|t| format!("search_document: {t}"))
+                .collect();
+            let refs: Vec<&str> = prefixed.iter().map(String::as_str).collect();
+            return self.embed_batch(&refs);
         }
-        let prefixed: Vec<String> = texts
-            .iter()
-            .map(|t| format!("search_document: {t}"))
-            .collect();
-        let refs: Vec<&str> = prefixed.iter().map(String::as_str).collect();
-        self.embed_batch(&refs)
+        if self.is_embeddinggemma() {
+            let formatted: Vec<Cow<'_, str>> = texts
+                .iter()
+                .map(|t| format_document_with_prefix(EMBEDDINGGEMMA_DOC_PREFIX, t))
+                .collect();
+            let refs: Vec<&str> = formatted.iter().map(Cow::as_ref).collect();
+            return self.embed_batch(&refs);
+        }
+        self.embed_batch(texts)
     }
 
     fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
@@ -835,5 +924,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn format_document_with_prefix_handles_title_template_and_fallbacks() {
+        assert_eq!(
+            format_document_with_prefix("", "// src/a.rs :: foo\nfn foo() {}").as_ref(),
+            "// src/a.rs :: foo\nfn foo() {}"
+        );
+        assert_eq!(
+            format_document_with_prefix(
+                EMBEDDINGGEMMA_DOC_PREFIX,
+                "// src/a.rs :: foo\nfn foo() {}"
+            )
+            .as_ref(),
+            "title: src/a.rs :: foo | text: fn foo() {}"
+        );
+        assert_eq!(
+            format_document_with_prefix(EMBEDDINGGEMMA_DOC_PREFIX, "fn probe() {}").as_ref(),
+            "title: none | text: fn probe() {}"
+        );
+        assert_eq!(
+            format_document_with_prefix(EMBEDDINGGEMMA_DOC_PREFIX, "//   \nfn probe() {}")
+                .as_ref(),
+            "title: none | text: //   \nfn probe() {}"
+        );
+        assert_eq!(
+            format_document_with_prefix("search_document: ", "// src/a.rs :: foo\nfn foo() {}")
+                .as_ref(),
+            "search_document: // src/a.rs :: foo\nfn foo() {}"
+        );
+    }
+
+    #[test]
+    fn prefix_cache_key_isolates_prefixed_models_and_preserves_unprefixed() {
+        assert_eq!(prefix_cache_fingerprint("", ""), None);
+        assert_eq!(
+            format_vector_cache_key("embeddinggemma-2", "", "").as_ref(),
+            "embeddinggemma-2"
+        );
+        let k1 = format_vector_cache_key(
+            "embeddinggemma-2",
+            EMBEDDINGGEMMA_QUERY_PREFIX,
+            EMBEDDINGGEMMA_DOC_PREFIX,
+        );
+        let k2 = format_vector_cache_key("embeddinggemma-2", "task: search result | query: ", "");
+        assert!(k1.starts_with("embeddinggemma-2@p:"));
+        assert_eq!(k1.len(), "embeddinggemma-2@p:".len() + 8);
+        assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn openai_embedder_detects_embeddinggemma_and_isolates_cache_key() {
+        let gemma = OpenAICompatibleEmbedder::new(
+            "http://127.0.0.1:11434/v1/embeddings".to_string(),
+            "embeddinggemma-2:270m".to_string(),
+            None,
+            Some(768),
+        );
+        assert!(gemma.is_embeddinggemma());
+        assert!(gemma.vector_cache_key().starts_with("embeddinggemma-2:270m@p:"));
+
+        let gemma_hf = OpenAICompatibleEmbedder::new(
+            "http://127.0.0.1:8080/v1/embeddings".to_string(),
+            "google/embeddinggemma-2".to_string(),
+            None,
+            None,
+        );
+        assert!(gemma_hf.is_embeddinggemma());
+
+        let nomic = OpenAICompatibleEmbedder::new(
+            "http://127.0.0.1:11434/v1/embeddings".to_string(),
+            "nomic-embed-text".to_string(),
+            None,
+            Some(768),
+        );
+        assert!(!nomic.is_embeddinggemma());
+        assert_eq!(nomic.vector_cache_key().as_ref(), "nomic-embed-text");
     }
 }

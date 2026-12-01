@@ -8,13 +8,16 @@ use serde::Serialize;
 use crate::ast::parse_blob;
 use crate::ast::{active_feature_mode, compiled_languages, LanguageInfo};
 use crate::drift::{
-    run_drift_with_filters, run_index_with_options, run_init, run_map, run_query,
-    run_raw_query_with_options, run_status, run_trace_path, run_trace_radial, BlastEdgeHit,
-    BlastOptions, BlastReport, DriftOptions, DriftReport, IndexReport, InitReport, MapOptions,
-    MapReport, QueryOptions, QueryReport, StatusOptions, StatusReport, TracePathOptions,
-    TracePathReport,
+    ensure_bootstrapped_store, run_check, run_drift_with_filters, run_index_with_options,
+    run_init, run_map, run_query, run_raw_query_with_options, run_setup, run_status,
+    run_trace_path, run_trace_radial, BlastEdgeHit, BlastOptions, BlastReport, CheckOptions,
+    CheckReport, DriftOptions, DriftReport, IndexReport, InitReport, MapOptions, MapReport,
+    QueryOptions, QueryReport, SetupOptions, SetupReport, StatusOptions, StatusReport,
+    TracePathOptions, TracePathReport,
 };
-use crate::embed::{default_embedder_with_config, EmbedConfig};
+use crate::embed::{
+    default_embedder_with_config, DeterministicFeatureHasherEmbedder, EmbedConfig,
+};
 use crate::git::GitRepo;
 use crate::init_ai::{
     run_hook_pre_tool_use, run_hook_prompt_submit, run_init_ai_with_options, touch_session_marker,
@@ -27,8 +30,8 @@ use crate::mcp::run_mcp_server;
 #[cfg(feature = "bench-tools")]
 use crate::model_registry::resolve_active_model_dir;
 use crate::model_registry::{
-    import_model, install_model, list_models, remove_model, use_model, ImportModelOptions,
-    ModelListEntry,
+    import_model, install_model_with_options, list_models, remove_model, use_model,
+    ImportModelOptions, InstallModelOptions, ModelListEntry, DEFAULT_MODEL_ALIAS,
 };
 use crate::store::{rows_as_json_objects, RawQueryResult, Store};
 
@@ -91,6 +94,9 @@ pub struct SourceArgs {
     /// Max lines per embedded symbol body when --include-source is set (0 = unlimited)
     #[arg(long, default_value_t = 60)]
     max_source_lines: usize,
+    /// Return complete source bodies for symbols exceeding --max-source-lines
+    #[arg(long)]
+    full_body: bool,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
@@ -108,6 +114,30 @@ pub enum Commands {
     Hook {
         #[arg(value_enum)]
         event: HookEvent,
+    },
+    /// One-command setup: install embeddinggemma-2, initialize .lattice/, configure AI tools, and print readiness
+    Setup {
+        /// Model alias ('embeddinggemma-2'), Hugging Face GGUF target, or 'none' to skip model install
+        #[arg(long, default_value = DEFAULT_MODEL_ALIAS)]
+        model: String,
+        /// Comma-separated AI tools to configure: all or subset of copilot,claude,cursor,codex,gemini,agents
+        #[arg(long, default_value = "all")]
+        tools: String,
+        /// Install strict enforcement (adds PreToolUse hook)
+        #[arg(long)]
+        strict: bool,
+        /// Install unconditional routing rules (always-on)
+        #[arg(long)]
+        always_on: bool,
+        /// Skip installing post-commit and post-checkout background auto-index hooks
+        #[arg(long)]
+        no_hooks: bool,
+        /// Overwrite existing AI skill/MCP/routing blocks
+        #[arg(long)]
+        force: bool,
+        /// Emit strict machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Initialize .lattice/, exclude it in Git, warm the index, and install auto-index hooks
     Init {
@@ -188,6 +218,38 @@ pub enum Commands {
         /// Exclude test files from drift output
         #[arg(long)]
         no_tests: bool,
+        /// Attach 1-hop direct callers and covering tests to each drifted entry
+        #[arg(long)]
+        include_trace: bool,
+        /// Flag drifted production symbols lacking 2-hop test coverage or with >= --min-callers callers
+        #[arg(long)]
+        risk: bool,
+        /// Minimum semantic drift threshold when --risk is set
+        #[arg(long, default_value_t = 0.15)]
+        min_drift: f32,
+        /// Transitive caller threshold when --risk is set
+        #[arg(long, default_value_t = 5)]
+        min_callers: usize,
+        /// Emit strict machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Self-audit drifted production symbols for missing 2-hop test coverage or high caller blast radius
+    Check {
+        /// Optional revision range (defaults to HEAD..WORKTREE when dirty, else HEAD~1..HEAD)
+        #[arg(long)]
+        rev_range: Option<String>,
+        /// Minimum semantic drift score to evaluate
+        #[arg(long, default_value_t = 0.15)]
+        min_drift: f32,
+        /// Flag symbols with at least this many transitive callers (within 2 hops)
+        #[arg(long, default_value_t = 5)]
+        min_callers: usize,
+        /// Exit non-zero if any risky drifted symbol is flagged
+        #[arg(long)]
+        fail_on_risk: bool,
+        #[command(flatten)]
+        filter: FilterArgs,
         /// Emit strict machine-readable JSON output
         #[arg(long)]
         json: bool,
@@ -203,14 +265,23 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Semantically query symbols, or run read-only SQL with --raw
+    /// Semantically query symbols, scan literals/regex, or run read-only SQL with --raw
     #[command(after_long_help = QUERY_AFTER_LONG_HELP)]
     Query {
-        /// Concept/natural-language search query, or read-only SQL query when --raw is set
+        /// Concept/natural-language search query, literal/regex pattern, or SQL query when --raw is set
         concept: String,
         /// Execute the positional argument as read-only SQL against .lattice/index.db + TEMP.rev_files
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["literal", "regex"])]
         raw: bool,
+        /// Fast exact literal substring search across tracked + non-ignored files with AST symbol annotation
+        #[arg(long, conflicts_with = "regex")]
+        literal: bool,
+        /// Fast regex search across tracked + non-ignored files with AST symbol annotation
+        #[arg(long, conflicts_with = "literal")]
+        regex: bool,
+        /// Attach 1-hop callers, callees, implementations, and covering tests to top hits
+        #[arg(long)]
+        include_trace: bool,
         #[command(flatten)]
         snap: SnapshotArgs,
         /// Number of top results to return
@@ -254,6 +325,9 @@ pub enum Commands {
         /// Minimum edge confidence threshold (0.0..=1.0)
         #[arg(long, default_value_t = 0.7)]
         min_confidence: f32,
+        /// Maximum callers/callees returned before truncation (0 = unlimited)
+        #[arg(long, default_value_t = 15)]
+        caller_limit: usize,
         #[command(flatten)]
         filter: FilterArgs,
         #[command(flatten)]
@@ -298,9 +372,9 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum ModelAction {
-    /// Download and activate a built-in Q8_0 GGUF alias (bge-small, jina-code) or Hugging Face GGUF repo
+    /// Download and activate 'embeddinggemma-2' or any Hugging Face GGUF (<org>/<repo>/<file.gguf> or <org>/<repo> --file <X.gguf>)
     Install {
-        /// Model alias (bge-small, jina-code) or Hugging Face repo ID (org/model-GGUF)
+        /// Model alias ('embeddinggemma-2'), Hugging Face repo ID ('org/repo'), or direct path ('org/repo/file.gguf')
         model: String,
         /// Optional GGUF filename inside the Hugging Face repo
         #[arg(long)]
@@ -311,12 +385,18 @@ pub enum ModelAction {
         /// Custom registry slug name
         #[arg(long)]
         name: Option<String>,
-        /// Maximum token context budget per symbol
-        #[arg(long, default_value_t = 512)]
-        max_tokens: usize,
-        /// Pooling strategy override: mean or cls
+        /// Maximum token context budget per symbol (defaults to 1024 for embeddinggemma-2, 512 otherwise; up to 8192)
+        #[arg(long)]
+        max_tokens: Option<usize>,
+        /// Pooling strategy override: mean, cls, or last
         #[arg(long)]
         pooling: Option<String>,
+        /// Optional query prefix prepended before embedding search queries
+        #[arg(long)]
+        query_prefix: Option<String>,
+        /// Optional document prefix prepended before embedding symbols
+        #[arg(long)]
+        doc_prefix: Option<String>,
         /// Emit strict machine-readable JSON output
         #[arg(long)]
         json: bool,
@@ -328,15 +408,15 @@ pub enum ModelAction {
         /// Registry slug name (defaults to GGUF filename stem)
         #[arg(long)]
         name: Option<String>,
-        /// Pooling strategy override: mean or cls
+        /// Pooling strategy override: mean, cls, or last
         #[arg(long)]
         pooling: Option<String>,
         /// Optional Matryoshka dimension truncation (e.g. 256)
         #[arg(long)]
         dims: Option<usize>,
-        /// Maximum token context budget per symbol
-        #[arg(long, default_value_t = 512)]
-        max_tokens: usize,
+        /// Maximum token context budget per symbol (defaults to 1024 for embeddinggemma-2, 512 otherwise; up to 8192)
+        #[arg(long)]
+        max_tokens: Option<usize>,
         /// Optional query prefix prepended before embedding search queries
         #[arg(long)]
         query_prefix: Option<String>,
@@ -370,8 +450,7 @@ pub enum ModelAction {
 
 fn open_repo_and_store(path: &Path) -> Result<(GitRepo, Store)> {
     let repo = GitRepo::open(path)?;
-    let db_path = repo.ensure_lattice_dir()?;
-    let store = Store::open(&db_path)?;
+    let (store, _) = ensure_bootstrapped_store(&repo)?;
     Ok((repo, store))
 }
 
@@ -395,6 +474,29 @@ pub fn run() -> Result<()> {
     };
 
     match cli.command {
+        Commands::Setup {
+            model,
+            tools,
+            strict,
+            always_on,
+            no_hooks,
+            force,
+            json,
+        } => {
+            let repo = GitRepo::open(&cli.repo)?;
+            let opts = SetupOptions {
+                model,
+                tools,
+                strict,
+                always_on,
+                no_hooks,
+                force,
+                verbose: cli.verbose,
+            };
+            let report = run_setup(&repo, &embed_cfg, &opts)?;
+            touch_session_marker(repo.root_dir());
+            emit(json, &report, print_setup_human)?;
+        }
         Commands::Init {
             rev,
             no_hooks,
@@ -475,6 +577,10 @@ pub fn run() -> Result<()> {
             filter,
             top,
             no_tests,
+            include_trace,
+            risk,
+            min_drift,
+            min_callers,
             json,
         } => {
             let (repo, mut store) = open_repo_and_store(&cli.repo)?;
@@ -488,9 +594,40 @@ pub fn run() -> Result<()> {
                 kind: filter.kind,
                 top,
                 no_tests,
+                include_trace,
+                risk,
+                min_drift,
+                min_callers,
             };
             let report = run_drift_with_filters(&repo, &mut store, embedder.as_ref(), &opts)?;
             emit(json, &report, print_drift_human)?;
+        }
+        Commands::Check {
+            rev_range,
+            min_drift,
+            min_callers,
+            fail_on_risk,
+            filter,
+            json,
+        } => {
+            let (repo, mut store) = open_repo_and_store(&cli.repo)?;
+            touch_session_marker(repo.root_dir());
+            let embedder = default_embedder_with_config(&embed_cfg)?;
+            let opts = CheckOptions {
+                rev_range,
+                min_drift,
+                min_callers,
+                path: filter.path,
+                kind: filter.kind,
+            };
+            let report = run_check(&repo, &mut store, embedder.as_ref(), &opts)?;
+            emit(json, &report, print_check_human)?;
+            if fail_on_risk && !report.passed {
+                return Err(anyhow!(
+                    "lat check flagged {} risky drifted symbol(s)",
+                    report.risky_count
+                ));
+            }
         }
         Commands::Index { snap, quiet, json } => {
             let (repo, mut store) = open_repo_and_store(&cli.repo)?;
@@ -514,6 +651,9 @@ pub fn run() -> Result<()> {
         Commands::Query {
             concept,
             raw,
+            literal,
+            regex,
+            include_trace,
             snap,
             top_k,
             full_index,
@@ -545,7 +685,6 @@ pub fn run() -> Result<()> {
             } else {
                 let (repo, mut store) = open_repo_and_store(&cli.repo)?;
                 touch_session_marker(repo.root_dir());
-                let embedder = default_embedder_with_config(&embed_cfg)?;
                 let explicit_rev = snap.rev.is_some();
                 let opts = QueryOptions {
                     rev: snap.rev.unwrap_or_else(|| "HEAD".to_string()),
@@ -561,9 +700,19 @@ pub fn run() -> Result<()> {
                     include_source: source.include_source,
                     max_tokens: source.max_tokens,
                     max_source_lines: source.max_source_lines,
+                    full_body: source.full_body,
+                    include_trace,
+                    literal,
+                    regex,
                     verbose: cli.verbose,
                 };
-                let report = run_query(&repo, &mut store, embedder.as_ref(), &concept, &opts)?;
+                let report = if literal || regex {
+                    let dummy = DeterministicFeatureHasherEmbedder::new(256);
+                    run_query(&repo, &mut store, &dummy, &concept, &opts)?
+                } else {
+                    let embedder = default_embedder_with_config(&embed_cfg)?;
+                    run_query(&repo, &mut store, embedder.as_ref(), &concept, &opts)?
+                };
                 emit(json, &report, |r| print_query_human(r, show_imports))?;
             }
         }
@@ -574,6 +723,7 @@ pub fn run() -> Result<()> {
             hops,
             max_hops,
             min_confidence,
+            caller_limit,
             filter,
             source,
             json,
@@ -592,6 +742,7 @@ pub fn run() -> Result<()> {
                     include_source: source.include_source,
                     max_tokens: source.max_tokens,
                     max_source_lines: source.max_source_lines,
+                    full_body: source.full_body,
                 };
                 let report = run_trace_path(&repo, &mut store, &symbol, &dest, &opts)?;
                 emit(json, &report, print_trace_path_human)?;
@@ -609,6 +760,8 @@ pub fn run() -> Result<()> {
                     include_source: source.include_source,
                     max_tokens: source.max_tokens,
                     max_source_lines: source.max_source_lines,
+                    caller_limit,
+                    full_body: source.full_body,
                 };
                 let report = run_trace_radial(&repo, &mut store, &symbol, &opts)?;
                 emit(json, &report, print_blast_human)?;
@@ -622,17 +775,21 @@ pub fn run() -> Result<()> {
                 name,
                 max_tokens,
                 pooling,
+                query_prefix,
+                doc_prefix,
                 json,
             } => {
                 let parsed_pooling = pooling.as_deref().map(parse_pooling).transpose()?;
-                let entry = install_model(
-                    &model,
-                    file.as_deref(),
+                let opts = InstallModelOptions {
+                    file,
                     dims,
-                    name.as_deref(),
+                    name,
                     max_tokens,
-                    parsed_pooling,
-                )?;
+                    pooling: parsed_pooling,
+                    query_prefix,
+                    doc_prefix,
+                };
+                let entry = install_model_with_options(&model, &opts)?;
                 emit(json, &entry, |e| {
                     println!(
                         "Installed and activated model '{}' (pooling: {}, dims: {}, max_tokens: {}, path: {})",
@@ -797,19 +954,13 @@ fn print_languages_human(mode: &str, langs: &[LanguageInfo]) {
 }
 
 fn parse_pooling(s: &str) -> Result<PoolingStrategy> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "mean" => Ok(PoolingStrategy::Mean),
-        "cls" => Ok(PoolingStrategy::Cls),
-        _ => Err(anyhow!(
-            "unsupported --pooling '{s}'; expected 'mean' or 'cls'"
-        )),
-    }
+    s.parse()
 }
 
 fn print_models_human(entries: &[ModelListEntry]) {
     if entries.is_empty() {
         println!(
-            "No local models installed. Run `lat model install bge-small` or `lat model install jina-code`."
+            "No local models installed. Run `lat model install embeddinggemma-2` or `lat model install <org/repo/file.gguf>`."
         );
         return;
     }
@@ -869,6 +1020,53 @@ fn print_init_human(report: &InitReport) {
         .map(|h| format!("{}={}", h.name, h.status))
         .collect();
     println!("  Git hooks: {}", hook_summary.join(", "));
+}
+
+fn print_setup_human(report: &SetupReport) {
+    println!("Lattice setup complete in {}", report.repo_root);
+    println!(
+        "  Model:     {} ({})",
+        report.model_requested, report.model_action
+    );
+    if let Some(ref warn) = report.model_warning {
+        println!("  Warning:   {warn}");
+    }
+    print_init_human(&report.init);
+    print_init_ai_human(&report.init_ai);
+    println!();
+    print_status_human(&report.status);
+}
+
+fn print_check_human(report: &CheckReport) {
+    println!(
+        "Lattice Check {}..{} (min_drift={:.2}, min_callers={}, evaluated={}, risky={}, passed={})",
+        report.rev_a,
+        report.rev_b,
+        report.min_drift,
+        report.min_callers,
+        report.evaluated_entries,
+        report.risky_count,
+        report.passed
+    );
+    if report.risky_entries.is_empty() {
+        println!("No risky drifted production symbols found.");
+        return;
+    }
+    for e in &report.risky_entries {
+        let loc = match e.new_start_line {
+            Some(line) => format!("{}:{}", e.path, line),
+            None => e.path.clone(),
+        };
+        let reasons = e
+            .risk
+            .as_ref()
+            .map(|r| r.reasons.join("; "))
+            .unwrap_or_default();
+        println!(
+            "  [RISK] {:<8.4} {:<10} {:<30} {} | {}",
+            e.semantic_drift, e.kind, e.symbol_name, loc, reasons
+        );
+    }
 }
 
 fn print_init_ai_human(report: &InitAiReport) {
@@ -941,6 +1139,29 @@ fn print_drift_human(report: &DriftReport) {
             delta,
             loc
         );
+        if let Some(ref r) = e.risk {
+            if r.flagged {
+                println!("      risk: {}", r.reasons.join("; "));
+            }
+        }
+        if let Some(ref callers) = e.direct_callers {
+            if !callers.is_empty() {
+                let names: Vec<String> = callers
+                    .iter()
+                    .map(|c| format!("{} ({}:{})", c.symbol_name, c.path, c.start_line))
+                    .collect();
+                println!("      direct_callers: {}", names.join(", "));
+            }
+        }
+        if let Some(ref tests) = e.covering_tests {
+            if !tests.is_empty() {
+                let names: Vec<String> = tests
+                    .iter()
+                    .map(|t| format!("{} ({}:{})", t.symbol_name, t.path, t.start_line))
+                    .collect();
+                println!("      covering_tests: {}", names.join(", "));
+            }
+        }
     }
 }
 
@@ -977,11 +1198,32 @@ fn print_query_human(report: &QueryReport, show_imports: bool) {
             hit.end_line,
             tag
         );
+        if let Some(ref lt) = hit.line_text {
+            println!("      match: {lt}");
+        }
         if show_imports && !hit.imports.is_empty() {
             println!("      imports: {}", hit.imports.join(", "));
         }
         if !hit.neighbor_files.is_empty() {
             println!("      neighbors: {}", hit.neighbor_files.join(", "));
+        }
+        if let Some(ref callers) = hit.callers {
+            if !callers.is_empty() {
+                let names: Vec<String> = callers
+                    .iter()
+                    .map(|c| format!("{} ({}:{})", c.symbol_name, c.path, c.start_line))
+                    .collect();
+                println!("      callers: {}", names.join(", "));
+            }
+        }
+        if let Some(ref tests) = hit.covering_tests {
+            if !tests.is_empty() {
+                let names: Vec<String> = tests
+                    .iter()
+                    .map(|t| format!("{} ({}:{})", t.symbol_name, t.path, t.start_line))
+                    .collect();
+                println!("      covering_tests: {}", names.join(", "));
+            }
         }
         if let Some(ref src) = hit.source {
             print_indented_source("source", src);
@@ -1184,11 +1426,23 @@ fn print_blast_human(report: &BlastReport) {
             }
         }
     }
-    print_blast_group("Upstream Callers", &report.upstream_callers);
-    print_blast_group("Downstream Callees", &report.downstream_callees);
+    print_blast_group_with_total("Upstream Callers", &report.upstream_callers, report.total_callers);
+    print_blast_group_with_total("Downstream Callees", &report.downstream_callees, report.total_callees);
     print_blast_group("Implementations", &report.implementations);
     print_blast_group("Covering Tests", &report.covering_tests);
     print_blast_group("Config Links", &report.config_links);
+}
+
+fn print_blast_group_with_total(label: &str, hits: &[BlastEdgeHit], total: usize) {
+    if hits.is_empty() {
+        return;
+    }
+    if total > hits.len() {
+        println!("{label} (showing {} of {total}):", hits.len());
+    } else {
+        println!("{label} ({}):", hits.len());
+    }
+    print_blast_group_items(hits);
 }
 
 fn print_blast_group(label: &str, hits: &[BlastEdgeHit]) {
@@ -1196,6 +1450,10 @@ fn print_blast_group(label: &str, hits: &[BlastEdgeHit]) {
         return;
     }
     println!("{label} ({}):", hits.len());
+    print_blast_group_items(hits);
+}
+
+fn print_blast_group_items(hits: &[BlastEdgeHit]) {
     for h in hits {
         let loc = if h.path.is_empty() {
             "external".to_string()
@@ -1219,7 +1477,7 @@ const QUERY_AFTER_LONG_HELP: &str = r#"SQLite Schema for `lat query --raw` (read
   TEMP.v_edges       Worktree-aware view: (path, language, blob_oid, src_symbol,
                      src_start_line, dst_symbol, edge_kind, confidence)
   TEMP.v_imports     Worktree-aware view: (path, language, blob_oid, import_target)
-  TEMP.v_parsed_blobs Worktree-aware view: (path, language, blob_oid, had_errors)
+  TEMP.v_parsed_blobs Worktree-aware view: (path, blob_oid, language, had_errors)
   parsed_blobs       (blob_oid BLOB PRIMARY KEY, language TEXT, had_errors INTEGER)
   blob_symbols       (blob_oid BLOB, symbol_name TEXT, kind TEXT, start_line INTEGER,
                       end_line INTEGER, raw_hash BLOB, norm_hash BLOB, is_test INTEGER)
@@ -1258,29 +1516,34 @@ struct HelpDocument {
 }
 
 const HELP_TOPIC_NAMES: &[&str] = &[
-    "map", "query", "raw", "trace", "drift", "status", "model", "init-ai", "init",
+    "setup", "map", "query", "raw", "trace", "drift", "check", "status", "model", "init-ai", "init",
 ];
 
 const OVERVIEW_TOOL_MATRIX: &[ToolMatrixRow] = &[
+    ToolMatrixRow {
+        task: "One-command setup & onboarding",
+        tool: "lat setup",
+        notes: "Installs embeddinggemma-2, indexes HEAD, configures hooks & AI tools",
+    },
     ToolMatrixRow {
         task: "Repo onboarding / hubs / entrypoints",
         tool: "lat map",
         notes: "Languages, top modules, hub symbols, untested large functions",
     },
     ToolMatrixRow {
-        task: "Concept discovery / bug localization",
+        task: "Concept discovery / literal / regex",
         tool: "lat query \"<c>\" --include-source",
-        notes: "Filter with --path/--kind; avoids follow-up read_file calls",
+        notes: "Use --literal/--regex for exact file scans; --path/--kind to scope",
     },
     ToolMatrixRow {
-        task: "Callers, callees, impls, tests",
+        task: "Callers, callees, impls, tests, contracts",
         tool: "lat trace <sym> [--include-source]",
-        notes: "Sub-5 ms radial blast; pair with 1 rg/grep for literal recall",
+        notes: "Centrality-ranked blast radius + reads_env/routes/queries_table",
     },
     ToolMatrixRow {
         task: "Call chain from X to Y",
         tool: "lat trace <from> <to>",
-        notes: "Shortest directed BFS across calls/implements/configures/imports",
+        notes: "Shortest directed BFS across calls/implements/routes/imports",
     },
     ToolMatrixRow {
         task: "Structural metrics & untested code",
@@ -1288,9 +1551,9 @@ const OVERVIEW_TOOL_MATRIX: &[ToolMatrixRow] = &[
         notes: "Read-only SQL over worktree-aware v_symbols/v_edges/v_imports",
     },
     ToolMatrixRow {
-        task: "Commit or uncommitted drift audit",
-        tool: "lat drift [revA..revB]",
-        notes: "Auto-diffs HEAD..WORKTREE when uncommitted changes exist",
+        task: "Behavioral drift & risk self-audit",
+        tool: "lat drift / lat check",
+        notes: "lat check flags drifted untested or >= 5-caller production symbols",
     },
 ];
 
@@ -1303,6 +1566,14 @@ struct TopicSpec {
 
 const TOPIC_SPECS: &[TopicSpec] = &[
     TopicSpec {
+        aliases: &["setup"],
+        cmd: "setup",
+        title: "lat setup — Single-Command Repository & AI Onboarding",
+        items: &[
+            "lat setup [--model embeddinggemma-2|none|<org/repo/file.gguf>] [--tools all|...] [--strict] [--always-on] [--no-hooks] [--json]",
+        ],
+    },
+    TopicSpec {
         aliases: &["map"],
         cmd: "map",
         title: "lat map — Repository Architectural Overview",
@@ -1313,10 +1584,11 @@ const TOPIC_SPECS: &[TopicSpec] = &[
     TopicSpec {
         aliases: &["query"],
         cmd: "query",
-        title: "lat query — Semantic Symbol Search & Inline Source",
+        title: "lat query — Semantic Symbol Search, Literal/Regex Scan & Inline Source",
         items: &[
-            "lat query \"<concept>\" [--top 10] [--path src/] [--kind function,method] [--include-source] [--max-tokens 4000] [--max-source-lines 60] [--no-tests] [--json]",
-            "Use ONE well-phrased query with --include-source; use `lat trace <symbol>` for callers.",
+            "lat query \"<concept>\" [--top 10] [--path src/] [--kind function,method] [--include-source] [--include-trace] [--max-tokens 4000] [--max-source-lines 60] [--full-body] [--no-tests] [--json]",
+            "lat query --literal \"<pattern>\" [--path <prefix>] [--top 10] [--include-source] [--json]",
+            "lat query --regex \"<regex>\" [--path <prefix>] [--top 10] [--json]",
         ],
     },
     TopicSpec {
@@ -1326,7 +1598,7 @@ const TOPIC_SPECS: &[TopicSpec] = &[
         items: &[
             "Worktree-aware views: v_symbols, v_edges, v_imports, v_parsed_blobs; base tables: parsed_blobs, blob_symbols, blob_edges, file_imports",
             "lat query --raw \"SELECT path, symbol_name, lines FROM v_symbols WHERE is_test = 0 ORDER BY lines DESC LIMIT 10\"",
-            "lat query --raw \"SELECT dst_symbol, COUNT(*) AS refs FROM v_edges WHERE edge_kind='calls' GROUP BY dst_symbol ORDER BY refs DESC LIMIT 15\" --json",
+            "lat query --raw \"SELECT dst_symbol, edge_kind, COUNT(*) AS refs FROM v_edges GROUP BY dst_symbol, edge_kind ORDER BY refs DESC LIMIT 15\" --json",
         ],
     },
     TopicSpec {
@@ -1334,8 +1606,8 @@ const TOPIC_SPECS: &[TopicSpec] = &[
         cmd: "trace",
         title: "lat trace — Unified Radial Blast Radius & Shortest Directed Path",
         items: &[
-            "lat trace <symbol> [--hops 2] [--path <prefix>] [--kind <kind>] [--include-source] [--max-tokens 4000] [--json]",
-            "lat trace <from_symbol> <to_symbol> [--max-hops 6] [--min-confidence 0.7] [--include-source] [--json]",
+            "lat trace <symbol> [--hops 2] [--caller-limit 15] [--path <prefix>] [--kind <kind>] [--include-source] [--full-body] [--max-tokens 4000] [--json]",
+            "lat trace <from_symbol> <to_symbol> [--max-hops 6] [--min-confidence 0.7] [--include-source] [--full-body] [--json]",
         ],
     },
     TopicSpec {
@@ -1343,7 +1615,15 @@ const TOPIC_SPECS: &[TopicSpec] = &[
         cmd: "drift",
         title: "lat drift — AST Semantic Drift (Committed & Uncommitted Worktree)",
         items: &[
-            "lat drift [revA..revB] [--worktree | --no-worktree] [--path <prefix>] [--kind <kind>] [--top <N>] [--no-tests] [--json]",
+            "lat drift [revA..revB] [--worktree | --no-worktree] [--path <prefix>] [--kind <kind>] [--top <N>] [--no-tests] [--include-trace] [--risk] [--json]",
+        ],
+    },
+    TopicSpec {
+        aliases: &["check"],
+        cmd: "check",
+        title: "lat check — Untested & High-Impact Drift Risk Self-Audit",
+        items: &[
+            "lat check [--rev-range HEAD..WORKTREE] [--min-drift 0.15] [--min-callers 5] [--fail-on-risk] [--path <prefix>] [--kind <kind>] [--json]",
         ],
     },
     TopicSpec {
@@ -1358,13 +1638,15 @@ const TOPIC_SPECS: &[TopicSpec] = &[
         title: "lat model — Install & Switch Local GGUF Embedding Models (BYOEmbeddings)",
         items: &[
             "lat model list                                  Installed models (* = active)",
-            "lat model install bge-small|jina-code           Built-in Q8_0 aliases: bge-small (default, 256/384d, cls), jina-code (256/768d, mean)",
-            "lat model install <org/repo> --file <X.gguf> [--name <slug>] [--pooling mean|cls] [--dims N] [--max-tokens N]   Any Hugging Face GGUF embedding repo",
-            "lat model import ./local.gguf --name <slug> [--symlink] [--query-prefix P] [--doc-prefix P]   Local GGUF file or directory",
+            "lat model install embeddinggemma-2              Built-in default model (unsloth/embeddinggemma-2-GGUF, mean pooling, 256d, 1024 max tokens, CodeRetrieval prefixes)",
+            "lat model install <org>/<repo>/<file.gguf> [--name <slug>] [--pooling mean|cls|last] [--dims N] [--max-tokens N] [--query-prefix P] [--doc-prefix P]   Combined Hugging Face GGUF shorthand",
+            "lat model install <org>/<repo> --file <X.gguf> [--name <slug>] [--pooling mean|cls|last] [--dims N] [--max-tokens N] [--query-prefix P] [--doc-prefix P]   Separate --file syntax",
+            "lat model import ./local.gguf --name <slug> [--pooling mean|cls|last] [--dims N] [--max-tokens N] [--symlink] [--query-prefix P] [--doc-prefix P]   Local GGUF file or directory",
             "lat model use <name>                            Activate an installed model; `lat model use none` (or `lexical`) deactivates it",
             "lat model remove <name>                         Delete an installed model",
+            "Prefixes: embeddinggemma-2 defaults to `task: code retrieval | query: ` and `title: {title} | text: ` (`{title}` extracts `path :: symbol_name` from leading `// ...` headers, or `none` when untitled); pass `--query-prefix \"\" --doc-prefix \"\"` to disable",
             "Env: LATTICE_MODELS_DIR overrides the registry dir; EMBEDDING_URL (+ EMBEDDING_MODEL, EMBEDDING_API_KEY, EMBEDDING_DIMS) uses an OpenAI-compatible HTTP endpoint instead of local GGUF; --device metal|cpu (or LATTICE_DEVICE) picks compute; LATTICE_NO_LOCAL_MODEL=1 disables local GGUF",
-            "Switching is safe: vectors are cached per (norm_hash, model_id, dims), so old vectors are kept and never mixed with the new model's",
+            "Switching is safe: vectors are cached per (norm_hash, model_id, dims) (isolated by prompt prefix fingerprint), so old or unprefixed vectors are kept and never mixed",
             "After switching, new vectors are populated by `lat index` (eager) or lazily by `lat query`; check embedding coverage with `lat status`",
         ],
     },
@@ -1375,7 +1657,7 @@ const TOPIC_SPECS: &[TopicSpec] = &[
         items: &[
             "lat init-ai [--tools all|copilot,claude,cursor,codex,gemini,agents] [--force] [--always-on | --strict] [--json]",
             "--always-on: unconditional rules (.cursor/rules, .github/instructions, Claude UserPromptSubmit hook, mandatory AGENTS.md/CLAUDE.md block)",
-            "--strict: --always-on plus Claude PreToolUse hook (`lat hook pre-tool-use`) denying Grep/Glob until a lattice tool runs",
+            "--strict: --always-on plus Claude PreToolUse hook (`lat hook pre-tool-use`) redirecting Grep/Glob sweeps to `lat query` / `lat query --literal`",
         ],
     },
     TopicSpec {
@@ -1399,12 +1681,14 @@ fn lookup_help_document(topic: Option<&str>) -> Result<HelpDocument> {
         .filter(|s| !s.is_empty());
     let Some(t) = normalized else {
         let cmd_items: Vec<String> = [
+            "setup",
             "init",
             "init-ai",
             "status",
             "model",
             "map",
             "drift",
+            "check",
             "query",
             "trace",
             "languages",
@@ -1555,4 +1839,165 @@ fn print_raw_query_table(res: &RawQueryResult) {
         .map(|row| row.iter().map(format_raw_cell).collect())
         .collect();
     print_aligned_table(&res.columns, &formatted_rows, Some(&footer));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_accepts_pooling_last_on_install_and_import() {
+        assert_eq!(parse_pooling("last").unwrap(), PoolingStrategy::Last);
+        assert_eq!(parse_pooling("last_token").unwrap(), PoolingStrategy::Last);
+        assert_eq!(parse_pooling("last-token").unwrap(), PoolingStrategy::Last);
+        assert_eq!(parse_pooling("mean").unwrap(), PoolingStrategy::Mean);
+        assert_eq!(parse_pooling("cls").unwrap(), PoolingStrategy::Cls);
+        assert!(parse_pooling("invalid").is_err());
+
+        let install_cli = Cli::try_parse_from([
+            "lat",
+            "model",
+            "install",
+            "jinaai/jina-code-embeddings-0.5b-GGUF",
+            "--pooling",
+            "last",
+            "--dims",
+            "256",
+        ])
+        .unwrap();
+        match install_cli.command {
+            Commands::Model {
+                action:
+                    ModelAction::Install {
+                        pooling, dims, ..
+                    },
+            } => {
+                assert_eq!(pooling.as_deref(), Some("last"));
+                assert_eq!(dims, Some(256));
+            }
+            _ => panic!("expected ModelAction::Install"),
+        }
+
+        let import_cli = Cli::try_parse_from([
+            "lat",
+            "model",
+            "import",
+            "./model.gguf",
+            "--pooling",
+            "last",
+        ])
+        .unwrap();
+        match import_cli.command {
+            Commands::Model {
+                action: ModelAction::Import { pooling, .. },
+            } => {
+                assert_eq!(pooling.as_deref(), Some("last"));
+            }
+            _ => panic!("expected ModelAction::Import"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_v1_1_setup_check_literal_and_model_prefixes() {
+        let setup_cli = Cli::try_parse_from([
+            "lat",
+            "setup",
+            "--model",
+            "none",
+            "--strict",
+            "--no-hooks",
+            "--json",
+        ])
+        .unwrap();
+        match setup_cli.command {
+            Commands::Setup {
+                model,
+                strict,
+                no_hooks,
+                json,
+                ..
+            } => {
+                assert_eq!(model, "none");
+                assert!(strict);
+                assert!(no_hooks);
+                assert!(json);
+            }
+            _ => panic!("expected Commands::Setup"),
+        }
+
+        let check_cli = Cli::try_parse_from([
+            "lat",
+            "check",
+            "--min-drift",
+            "0.2",
+            "--min-callers",
+            "3",
+            "--fail-on-risk",
+            "--json",
+        ])
+        .unwrap();
+        match check_cli.command {
+            Commands::Check {
+                min_drift,
+                min_callers,
+                fail_on_risk,
+                json,
+                ..
+            } => {
+                assert!((min_drift - 0.2).abs() < 1e-6);
+                assert_eq!(min_callers, 3);
+                assert!(fail_on_risk);
+                assert!(json);
+            }
+            _ => panic!("expected Commands::Check"),
+        }
+
+        let lit_cli =
+            Cli::try_parse_from(["lat", "query", "--literal", "JWT_SECRET", "--top-k", "5"])
+                .unwrap();
+        match lit_cli.command {
+            Commands::Query {
+                concept,
+                literal,
+                top_k,
+                ..
+            } => {
+                assert_eq!(concept, "JWT_SECRET");
+                assert!(literal);
+                assert_eq!(top_k, 5);
+            }
+            _ => panic!("expected Commands::Query"),
+        }
+
+        let inst_cli = Cli::try_parse_from([
+            "lat",
+            "model",
+            "install",
+            "unsloth/embeddinggemma-2-GGUF/embeddinggemma-2-UD-Q4_K_XL.gguf",
+            "--query-prefix",
+            "q: ",
+            "--doc-prefix",
+            "d: ",
+        ])
+        .unwrap();
+        match inst_cli.command {
+            Commands::Model {
+                action:
+                    ModelAction::Install {
+                        model,
+                        query_prefix,
+                        doc_prefix,
+                        ..
+                    },
+            } => {
+                assert_eq!(
+                    model,
+                    "unsloth/embeddinggemma-2-GGUF/embeddinggemma-2-UD-Q4_K_XL.gguf"
+                );
+                assert_eq!(query_prefix.as_deref(), Some("q: "));
+                assert_eq!(doc_prefix.as_deref(), Some("d: "));
+            }
+            _ => panic!("expected ModelAction::Install"),
+        }
+    }
 }

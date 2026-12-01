@@ -49,34 +49,29 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Build default and all-languages binaries
+      - name: Build release binary (all 25 languages by default)
         shell: bash
         run: |
           cargo build --release --target ${{ matrix.target }}
-          mkdir -p stage/default stage/full
+          mkdir -p stage
           EXE=""; [ "${{ runner.os }}" = "Windows" ] && EXE=".exe"
-          cp "target/${{ matrix.target }}/release/lattice$EXE" "stage/default/lattice$EXE"
-          cargo build --release --target ${{ matrix.target }} --features all-languages
-          cp "target/${{ matrix.target }}/release/lattice$EXE" "stage/full/lattice$EXE"
+          cp "target/${{ matrix.target }}/release/lattice$EXE" "stage/lattice$EXE"
 
       - name: Package archives and checksums
         shell: bash
         run: |
           mkdir -p dist
           EXE=""; [ "${{ runner.os }}" = "Windows" ] && EXE=".exe"
-          for variant in default full; do
-            name="lattice"; [ "$variant" = "full" ] && name="lattice-full"
-            base="$name-${{ matrix.target }}"
-            cp "stage/$variant/lattice$EXE" "stage/$variant/lat$EXE"
-            if [ "${{ runner.os }}" = "Windows" ]; then
-              (cd "stage/$variant" && 7z a -tzip "../../dist/$base.zip" "lattice$EXE" "lat$EXE")
-              archive="$base.zip"
-            else
-              tar -C "stage/$variant" -czf "dist/$base.tar.gz" lattice lat
-              archive="$base.tar.gz"
-            fi
-            (cd dist && { sha256sum "$archive" 2>/dev/null || shasum -a 256 "$archive"; } > "$archive.sha256")
-          done
+          base="lattice-${{ matrix.target }}"
+          cp "stage/lattice$EXE" "stage/lat$EXE"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            (cd stage && 7z a -tzip "../dist/$base.zip" "lattice$EXE" "lat$EXE")
+            archive="$base.zip"
+          else
+            tar -C stage -czf "dist/$base.tar.gz" lattice lat
+            archive="$base.tar.gz"
+          fi
+          (cd dist && { sha256sum "$archive" 2>/dev/null || shasum -a 256 "$archive"; } > "$archive.sha256")
           ls -l dist
 
       - uses: actions/upload-artifact@v4

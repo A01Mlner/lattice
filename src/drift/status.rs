@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use crate::ast::parse_blob;
 use crate::embed::Embedder;
 use crate::git::{GitHealth, GitRepo};
-use crate::store::Store;
 
 #[derive(Debug, Clone, Default)]
 pub struct StatusOptions {
@@ -56,6 +55,7 @@ pub fn run_status(
     embedder: &dyn Embedder,
     opts: &StatusOptions,
 ) -> Result<StatusReport> {
+    let (store, _) = super::pipeline::ensure_bootstrapped_store(repo)?;
     let st = repo.worktree_status()?;
     let git = repo.git_health_with_status(&st);
     let snapshot = repo.resolve_snapshot_with_status(
@@ -91,7 +91,6 @@ pub fn run_status(
     let mut embedded_symbols = 0usize;
 
     if db_exists {
-        let store = Store::open(&db_path)?;
         let parsed_set = store.get_parsed_blob_set(&all_oids)?;
         parsed_blobs = parsed_set.len();
         let cached_oids: Vec<String> = all_oids
@@ -115,7 +114,7 @@ pub fn run_status(
             let norm_list: Vec<String> = unique_norms.iter().cloned().collect();
             let vec_keys = store.get_vector_key_set(
                 &norm_list,
-                embedder.model_id(),
+                &embedder.vector_cache_key(),
                 embedder.configured_dims(),
             )?;
             embedded_symbols = vec_keys.len();
@@ -187,7 +186,7 @@ pub fn run_status(
         }
     }
     if embedder.backend_name() == "DeterministicFeatureHasherEmbedder" {
-        tips.push("Using lexical fallback embedder: run `lat model install bge-small` (or set EMBEDDING_URL) for neural search.".to_string());
+        tips.push("Using lexical fallback embedder: run `lat model install embeddinggemma-2` (or set EMBEDDING_URL) for neural search.".to_string());
     }
     let root = repo.root_dir();
     if !root.join(".agents/skills/lattice/SKILL.md").exists()
